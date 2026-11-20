@@ -43,6 +43,7 @@ interface InternalEntry {
   enabledNames?: ReadonlySet<string>;
   error?: string;
   client?: RuntimeMcpClient;
+  cleanup?: Promise<void>;
   connectedAt?: number;
   autoReconnectAttempts: number;
   reconnectTimer?: NodeJS.Timeout;
@@ -373,7 +374,6 @@ export class McpConnectionManager {
     const timeoutMs = entry.config.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
 
     let client: RuntimeMcpClient | undefined;
-    let timedOut = false;
     try {
       const startupClient = this.createClient(entry.config, entry.name);
       client = startupClient;
@@ -381,16 +381,6 @@ export class McpConnectionManager {
       const tools = await withTimeout(
         this.connectAndDiscoverTools(startupClient),
         timeoutMs,
-        () => {
-          timedOut = true;
-          if (entry.client === startupClient) {
-            entry.client = undefined;
-          }
-          // Detach and tear down in the background so slow OS process-tree
-          // kills (e.g. Windows taskkill.exe) cannot stall connectAll() past
-          // startupTimeoutMs. shutdown() still awaits all tracked cleanups.
-          this.trackCleanup(this.closeRuntimeClient(startupClient));
-        },
       );
       if (!this.isCurrent(entry, attemptId)) {
         await this.closeRuntimeClient(startupClient);
@@ -404,7 +394,7 @@ export class McpConnectionManager {
       this.emit(entry);
     } catch (error) {
       if (!this.isCurrent(entry, attemptId)) {
-        if (client !== undefined && !timedOut) {
+        if (client !== undefined) {
           await this.closeRuntimeClient(client);
         }
         return;
@@ -418,16 +408,9 @@ export class McpConnectionManager {
       }
       entry.tools = undefined;
       entry.enabledNames = undefined;
-      // Drop the client reference so a later reconnect builds a fresh one.
-      // When startup timed out, background teardown was already scheduled by
-      // onTimeout above.
-      if (timedOut) {
-        if (entry.client === client) {
-          entry.client = undefined;
-        }
-      } else {
-        await this.closeClient(entry);
-      }
+      // Publish the startup outcome without waiting for OS-level cleanup.
+      // Reconnecting and shutting down still wait for the old client to close.
+      void this.closeClient(entry);
       if (!this.isCurrent(entry, attemptId)) return;
       this.emit(entry);
       if (fromAutoReconnect && entry.status === 'failed') {
@@ -450,10 +433,9 @@ export class McpConnectionManager {
       entry.error = formatUnexpectedCloseError(entry.name, reason);
       entry.tools = undefined;
       entry.enabledNames = undefined;
-      entry.client = undefined;
       // Best-effort close; the transport is already gone, but this lets the
       // SDK release timers and pending request handlers.
-      this.trackCleanup(this.closeRuntimeClient(client));
+      void this.closeClient(entry);
       this.emit(entry);
 
       if (this.autoReconnectConfig !== undefined) {
@@ -511,6 +493,8 @@ export class McpConnectionManager {
     if (entry.config.enabled === false) return;
     if (entry.status !== 'failed') return;
     const attemptId = this.beginConnectAttempt(entry);
+    await this.closeClient(entry);
+    if (!this.isCurrent(entry, attemptId)) return;
     entry.status = 'pending';
     entry.tools = undefined;
     entry.enabledNames = undefined;
@@ -523,15 +507,6 @@ export class McpConnectionManager {
     if (entry.reconnectTimer === undefined) return;
     clearTimeout(entry.reconnectTimer);
     entry.reconnectTimer = undefined;
-  }
-
-  private trackCleanup(task: Promise<void>): void {
-    const tracked = task
-      .catch(() => {})
-      .finally(() => {
-        this.pendingCleanups.delete(tracked);
-      });
-    this.pendingCleanups.add(tracked);
   }
 
   private beginConnectAttempt(entry: InternalEntry): number {
@@ -589,11 +564,18 @@ export class McpConnectionManager {
     }));
   }
 
-  private async closeClient(entry: InternalEntry): Promise<void> {
-    if (entry.client === undefined) return;
+  private closeClient(entry: InternalEntry): Promise<void> {
     const client = entry.client;
+    if (client === undefined) return entry.cleanup ?? Promise.resolve();
     entry.client = undefined;
-    await this.closeRuntimeClient(client);
+    const cleanup = this.closeRuntimeClient(client);
+    entry.cleanup = cleanup;
+    this.pendingCleanups.add(cleanup);
+    void cleanup.then(() => {
+      this.pendingCleanups.delete(cleanup);
+      if (entry.cleanup === cleanup) entry.cleanup = undefined;
+    });
+    return cleanup;
   }
 
   private async closeRuntimeClient(client: RuntimeMcpClient): Promise<void> {
@@ -715,13 +697,11 @@ function stderrTail(client: RuntimeMcpClient | undefined): string | undefined {
 async function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
-  onTimeout?: () => void,
 ): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
     return await new Promise<T>((resolve, reject) => {
       timer = setTimeout(() => {
-        onTimeout?.();
         reject(new Error(`Timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       promise.then(resolve, reject);

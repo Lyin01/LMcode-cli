@@ -1,10 +1,9 @@
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
-import { setTimeout as sleep } from 'node:timers/promises';
 
 import { describe, expect, it } from 'vitest';
 
@@ -38,19 +37,18 @@ describe.skipIf(process.platform !== 'win32')('terminateProcessTree', () => {
     const dir = await mkdtemp(join(tmpdir(), 'lmcode-tree-kill-'));
     const childScript = join(dir, 'child.js');
     const commandScript = join(dir, 'start child.cmd');
-    const ready = join(dir, 'descendant-started.txt');
-    const marker = join(dir, 'descendant-survived.txt');
+    const ready = join(dir, 'descendant-pid.txt');
     await writeFile(
       childScript,
       [
         "const { writeFileSync } = require('node:fs');",
-        "writeFileSync(process.argv[2], 'ready');",
-        "setTimeout(() => writeFileSync(process.argv[3], 'alive'), 1_200);",
+        "writeFileSync(process.argv[2], String(process.pid));",
+        'setInterval(() => {}, 10_000);',
       ].join('\n'),
     );
     await writeFile(
       commandScript,
-      `@echo off\r\n"${process.execPath}" "${childScript}" "${ready}" "${marker}"\r\n`,
+      `@echo off\r\n"${process.execPath}" "${childScript}" "${ready}"\r\n`,
     );
 
     const child = spawn(
@@ -58,15 +56,37 @@ describe.skipIf(process.platform !== 'win32')('terminateProcessTree', () => {
       ['/d', '/s', '/c', `""${commandScript}""`],
       { stdio: 'ignore', windowsVerbatimArguments: true },
     );
+    let descendantPid: number | undefined;
     try {
       await once(child, 'spawn');
       await expect.poll(() => existsSync(ready), { timeout: 5_000 }).toBe(true);
+      descendantPid = Number(readFileSync(ready, 'utf8').trim());
+      expect(Number.isInteger(descendantPid) && descendantPid > 0).toBe(true);
       await terminateProcessTree(child, 'win32');
-      await sleep(1_300);
-      expect(existsSync(marker)).toBe(false);
+      // Poll briefly in case the OS handle takes a few ms to reap after taskkill exits.
+      await expect
+        .poll(
+          () => {
+            try {
+              process.kill(descendantPid!, 0);
+              return true;
+            } catch {
+              return false;
+            }
+          },
+          { timeout: 1_500 },
+        )
+        .toBe(false);
     } finally {
       if (child.exitCode === null && child.signalCode === null) {
         await terminateProcessTree(child, 'win32');
+      }
+      if (descendantPid !== undefined) {
+        try {
+          process.kill(descendantPid, 'SIGKILL');
+        } catch {
+          // Already gone.
+        }
       }
       await rm(dir, { recursive: true, force: true });
     }

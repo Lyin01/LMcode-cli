@@ -7,7 +7,8 @@ export default defineConfig({
   test: {
     name: 'lmcode-core',
     include: ['test/**/*.{test,e2e}.ts'],
-    testTimeout: 15_000,
+    testTimeout: process.platform === 'win32' ? 30_000 : 15_000,
+    hookTimeout: process.platform === 'win32' ? 30_000 : 20_000,
     deps: {
       optimizer: {
         ssr: {

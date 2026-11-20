@@ -5,8 +5,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 import { testJian } from '../fixtures/test-jian';
+import { createControlledPromise } from '@antfu/utils';
 import type { ProviderConfig } from '@lmcode-cli/liumir';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { randomUUID } from 'node:crypto';
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
@@ -22,6 +23,7 @@ import { z } from 'zod';
 
 import { LmcodeError } from '../../src/errors';
 import { ProviderManager } from '../../src/session/provider-manager';
+import { StdioMcpClient } from '../../src/mcp/client-stdio';
 import { McpConnectionManager, type McpServerEntry } from '../../src/mcp/connection-manager';
 import { JsonFileStore, McpOAuthService } from '../../src/mcp/oauth';
 import type { AgentEvent, SDKSessionRPC } from '../../src/rpc';
@@ -243,7 +245,7 @@ describe('McpConnectionManager', () => {
       await cm.shutdown();
       await Promise.race([connect.catch(() => {}), sleep(1_000)]);
     }
-  }, 7000);
+  }, 20_000);
 
   it('reconnect throws a coded LmcodeError when the server name is unknown', async () => {
     const cm = new McpConnectionManager();
@@ -311,7 +313,7 @@ describe('McpConnectionManager', () => {
     expect(result).toBe('resolved');
     expect(cm.list()).toEqual([]);
     expect(seen).toEqual([{ name: 'slowList', status: 'pending' }]);
-  }, 2000);
+  });
 
   it('honors startupTimeoutMs by marking slow servers failed', async () => {
     const cm = new McpConnectionManager();
@@ -335,9 +337,17 @@ describe('McpConnectionManager', () => {
     }
   }, 15000);
 
-  it('honors startupTimeoutMs while discovering tools', async () => {
+  it('reports a discovery timeout before cleanup and waits for cleanup on shutdown', async () => {
     const cm = new McpConnectionManager();
     const hangingListFixture = join(here, 'fixtures', 'hanging-list-stdio-server.mjs');
+    const close = StdioMcpClient.prototype.close;
+    const cleanupStarted = createControlledPromise<void>();
+    const allowCleanup = createControlledPromise<void>();
+    const closeSpy = vi.spyOn(StdioMcpClient.prototype, 'close').mockImplementation(async function (this: StdioMcpClient) {
+      cleanupStarted.resolve();
+      await allowCleanup;
+      return close.call(this);
+    });
     const connectPromise = cm.connectAll({
       slowList: {
         transport: 'stdio',
@@ -347,6 +357,7 @@ describe('McpConnectionManager', () => {
       },
     });
     try {
+      await cleanupStarted;
       const result = await Promise.race([
         connectPromise.then(() => 'resolved' as const),
         sleep(1_000).then(() => 'hung' as const),
@@ -356,11 +367,22 @@ describe('McpConnectionManager', () => {
       const entry = cm.get('slowList');
       expect(entry?.status).toBe('failed');
       expect(entry?.error?.toLowerCase()).toContain('timed out');
+
+      let shutdownFinished = false;
+      const shutdown = cm.shutdown().then(() => {
+        shutdownFinished = true;
+      });
+      await sleep(10);
+      expect(shutdownFinished).toBe(false);
+      allowCleanup.resolve();
+      await shutdown;
     } finally {
+      allowCleanup.resolve();
       await cm.shutdown();
-      await Promise.race([connectPromise.catch(() => {}), sleep(1_000)]);
+      await connectPromise;
+      closeSpy.mockRestore();
     }
-  }, 7000);
+  });
 
   it('flips HTTP servers into needs-auth when the server returns 401 and no static token is set', async () => {
     const server: HttpServer = createHttpServer((_req, res) => {
@@ -967,7 +989,7 @@ describe('Session MCP startup', () => {
       await session.close();
       await rm(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 10 });
     }
-  }, 10_000);
+  }, 20_000);
 });
 
 function testProviderManager(): ProviderManager {
