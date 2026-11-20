@@ -1890,4 +1890,66 @@ describe('GrepTool', () => {
     expect(result).toEqual({ isError: true, output: 'Aborted before search started' });
     expect(exec).not.toHaveBeenCalled();
   });
+
+  it('preserves valid matches when ripgrep exits 2 only due to a locked/unreadable file warning', async () => {
+    const exec = vi
+      .fn()
+      .mockResolvedValue(
+        processWithOutput(
+          '/workspace/src/main.ts:4:const hit = true;\n',
+          'rg: C:\\Users\\me\\LOCK: The process cannot access the file because another process has locked a portion of the file. (os error 33)\n',
+          2,
+        ),
+      );
+    const tool = new GrepTool(createFakeJian({ exec }), workspace);
+
+    const result = await executeTool(
+      tool,
+      context({ pattern: 'hit', output_mode: 'content' }),
+    );
+
+    expect(result.isError).toBe(false);
+    const output = toolContentString(result);
+    expect(output).toContain('src/main.ts:4:const hit = true;');
+    expect(output).toContain('[Skipped unreadable/locked file(s):');
+    expect(output).toContain('os error 33');
+  });
+
+  it('does not fail when ripgrep exits 2 with zero matches and only a non-fatal OS lock warning', async () => {
+    const exec = vi
+      .fn()
+      .mockResolvedValue(
+        processWithOutput(
+          '',
+          'rg: C:\\Users\\me\\LOCK: Permission denied (os error 13)\n',
+          2,
+        ),
+      );
+    const tool = new GrepTool(createFakeJian({ exec }), workspace);
+
+    const result = await executeTool(tool, context({ pattern: 'missing' }));
+
+    expect(result.isError).toBe(false);
+    const output = toolContentString(result);
+    expect(output).toContain('No matches found');
+    expect(output).toContain('[Skipped unreadable/locked file(s):');
+  });
+
+  it('still fails when ripgrep exits 2 with a fatal regex syntax error', async () => {
+    const exec = vi
+      .fn()
+      .mockResolvedValue(
+        processWithOutput(
+          '',
+          'regex parse error:\n    [\n    ^\nerror: unclosed character class\n',
+          2,
+        ),
+      );
+    const tool = new GrepTool(createFakeJian({ exec }), workspace);
+
+    const result = await executeTool(tool, context({ pattern: '[' }));
+
+    expect(result.isError).toBe(true);
+    expect(toolContentString(result)).toContain('regex parse error');
+  });
 });

@@ -38,6 +38,12 @@ function splitRuns(calls: ToolCallInfo[]): Run[] {
   const runs: Run[] = []
   for (const call of calls) {
     const key = runKeyOf(call)
+    // Keep Bash and Agent calls as individual readable steps (`运行 <意图>`) rather
+    // than collapsing 10+ distinct commands into an opaque `Bash ×11`.
+    if (key === 'bash' || key === 'agent') {
+      runs.push({ key, title: displayTitle(key, call), calls: [call] })
+      continue
+    }
     const last = runs.at(-1)
     if (last !== undefined && last.key === key) {
       last.calls.push(call)

@@ -2,7 +2,7 @@ import { createReadStream } from 'node:fs';
 import { mkdir, open } from 'node:fs/promises';
 import { dirname } from 'pathe';
 
-import { syncDir } from '../../utils/fs';
+import { atomicWrite, syncDir } from '../../utils/fs';
 import type { BlobStore } from './blobref';
 import { type AgentRecord, type AgentRecordPersistence } from './types';
 
@@ -181,7 +181,16 @@ export class FileSystemAgentRecordPersistence implements AgentRecordPersistence 
     const directory = dirname(this.filePath);
     await mkdir(directory, { recursive: true });
 
-    const fh = await open(this.filePath, shouldClear ? 'w' : 'a');
+    if (shouldClear) {
+      // Atomic replacement so a crash mid-rewrite never truncates wire.jsonl
+      // to zero bytes and wipes the conversation history.
+      await atomicWrite(this.filePath, content);
+      await syncDir(directory);
+      this.directorySynced = true;
+      return;
+    }
+
+    const fh = await open(this.filePath, 'a');
     try {
       if (content.length > 0) {
         await fh.writeFile(content, 'utf8');

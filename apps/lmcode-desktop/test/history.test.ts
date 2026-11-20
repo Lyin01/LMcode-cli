@@ -117,6 +117,53 @@ describe('desktop conversation history projection', () => {
     expect(toolCall?.result).not.toBe('')
     expect(toolCall?.result).not.toContain('data:')
   })
+
+  it('groups multi-step assistant/tool records in one turn into chronological work/text segments and preserves failed status', () => {
+    const messages = historyToMessages([
+      {
+        role: 'user',
+        origin: { kind: 'user' },
+        content: [{ type: 'text', text: 'Check tests and fix' }],
+      },
+      {
+        role: 'assistant',
+        content: [{ type: 'think', think: 'Inspect test output' }],
+        toolCalls: [{ id: 'c1', name: 'Bash', arguments: '{"command":"pnpm test"}' }],
+      },
+      {
+        role: 'tool',
+        toolCallId: 'c1',
+        isError: true,
+        content: [{ type: 'text', text: '1 test failed' }],
+      },
+      {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Found failure, patching now.' }],
+        toolCalls: [{ id: 'c2', name: 'Edit', arguments: '{"path":"a.ts"}' }],
+      },
+      {
+        role: 'tool',
+        toolCallId: 'c2',
+        isError: false,
+        content: [{ type: 'text', text: 'Edited a.ts' }],
+      },
+      {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'All fixed!' }],
+      },
+    ])
+
+    expect(messages).toHaveLength(2)
+    const assistant = messages[1]!
+    expect(assistant.role).toBe('assistant')
+    expect(assistant.toolCalls?.map((t) => [t.id, t.status])).toEqual([
+      ['c1', 'failed'],
+      ['c2', 'completed'],
+    ])
+    expect(assistant.segments?.map((s) => s.kind)).toEqual(['work', 'text', 'work', 'text'])
+    expect(assistant.content).toContain('Found failure, patching now.')
+    expect(assistant.content).toContain('All fixed!')
+  })
 })
 
 describe('mergeHydratedHistory', () => {

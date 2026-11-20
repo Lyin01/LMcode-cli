@@ -736,6 +736,97 @@ describe('runTurn — tool-call behaviour', () => {
     expect(results[1]?.result.isError).toBe(true);
     expect(expectTextOutput(results[1]?.result.output)).toContain('aborted');
   });
+
+  it('normalizes common cross-agent argument aliases for built-in tools before schema validation', async () => {
+    const receivedCalls: Array<{ readonly name: string; readonly args: unknown }> = [];
+    const makeStrictTool = (
+      name: string,
+      parameters: Record<string, unknown>,
+    ): ExecutableTool<Record<string, unknown>> => ({
+      name,
+      description: `${name} strict mock`,
+      parameters,
+      resolveExecution: (args) => ({
+        accesses: ToolAccesses.none(),
+        approvalRule: name,
+        execute: async () => {
+          receivedCalls.push({ name, args });
+          return { output: `${name}:ok` };
+        },
+      }),
+    });
+
+    const readTool = makeStrictTool('Read', {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        line_offset: { type: 'integer', minimum: 1 },
+        n_lines: { type: 'integer', minimum: 1 },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    });
+    const editTool = makeStrictTool('Edit', {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        old_string: { type: 'string' },
+        new_string: { type: 'string' },
+      },
+      required: ['path', 'old_string', 'new_string'],
+      additionalProperties: false,
+    });
+    const bashTool = makeStrictTool('Bash', {
+      type: 'object',
+      properties: {
+        command: { type: 'string' },
+        timeout: { type: 'integer', minimum: 1 },
+        description: { type: 'string' },
+      },
+      required: ['command'],
+      additionalProperties: false,
+    });
+    const todoTool = makeStrictTool('TodoList', {
+      type: 'object',
+      properties: {
+        todos: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              status: { type: 'string', enum: ['pending', 'in_progress', 'done'] },
+            },
+            required: ['title', 'status'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['todos'],
+      additionalProperties: false,
+    });
+
+    const { context } = await runTurn({
+      tools: [readTool, editTool, bashTool, todoTool],
+      responses: [
+        makeToolUseResponse([
+          makeToolCall('Read', { file_path: 'src/a.ts', offset: 12, limit: 50 }, 'tc-read'),
+          makeToolCall('Edit', { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' }, 'tc-edit'),
+          makeToolCall('Bash', { command: 'echo hi', timeout_ms: 120_000, toolSummary: 'Say hello' }, 'tc-bash'),
+          makeToolCall('TodoList', { todos: [{ content: 'Finish', status: 'completed' }] }, 'tc-todo'),
+        ]),
+        makeEndTurnResponse('done'),
+      ],
+    });
+
+    expect(context.toolResults().every((r) => !r.result.isError)).toBe(true);
+    expect(receivedCalls).toEqual([
+      { name: 'Read', args: { path: 'src/a.ts', line_offset: 12, n_lines: 50 } },
+      { name: 'Edit', args: { path: 'src/a.ts', old_string: 'a', new_string: 'b' } },
+      { name: 'Bash', args: { command: 'echo hi', timeout: 120, description: 'Say hello' } },
+      { name: 'TodoList', args: { todos: [{ title: 'Finish', status: 'done' }] } },
+    ]);
+  });
 });
 
 interface PathLockedInput {

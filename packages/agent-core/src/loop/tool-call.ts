@@ -180,13 +180,125 @@ export async function runToolCallBatch(
  * Provider-order validation pass. It does not run hooks, spawn tools, or write
  * events. Validator compilation may populate the local cache.
  */
+const BASH_FOREGROUND_MAX_TIMEOUT_S = 5 * 60;
+const BASH_BACKGROUND_MAX_TIMEOUT_S = 24 * 60 * 60;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Normalizes common cross-agent argument aliases emitted by models trained on
+ * other harnesses (e.g. `file_path`, `offset`, `limit`, `timeout_ms`,
+ * `todos[].content`/`completed`) before strict JSON-schema validation runs.
+ */
+function normalizeBuiltinToolArgs(toolName: string, rawArgs: unknown): unknown {
+  if (!isPlainRecord(rawArgs)) return rawArgs;
+
+  if (toolName === 'Read') {
+    const out: Record<string, unknown> = { ...rawArgs };
+    let changed = false;
+    if (out['path'] === undefined && typeof out['file_path'] === 'string') {
+      out['path'] = out['file_path'];
+      delete out['file_path'];
+      changed = true;
+    }
+    if (out['line_offset'] === undefined && typeof out['offset'] === 'number') {
+      out['line_offset'] = out['offset'];
+      delete out['offset'];
+      changed = true;
+    }
+    if (out['n_lines'] === undefined && typeof out['limit'] === 'number') {
+      out['n_lines'] = out['limit'];
+      delete out['limit'];
+      changed = true;
+    }
+    return changed ? out : rawArgs;
+  }
+
+  if (toolName === 'Write' || toolName === 'Edit' || toolName === 'MultiEdit') {
+    if (rawArgs['path'] === undefined && typeof rawArgs['file_path'] === 'string') {
+      const out: Record<string, unknown> = { ...rawArgs, path: rawArgs['file_path'] };
+      delete out['file_path'];
+      return out;
+    }
+    return rawArgs;
+  }
+
+  if (toolName === 'Bash') {
+    const out: Record<string, unknown> = { ...rawArgs };
+    let changed = false;
+    if (out['description'] === undefined) {
+      const summaryCandidate =
+        typeof out['toolSummary'] === 'string'
+          ? out['toolSummary']
+          : typeof out['summary'] === 'string'
+            ? out['summary']
+            : undefined;
+      if (summaryCandidate !== undefined && summaryCandidate.trim().length > 0) {
+        out['description'] = summaryCandidate.trim();
+        changed = true;
+      }
+    }
+    if ('toolSummary' in out) {
+      delete out['toolSummary'];
+      changed = true;
+    }
+    if ('summary' in out) {
+      delete out['summary'];
+      changed = true;
+    }
+    const msCandidate =
+      typeof out['timeout_ms'] === 'number'
+        ? out['timeout_ms']
+        : typeof out['duration_ms'] === 'number'
+          ? out['duration_ms']
+          : undefined;
+    if (out['timeout'] === undefined && msCandidate !== undefined && Number.isFinite(msCandidate)) {
+      const maxS =
+        out['run_in_background'] === true
+          ? BASH_BACKGROUND_MAX_TIMEOUT_S
+          : BASH_FOREGROUND_MAX_TIMEOUT_S;
+      out['timeout'] = Math.max(1, Math.min(maxS, Math.round(msCandidate / 1000)));
+      delete out['timeout_ms'];
+      delete out['duration_ms'];
+      changed = true;
+    }
+    return changed ? out : rawArgs;
+  }
+
+  if (toolName === 'TodoList' && Array.isArray(rawArgs['todos'])) {
+    let changed = false;
+    const normalizedTodos = rawArgs['todos'].map((item: unknown) => {
+      if (!isPlainRecord(item)) return item;
+      const next: Record<string, unknown> = { ...item };
+      let itemChanged = false;
+      if (next['title'] === undefined && typeof next['content'] === 'string') {
+        next['title'] = next['content'];
+        delete next['content'];
+        itemChanged = true;
+      }
+      if (next['status'] === 'completed') {
+        next['status'] = 'done';
+        itemChanged = true;
+      }
+      if (itemChanged) changed = true;
+      return itemChanged ? next : item;
+    });
+    return changed ? { ...rawArgs, todos: normalizedTodos } : rawArgs;
+  }
+
+  return rawArgs;
+}
+
 function preflightToolCall(
   tools: readonly ExecutableTool[] | undefined,
   toolCall: ToolCall,
 ): PreflightedToolCall {
   const toolName = toolCall.name;
   const parsedArgs = parseToolCallArguments(toolCall.arguments);
-  const args = parsedArgs.success ? parsedArgs.data : {};
+  const rawArgs = parsedArgs.success ? parsedArgs.data : {};
+  const args = parsedArgs.success ? normalizeBuiltinToolArgs(toolName, rawArgs) : rawArgs;
   const tool = tools?.find((candidate) => candidate.name === toolName);
   if (tool === undefined) {
     return {
@@ -206,17 +318,17 @@ function preflightToolCall(
       output: `Invalid args for tool "${toolName}": malformed JSON in arguments: ${parsedArgs.error}`,
     };
   }
-  const validationError = validateExecutableToolArgs(tool, parsedArgs.data);
+  const validationError = validateExecutableToolArgs(tool, args);
   if (validationError !== null) {
     return {
       kind: 'rejected',
       toolCall,
       toolName,
-      args: parsedArgs.data,
+      args,
       output: `Invalid args for tool "${toolName}": ${validationError}`,
     };
   }
-  return { kind: 'runnable', toolCall, toolName, tool, args: parsedArgs.data };
+  return { kind: 'runnable', toolCall, toolName, tool, args };
 }
 
 function parseToolCallArguments(

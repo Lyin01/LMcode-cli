@@ -23,6 +23,7 @@ If `run_in_background=true`, the command will be started as a background task an
 - Never run commands that require superuser privileges unless explicitly instructed to do so.
 
 **Guidelines for efficiency:**
+- Always supply a short `description` (2–6 words, e.g. `Check Windows service status`, `Run desktop unit tests`) for every command — the desktop UI renders this directly as the step summary so the user always knows what the command is doing.
 - For multiple related commands, use `&&` to chain them in a single call, e.g. `cd /path && ls -la`
 - Use `;` to run commands sequentially regardless of success/failure
 - Use `||` for conditional execution (run second command only if first fails)

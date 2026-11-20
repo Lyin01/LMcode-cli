@@ -70,6 +70,7 @@ import {
   listGitWorktrees,
   resolveGitWorktree,
 } from '../git-worktree.js'
+import { createMainEventBatcher } from './main-event-batcher.js'
 import { ProjectTerminalManager } from '../project-terminal.js'
 import { compactSessionAndWait } from '../compaction.js'
 import { isTrustedIpcSender } from '../security.js'
@@ -296,6 +297,18 @@ export function registerAllHandlers(
     throw new Error('The no-project workspace directory is not configured')
   }
 
+  const sessionEventBatcher = createMainEventBatcher((sessionId: string, event: Event) => {
+    if (closing || mainWindow.isDestroyed()) return
+    try {
+      mainWindow.webContents.send('lmcode:sessionEvent', {
+        sessionId,
+        event,
+      })
+    } catch {
+      // Renderer teardown can race the destroyed check.
+    }
+  })
+
   /** Set up event forwarding and reverse-RPC handlers for one live session. */
   function setupSessionListeners(session: Session): void {
     if (closing) throw new Error('Desktop IPC registration is closed')
@@ -303,6 +316,7 @@ export function registerAllHandlers(
     // Idempotent: replace any listener previously registered by this window.
     const prior = activeSessions.get(session.id)
     if (prior) {
+      sessionEventBatcher.flushSession(session.id)
       prior.unsubscribeEvent()
       activeSessions.delete(session.id)
       hub.settleSession(session.id)
@@ -321,14 +335,7 @@ export function registerAllHandlers(
         seen.historyRevision += 1
       }
       if (!closing && !mainWindow.isDestroyed()) {
-        try {
-          mainWindow.webContents.send('lmcode:sessionEvent', {
-            sessionId: session.id,
-            event,
-          })
-        } catch {
-          // Renderer teardown can race the destroyed check.
-        }
+        sessionEventBatcher.push(session.id, event)
       }
     })
 
@@ -439,6 +446,7 @@ export function registerAllHandlers(
 
   async function releaseLocalSession(sessionId: string): Promise<void> {
     await terminalManager.stop(sessionId)
+    sessionEventBatcher.flushSession(sessionId)
     const entry = activeSessions.get(sessionId)
     if (entry) {
       entry.unsubscribeEvent()
@@ -1577,6 +1585,7 @@ export function registerAllHandlers(
     }
 
     runStep(cancelAllPendingInteractions)
+    runStep(() => sessionEventBatcher.dispose())
     runStep(() => hub.detachSurface('renderer'))
     for (const entry of activeSessions.values()) {
       runStep(entry.unsubscribeEvent)

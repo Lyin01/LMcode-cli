@@ -68,7 +68,7 @@ export const BashInputSchema = z
       .string()
       .optional()
       .describe(
-        'A short description for the background task. Required when run_in_background is true.',
+        "Brief 2-6 word summary of what this command checks or does (e.g. 'List workspace files', 'Check git status', 'Run unit tests'). Always provide this for both foreground and background commands so the UI shows clear step intent; required when run_in_background is true.",
       ),
     run_in_background: z
       .boolean()
@@ -263,7 +263,9 @@ function buildWindowsHostShellGuidelines(): string {
     '- Prefer `python` over `python3` on Windows. A `python3` compatibility shim is installed for each tool call and falls back to `python` or `py -3` when Git Bash resolves `python3` to a WindowsApps alias.',
     '- Do not assume `sqlite3` is installed. For SQLite inspection, prefer the Python stdlib `sqlite3` module through a verified Python interpreter, or use project-local Node/Bun database APIs.',
     '- Linux utilities like `pgrep` or `ps -ef` are NOT native to Git Bash. To query/find Windows processes, call native Windows utilities instead, such as `tasklist` (e.g., `tasklist | grep -i <name>`).',
-    '- To call PowerShell from Git Bash, wrap your command: `powershell.exe -NoProfile -Command "Get-Process -Name <name>"`. `MSYS_NO_PATHCONV=1` is preset in your env, allowing you to pass slash arguments (like `/PID`, `/F`, `/IM`) safely.',
+    '- To call PowerShell from Git Bash, NEVER wrap PowerShell `$variables` (like `$_`, `$p`, `$PSVersionTable`) in Bash double quotes `"..."` because Bash expands `$var` to empty before PowerShell runs. Wrap the script in single quotes `\'...\'` or pass it via stdin (`powershell.exe -NoProfile -Command - <<\'PS\'`), and prepend `[Console]::OutputEncoding=[Text.Encoding]::UTF8;` when output may include non-ASCII characters.',
+    '- `MSYS_NO_PATHCONV=1` is preset so Windows slash arguments (`/PID`, `/F`, `/IM`) pass through safely. Because path conversion is disabled, NEVER pass `/tmp/...` paths to native Windows executables (`node`, `python`, `powershell`): Git Bash writes `/tmp/...` to `$TEMP`, while native Windows programs resolve `/tmp/...` as `<drive>:\\tmp\\...`. Use `"$TEMP/..."`, `$(cygpath -w /tmp/...)`, or a workspace path instead.',
+    '- For slow PowerShell/WMI queries (such as `Get-AuthenticodeSignature` over many processes) or browser/build tasks, set `timeout` (e.g., `180`) instead of relying on the default 60s timeout.',
     '- Keep shell script comment lines clean. Avoid empty comment lines (`#`) if they cause syntax issues.',
   ].join('\n');
 }
@@ -322,7 +324,9 @@ export class BashTool implements BuiltinTool<BashInput> {
   }
 
   resolveExecution(args: BashInput): ToolExecution {
-    const preview = args.command.length > 50 ? `${args.command.slice(0, 50)}…` : args.command;
+    const desc = args.description?.trim()
+    const preview =
+      desc || (args.command.length > 50 ? `${args.command.slice(0, 50)}…` : args.command);
     return {
       description: args.run_in_background
         ? `Starting background: ${preview}`
@@ -358,7 +362,13 @@ export class BashTool implements BuiltinTool<BashInput> {
       GIT_TERMINAL_PROMPT: process.env['GIT_TERMINAL_PROMPT'] ?? '0',
       SHELL: this.jian.osEnv.shellPath,
       LMCODE_PID: String(process.pid),
-      ...(this.isWindowsBash ? { MSYS_NO_PATHCONV: '1' } : {}),
+      ...(this.isWindowsBash
+        ? {
+            MSYS_NO_PATHCONV: '1',
+            PYTHONUTF8: process.env['PYTHONUTF8'] ?? '1',
+            PYTHONIOENCODING: process.env['PYTHONIOENCODING'] ?? 'utf-8',
+          }
+        : {}),
     };
 
     // Merge ambient env + noninteractive knobs so tools like git / node
@@ -472,8 +482,8 @@ export class BashTool implements BuiltinTool<BashInput> {
       const builder = new ToolResultBuilder();
       const [, exitCode] = await Promise.all([
         Promise.all([
-          readStreamIntoBuilder(proc.stdout, builder),
-          readStreamIntoBuilder(proc.stderr, builder),
+          readStreamIntoBuilder(proc.stdout, builder, this.isWindowsBash),
+          readStreamIntoBuilder(proc.stderr, builder, this.isWindowsBash),
         ]),
         proc.wait(),
       ]);
@@ -634,21 +644,82 @@ function isStreamTeardownError(err: unknown): boolean {
   return err instanceof Error && err.message === 'Premature close';
 }
 
+const STREAM_LINE_BUFFER_SOFT_CAP_BYTES = 64 * 1024;
+
+function decodeLineBytes(bytes: Uint8Array, allowGb18030Fallback: boolean): string {
+  if (bytes.length === 0) return '';
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    if (allowGb18030Fallback) {
+      return new TextDecoder('gb18030', { fatal: false }).decode(bytes);
+    }
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  }
+}
+
 async function readStreamIntoBuilder(
   stream: Readable,
   builder: ToolResultBuilder,
+  allowGb18030Fallback = false,
 ): Promise<void> {
-  const decoder = new StringDecoder('utf8');
+  if (!allowGb18030Fallback) {
+    const decoder = new StringDecoder('utf8');
+    try {
+      for await (const chunk of stream) {
+        const buf: Buffer =
+          typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : (chunk as Buffer);
+        builder.write(decoder.write(buf));
+      }
+    } catch (err) {
+      if (!isStreamTeardownError(err)) throw err;
+    }
+    builder.write(decoder.end());
+    return;
+  }
+
+  let pending: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+  const flushBufferedLines = (flushRemainder: boolean): void => {
+    let start = 0;
+    while (start < pending.length) {
+      const nl = pending.indexOf(0x0a, start);
+      if (nl === -1) break;
+      builder.write(decodeLineBytes(pending.subarray(start, nl + 1), true));
+      start = nl + 1;
+    }
+    pending = start > 0 ? Buffer.from(pending.subarray(start)) : pending;
+    if (flushRemainder) {
+      if (pending.length > 0) {
+        builder.write(decodeLineBytes(pending, true));
+        pending = Buffer.alloc(0);
+      }
+      return;
+    }
+    if (pending.length >= STREAM_LINE_BUFFER_SOFT_CAP_BYTES) {
+      // Keep a tiny trailing window in case a multi-byte sequence spans chunks.
+      const cut = pending.length - 4;
+      if (cut > 0) {
+        builder.write(decodeLineBytes(pending.subarray(0, cut), true));
+        pending = Buffer.from(pending.subarray(cut));
+      }
+    }
+  };
+
   try {
     for await (const chunk of stream) {
-      const buf: Buffer =
-        typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : (chunk as Buffer);
-      builder.write(decoder.write(buf));
+      if (typeof chunk === 'string') {
+        if (pending.length > 0) flushBufferedLines(true);
+        builder.write(chunk);
+        continue;
+      }
+      const buf = chunk as Buffer;
+      pending = pending.length === 0 ? buf : Buffer.concat([pending, buf]);
+      flushBufferedLines(false);
     }
   } catch (err) {
     if (!isStreamTeardownError(err)) throw err;
   }
-  builder.write(decoder.end());
+  flushBufferedLines(true);
 }
 
 /**

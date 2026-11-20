@@ -1,8 +1,9 @@
 import type { Message } from '@/types'
-import { createContext, memo, useCallback, useContext, useState, type ReactNode } from 'react'
+import { createContext, memo, useCallback, useContext, useMemo, useState, type ReactNode } from 'react'
 import { AlertTriangle, Check, Copy, FileText, RotateCcw } from 'lucide-react'
 import { ThinkingBlock } from '@/components/ThinkingBlock'
 import { ToolCallList } from '@/components/ToolCallList'
+import { WorkflowBlock } from '@/components/WorkflowBlock'
 import { useFileContextMenu, openFileWithSystem } from '@/components/FileActionMenu'
 import {
   resolveOpenTarget,
@@ -88,7 +89,16 @@ const CodeBlockWithCopy = memo(function CodeBlockWithCopy({
   )
 })
 
-const MARKDOWN_COMPONENTS: Components = { pre: CodeBlockWithCopy, a: MarkdownLink, code: MarkdownCode }
+const MARKDOWN_COMPONENTS: Components = {
+  pre: CodeBlockWithCopy,
+  a: MarkdownLink,
+  code: MarkdownCode,
+  table: ({ children }) => (
+    <div className="lm-markdown-table">
+      <table>{children}</table>
+    </div>
+  ),
+}
 
 /** 行内代码里的输出文件：反引号包裹的本地路径渲染成可点击 chip（左键打开、右键菜单）。 */
 const FileChip = memo(function FileChip({ target, children }: { target: string; children?: ReactNode }) {
@@ -189,11 +199,11 @@ export const MessageItem = memo(function MessageItem({
     }
   }, [message.content])
 
-  // ── User: right-aligned warm bubble ────────────────────────────────
+  // ── User: right-aligned prompt ────────────────────────────────────
   if (role === 'user') {
     return (
       <div data-ui="message" className="group flex animate-fade-in justify-end">
-        <div className="relative flex max-w-[82%] flex-col gap-2 rounded-[16px] bg-[var(--lm-bg-bubble)] px-3.5 py-2.5 text-[14.5px] leading-[1.65] text-[var(--lm-text-primary)]">
+        <div className="relative flex max-w-[82%] flex-col gap-2 rounded-xl border border-[var(--lm-border)] bg-[var(--lm-bg-bubble)] px-3.5 py-2.5 text-[15px] leading-[1.72] text-[var(--lm-text-primary)]">
           {message.attachments && message.attachments.length > 0 && (
             <AttachmentStrip attachments={message.attachments} />
           )}
@@ -233,54 +243,88 @@ export const MessageItem = memo(function MessageItem({
     )
   }
 
-  // ── Assistant: avatar + flowing prose ──────────────────────────────
+  // ── Assistant: chronological workflow timeline + flowing prose ─────
   const showActions = !isStreaming && (onRegenerate !== undefined || message.content)
+  const segments = message.segments
+  const hasSegments = segments !== undefined && segments.length > 0
+  const toolCallsById = useMemo(
+    () => new Map((message.toolCalls ?? []).map((call) => [call.id, call])),
+    [message.toolCalls],
+  )
+
+  const renderMarkdownBlock = (text: string, streamingTail: boolean) =>
+    streamingTail ? (
+      // Streaming: render plain text + cursor instead of re-parsing the
+      // whole growing markdown on every delta (O(n²) otherwise). The
+      // final markdown render happens once when the turn ends.
+      <div className="lm-streaming-text whitespace-pre-wrap">
+        {text}
+        <span className="lm-cursor-blink ml-0.5 inline-block text-[var(--lm-accent-text)]">▍</span>
+      </div>
+    ) : (
+      <OpenTargetBaseDirContext.Provider value={workDir}>
+        <div data-ui="assistant-body" className="lm-markdown">
+          <Markdown
+            remarkPlugins={REMARK_PLUGINS}
+            rehypePlugins={REHYPE_PLUGINS}
+            urlTransform={markdownUrlTransform}
+            components={MARKDOWN_COMPONENTS}
+          >
+            {text}
+          </Markdown>
+        </div>
+      </OpenTargetBaseDirContext.Provider>
+    )
 
   return (
     <div data-ui="message" className="group animate-fade-in">
-      <div className="min-w-0">
-        {message.thinking && (
-          <ThinkingBlock content={message.thinking} state={message.thinkingState} />
-        )}
-
-        {message.toolCalls && message.toolCalls.length > 0 && (
-          <div className="mb-2 space-y-0.5">
-            <ToolCallList toolCalls={message.toolCalls} workDir={workDir} />
-          </div>
-        )}
-
-        <div className="relative">
-          {message.content ? (
-            isStreaming ? (
-              // Streaming: render plain text + cursor instead of re-parsing the
-              // whole growing markdown on every delta (O(n²) otherwise). The
-              // final markdown render happens once when the turn ends.
-              <div className="whitespace-pre-wrap text-[15px] leading-[1.72] text-[var(--lm-text-primary)] [font-family:var(--lm-font-serif)]">
-                {message.content}
-                <span className="lm-cursor-blink ml-0.5 inline-block text-[var(--lm-accent-text)]">▍</span>
-              </div>
-            ) : (
-              <OpenTargetBaseDirContext.Provider value={workDir}>
-                <div data-ui="assistant-body" className="lm-markdown">
-                  <Markdown
-                    remarkPlugins={REMARK_PLUGINS}
-                    rehypePlugins={REHYPE_PLUGINS}
-                    urlTransform={markdownUrlTransform}
-                    components={MARKDOWN_COMPONENTS}
-                  >
-                    {message.content}
-                  </Markdown>
+      <div className="min-w-0 relative">
+        {hasSegments ? (
+          <div className="space-y-2.5">
+            {segments.map((segment, index) => {
+              const isTail = index === segments.length - 1
+              if (segment.kind === 'work') {
+                return (
+                  <WorkflowBlock
+                    key={segment.id}
+                    segment={segment}
+                    toolCallsById={toolCallsById}
+                    workDir={workDir}
+                    isActiveSegment={isStreaming && isTail}
+                  />
+                )
+              }
+              return (
+                <div key={segment.id}>
+                  {renderMarkdownBlock(segment.text, isStreaming && isTail)}
                 </div>
-              </OpenTargetBaseDirContext.Provider>
-            )
-          ) : message.thinkingState === 'streaming' && !message.thinking ? (
-            <div className="flex items-center gap-1.5 py-1 text-[12.5px] text-[var(--lm-accent-text)] font-medium">
-              <span className="h-1.5 w-1.5 rounded-full bg-[var(--lm-accent)] animate-ping" />
-              <span>正在深度分析思考…</span>
-            </div>
-          ) : null}
+              )
+            })}
+          </div>
+        ) : (
+          <>
+            {message.thinking && (
+              <ThinkingBlock content={message.thinking} state={message.thinkingState} />
+            )}
 
-          {showActions && (
+            {message.toolCalls && message.toolCalls.length > 0 && (
+              <div className="mb-2 space-y-0.5">
+                <ToolCallList toolCalls={message.toolCalls} workDir={workDir} />
+              </div>
+            )}
+
+            {message.content ? (
+              renderMarkdownBlock(message.content, isStreaming)
+            ) : message.thinkingState === 'streaming' && !message.thinking ? (
+              <div className="flex items-center gap-1.5 py-1 text-[12.5px] font-medium text-[var(--lm-text-muted)]">
+                <span className="h-1.5 w-1.5 rounded-full bg-[var(--lm-accent)] animate-ping" />
+                <span>正在准备响应…</span>
+              </div>
+            ) : null}
+          </>
+        )}
+
+        {showActions && (
             <div className="absolute -top-2 right-0 flex items-center gap-0.5 rounded-md bg-[var(--lm-bg-elevated)] px-1 py-0.5 opacity-0 shadow-[var(--lm-shadow-soft)] transition-opacity group-hover:opacity-100">
               {onRegenerate !== undefined && (
                 <button
@@ -307,7 +351,6 @@ export const MessageItem = memo(function MessageItem({
               )}
             </div>
           )}
-        </div>
       </div>
     </div>
   )

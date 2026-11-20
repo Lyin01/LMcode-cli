@@ -43,7 +43,10 @@ export class LspRegistry {
     if (this.stopped) throw new Error('LSP registry is stopped');
     const key = `${physicalWorkspaceRoot}\0${config.command.join(' ')}`;
     const client = this.clients.get(key);
-    if (client !== undefined) return client;
+    if (client !== undefined) {
+      if (!client.hasExited) return client;
+      this.clients.delete(key);
+    }
 
     const starting = this.startingClients.get(key);
     if (starting !== undefined) return starting.promise;

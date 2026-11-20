@@ -203,6 +203,48 @@ describe('LiumirLLM completion budget', () => {
   });
 });
 
+describe('LiumirLLM stream watchdog timeouts', () => {
+  it('forwards configured first-token and idle timeouts to liumir generate()', async () => {
+    let observedFirstChunkTimeoutMs: number | undefined;
+    let observedStreamIdleTimeoutMs: number | undefined;
+    const generate: GenerateFn = async (
+      _provider,
+      _systemPrompt,
+      _tools,
+      _history,
+      _callbacks,
+      options,
+    ) => {
+      observedFirstChunkTimeoutMs = options?.firstChunkTimeoutMs;
+      observedStreamIdleTimeoutMs = options?.streamIdleTimeoutMs;
+      return {
+        id: 'response-timeout-1',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }], toolCalls: [] },
+        usage: emptyUsage(),
+        finishReason: 'completed',
+        rawFinishReason: 'stop',
+      };
+    };
+    const llm = new LiumirLLM({
+      provider,
+      modelName: 'test-model',
+      systemPrompt: 'system',
+      generate,
+      streamFirstTokenTimeoutMs: 120_000,
+      streamIdleTimeoutMs: 45_000,
+    });
+
+    await llm.chat({
+      messages: [],
+      tools: [],
+      signal: new AbortController().signal,
+    });
+
+    expect(observedFirstChunkTimeoutMs).toBe(120_000);
+    expect(observedStreamIdleTimeoutMs).toBe(45_000);
+  });
+});
+
 async function collectToolCallDeltas(
   parts: readonly StreamedMessagePart[],
 ): Promise<ToolCallDelta[]> {

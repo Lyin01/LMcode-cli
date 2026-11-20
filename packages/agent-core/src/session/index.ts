@@ -139,6 +139,7 @@ export class Session {
     this.mcp = new McpConnectionManager({
       oauthService: new McpOAuthService({ lmcodeHomeDir: options.lmcodeHomeDir }),
       log: this.log,
+      autoReconnect: true,
     });
     this.mcp.onStatusChange((entry) => {
       this.onMcpServerStatusChange(entry);

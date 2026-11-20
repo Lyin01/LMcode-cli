@@ -572,3 +572,132 @@ describe('config value env override helpers', () => {
     ).toBe(false);
   });
 });
+
+describe('config TOML round-trip fidelity', () => {
+  it('persists anchored_bootstrap, runtime feature toggles, duckduckgo, model pricing, and stream timeouts', async () => {
+    const dir = makeTempDir();
+    const configPath = join(dir, 'config.toml');
+
+    const inputToml = `
+unrestricted = false
+enable_self_healing = true
+enable_visual_audit = true
+enable_source_critic = true
+enable_spec_critic = false
+
+[providers.deepseek]
+type = "openai"
+base_url = "https://api.deepseek.com/v1"
+api_key = "sk-ds"
+
+[models."deepseek/deepseek-reasoner"]
+provider = "deepseek"
+model = "deepseek-reasoner"
+max_context_size = 131072
+
+[models."deepseek/deepseek-reasoner".pricing]
+input = 0.55
+output = 2.19
+cache_read = 0.14
+cache_write = 0.55
+
+[loop_control]
+stream_first_token_timeout_ms = 240000
+stream_idle_timeout_ms = 120000
+
+[anchored_bootstrap]
+enabled = true
+providers = ["deepseek"]
+bootstrap_tools = ["Bash", "Read", "Write", "Edit"]
+promote_on = "either"
+suppress_context = true
+suppressed_variants = ["session_context"]
+
+[services.duckduckgo]
+enabled = false
+`;
+
+    const parsed = parseConfigString(inputToml, configPath);
+    expect(parsed.unrestricted).toBe(false);
+    expect(parsed.enableSelfHealing).toBe(true);
+    expect(parsed.enableVisualAudit).toBe(true);
+    expect(parsed.enableSourceCritic).toBe(true);
+    expect(parsed.enableSpecCritic).toBe(false);
+    expect(parsed.models?.['deepseek/deepseek-reasoner']?.pricing).toEqual({
+      input: 0.55,
+      output: 2.19,
+      cacheRead: 0.14,
+      cacheWrite: 0.55,
+    });
+    expect(parsed.loopControl).toMatchObject({
+      streamFirstTokenTimeoutMs: 240000,
+      streamIdleTimeoutMs: 120000,
+    });
+    expect(parsed.anchoredBootstrap).toEqual({
+      enabled: true,
+      providers: ['deepseek'],
+      bootstrapTools: ['Bash', 'Read', 'Write', 'Edit'],
+      promoteOn: 'either',
+      suppressContext: true,
+      suppressedVariants: ['session_context'],
+    });
+    expect(parsed.services?.duckduckgo).toEqual({ enabled: false });
+
+    const patched = mergeConfigPatch(parsed, {
+      unrestricted: true,
+      enableVisualAudit: false,
+      anchoredBootstrap: {
+        enabled: false,
+        providers: ['deepseek', 'custom'],
+        promoteOn: 'tool-call',
+        suppressContext: false,
+      },
+      services: {
+        duckduckgo: { enabled: true },
+      },
+      loopControl: {
+        streamFirstTokenTimeoutMs: 0,
+        streamIdleTimeoutMs: 60000,
+      },
+    });
+    await writeConfigFile(configPath, patched);
+
+    const writtenText = await readFile(configPath, 'utf-8');
+    expect(writtenText).toContain('unrestricted = true');
+    expect(writtenText).toContain('enable_self_healing = true');
+    expect(writtenText).toContain('enable_visual_audit = false');
+    expect(writtenText).toContain('enable_source_critic = true');
+    expect(writtenText).toContain('enable_spec_critic = false');
+    expect(writtenText).toContain('cache_read = 0.14');
+    expect(writtenText).toContain('cache_write = 0.55');
+    expect(writtenText).toContain('stream_first_token_timeout_ms = 0');
+    expect(writtenText).toContain('stream_idle_timeout_ms = 60000');
+    expect(writtenText).toContain('[anchored_bootstrap]');
+    expect(writtenText).toContain('promote_on = "tool-call"');
+    expect(writtenText).toContain('[services.duckduckgo]');
+
+    const reloaded = readConfigFile(configPath);
+    expect(reloaded.unrestricted).toBe(true);
+    expect(reloaded.enableSelfHealing).toBe(true);
+    expect(reloaded.enableVisualAudit).toBe(false);
+    expect(reloaded.enableSourceCritic).toBe(true);
+    expect(reloaded.enableSpecCritic).toBe(false);
+    expect(reloaded.models?.['deepseek/deepseek-reasoner']?.pricing).toEqual({
+      input: 0.55,
+      output: 2.19,
+      cacheRead: 0.14,
+      cacheWrite: 0.55,
+    });
+    expect(reloaded.anchoredBootstrap).toMatchObject({
+      enabled: false,
+      providers: ['deepseek', 'custom'],
+      promoteOn: 'tool-call',
+      suppressContext: false,
+    });
+    expect(reloaded.services?.duckduckgo).toEqual({ enabled: true });
+    expect(reloaded.loopControl).toMatchObject({
+      streamFirstTokenTimeoutMs: 0,
+      streamIdleTimeoutMs: 60000,
+    });
+  });
+});

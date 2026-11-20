@@ -316,12 +316,13 @@ export function WelcomeScreen() {
   }
 
   return (
-    <main className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 py-10">
-      <div className="w-full max-w-[736px]">
+    <main className="lm-conversation flex min-h-0 flex-1 flex-col overflow-y-auto py-10">
+      <div className="lm-conversation-content my-auto shrink-0">
         <AgentWelcome />
 
         <div
-          className="relative rounded-[12px] border border-[var(--lm-border)] bg-[var(--lm-bg-surface)] shadow-[var(--lm-shadow-composer)] transition-[border-color,box-shadow] duration-150 focus-within:border-[var(--lm-border-strong)]"
+          data-ui="composer"
+          className="lm-composer-surface relative"
           onDragEnter={handleDragEnter}
           onDragLeave={handleDragLeave}
           onDragOver={handleDragOver}
@@ -509,7 +510,7 @@ export function WelcomeScreen() {
               type="button"
               onClick={handleSubmit}
               disabled={(!draft.trim() && attachments.length === 0) || starting}
-              className="ml-1 flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full bg-[var(--lm-accent)] text-[var(--lm-accent-fg)] transition-colors duration-150 hover:bg-[var(--lm-accent-hover)] disabled:bg-[var(--lm-bg-active)] disabled:text-[var(--lm-text-muted)]"
+              className="ml-1 flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-lg bg-[var(--lm-accent)] text-[var(--lm-accent-fg)] transition-colors duration-150 hover:bg-[var(--lm-accent-hover)] disabled:bg-[var(--lm-bg-active)] disabled:text-[var(--lm-text-muted)]"
               title={starting ? '正在创建任务…' : '开始任务'}
               aria-label="开始任务"
             >

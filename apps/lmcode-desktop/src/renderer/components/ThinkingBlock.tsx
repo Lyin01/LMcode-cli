@@ -1,5 +1,5 @@
 import { Brain, Check, ChevronDown, ChevronRight, Copy, Loader2 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import { cn } from '@/lib/utils'
 
 interface ThinkingBlockProps {
@@ -8,18 +8,10 @@ interface ThinkingBlockProps {
 }
 
 export function ThinkingBlock({ content = '', state = 'complete' }: ThinkingBlockProps) {
-  const previousState = useRef(state)
-  const [expanded, setExpanded] = useState(state === 'streaming')
+  // Default collapsed even while streaming so raw internal reasoning stays concise
+  // unless the user clicks to inspect it.
+  const [expanded, setExpanded] = useState(false)
   const [copied, setCopied] = useState(false)
-
-  useEffect(() => {
-    if (state === 'streaming') {
-      setExpanded(true)
-    } else if (previousState.current === 'streaming') {
-      setExpanded(false)
-    }
-    previousState.current = state
-  }, [state])
 
   if (state === 'hidden') return null
 

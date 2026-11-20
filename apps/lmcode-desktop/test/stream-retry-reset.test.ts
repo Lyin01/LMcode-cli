@@ -149,4 +149,54 @@ describe('desktop stream retry rewind', () => {
 
     expect(useSessionStore.getState().messages.at(-1)?.content).toBe('')
   })
+
+  it('tracks chronological interleaved work/text segments and closes streaming thinking on turn end', () => {
+    const store = useSessionStore.getState()
+    store.handleEvent('session-a', sessionEvent({ type: 'turn.started', turnId: 1, origin: { kind: 'user' } }))
+    store.handleEvent('session-a', sessionEvent({ type: 'turn.step.started', turnId: 1, step: 1, stepId: 's1' }))
+    store.handleEvent('session-a', sessionEvent({ type: 'thinking.delta', turnId: 1, delta: 'Step 1 thought' }))
+    store.handleEvent(
+      'session-a',
+      sessionEvent({ type: 'tool.call.started', turnId: 1, toolCallId: 'c1', name: 'Read', args: { path: 'a.ts' } }),
+    )
+    store.handleEvent(
+      'session-a',
+      sessionEvent({ type: 'tool.result', turnId: 1, toolCallId: 'c1', output: 'ok', isError: false }),
+    )
+    store.handleEvent('session-a', sessionEvent({ type: 'assistant.delta', turnId: 1, delta: 'Intermediate update.' }))
+    store.handleEvent('session-a', sessionEvent({ type: 'turn.step.started', turnId: 1, step: 2, stepId: 's2' }))
+    store.handleEvent(
+      'session-a',
+      sessionEvent({ type: 'tool.call.started', turnId: 1, toolCallId: 'c2', name: 'Edit', args: { path: 'a.ts' } }),
+    )
+    store.handleEvent(
+      'session-a',
+      sessionEvent({
+        type: 'turn.step.retrying',
+        turnId: 1,
+        step: 2,
+        stepId: 's2',
+        failedAttempt: 1,
+        nextAttempt: 2,
+        maxAttempts: 3,
+        delayMs: 5,
+      }),
+    )
+    expect(useSessionStore.getState().messages.at(-1)?.segments?.map((s) => s.kind)).toEqual(['work', 'text'])
+
+    store.handleEvent(
+      'session-a',
+      sessionEvent({ type: 'tool.call.started', turnId: 1, toolCallId: 'c3', name: 'Bash', args: { command: 'pnpm test' } }),
+    )
+    store.handleEvent(
+      'session-a',
+      sessionEvent({ type: 'tool.result', turnId: 1, toolCallId: 'c3', output: 'passed', isError: false }),
+    )
+    store.handleEvent('session-a', sessionEvent({ type: 'assistant.delta', turnId: 1, delta: 'Done!' }))
+    store.handleEvent('session-a', sessionEvent({ type: 'turn.ended', turnId: 1, reason: 'completed' }))
+
+    const assistant = useSessionStore.getState().messages.at(-1)!
+    expect(assistant.segments?.map((s) => s.kind)).toEqual(['work', 'text', 'work', 'text'])
+    expect(assistant.thinkingState).toBe('complete')
+  })
 })

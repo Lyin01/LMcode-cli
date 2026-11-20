@@ -811,7 +811,7 @@ describe('ToolCallDeduplicator', () => {
       expect(blocked!.output).toContain('identical arguments 3 times');
     });
 
-    it('blocks the sixth mixed mutation attempt against one canonical file', async () => {
+    it('allows more than five successful mixed mutations against one canonical file', async () => {
       const dedup = new ToolCallDeduplicator('/workspace', 'posix');
       const tools = ['Write', 'Edit', 'MultiEdit', 'Write', 'Edit'];
       const paths = ['src/a.ts', '/workspace/src/a.ts', 'src/./a.ts'];
@@ -828,25 +828,50 @@ describe('ToolCallDeduplicator', () => {
       }
 
       dedup.beginStep();
-      const blocked = dedup.checkSameStep(
+      const allowed = dedup.checkSameStep(
         'mutation-6',
         'MultiEdit',
         mutationArgs('MultiEdit', '/workspace/src/../src/a.ts', 6),
       );
-      expect(blocked).toMatchObject({ isError: true });
-      expect(blocked!.output).toContain('5 mutation attempts');
+      expect(allowed).toBeNull();
     });
 
-    it('does not combine mutation counts from different files', async () => {
+    it('blocks the fifth failed mixed mutation attempt against one canonical file', async () => {
       const dedup = new ToolCallDeduplicator('/workspace', 'posix');
-      for (let i = 0; i < 5; i += 1) {
+      const tools = ['Write', 'Edit', 'MultiEdit', 'Edit'];
+      const paths = ['src/a.ts', '/workspace/src/a.ts', 'src/./a.ts'];
+      for (const [index, tool] of tools.entries()) {
+        dedup.beginStep();
+        await runOriginal(
+          dedup,
+          `failed-${String(index)}`,
+          tool,
+          mutationArgs(tool, paths[index % paths.length]!, index),
+          errResult('old_string not found'),
+        );
+        dedup.endStep();
+      }
+
+      dedup.beginStep();
+      const blocked = dedup.checkSameStep(
+        'failed-5',
+        'MultiEdit',
+        mutationArgs('MultiEdit', '/workspace/src/../src/a.ts', 5),
+      );
+      expect(blocked).toMatchObject({ isError: true });
+      expect(blocked!.output).toContain('4 failed mutation attempts');
+    });
+
+    it('does not combine failed mutation counts from different files', async () => {
+      const dedup = new ToolCallDeduplicator('/workspace', 'posix');
+      for (let i = 0; i < 4; i += 1) {
         dedup.beginStep();
         await runOriginal(
           dedup,
           `mutation-${String(i)}`,
           'Edit',
           mutationArgs('Edit', 'a.ts', i),
-          okResult('changed'),
+          errResult('failed'),
         );
         dedup.endStep();
       }
@@ -857,19 +882,19 @@ describe('ToolCallDeduplicator', () => {
       ).toBeNull();
     });
 
-    it('applies the eight-attempt window within one large provider batch', async () => {
+    it('applies the eight-attempt sliding window within one large provider batch', async () => {
       const dedup = new ToolCallDeduplicator('/workspace', 'posix');
       dedup.beginStep();
-      for (let i = 0; i < 5; i += 1) {
+      for (let i = 0; i < 4; i += 1) {
         await runOriginal(
           dedup,
           `old-a-${String(i)}`,
           'Edit',
           mutationArgs('Edit', 'a.ts', i),
-          okResult('changed'),
+          errResult('failed'),
         );
       }
-      for (let i = 0; i < 3; i += 1) {
+      for (let i = 0; i < 4; i += 1) {
         await runOriginal(
           dedup,
           `other-${String(i)}`,
@@ -889,9 +914,9 @@ describe('ToolCallDeduplicator', () => {
 
       await runOriginal(
         dedup,
-        'other-3',
+        'other-4',
         'Edit',
-        mutationArgs('Edit', 'other-3.ts', 3),
+        mutationArgs('Edit', 'other-4.ts', 4),
         okResult('changed'),
       );
 

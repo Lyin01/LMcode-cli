@@ -12,6 +12,32 @@ export type {
   SessionEventPayload,
 } from '../../shared/ipc-types'
 
+export type WorkEntry =
+  | {
+      readonly kind: 'thinking'
+      readonly id: string
+      readonly text: string
+      readonly state: 'streaming' | 'complete'
+    }
+  | {
+      readonly kind: 'tool'
+      readonly toolCallId: string
+    }
+
+export type TimelineSegment =
+  | {
+      readonly kind: 'work'
+      readonly id: string
+      readonly entries: readonly WorkEntry[]
+      readonly startedAt?: number
+      readonly endedAt?: number
+    }
+  | {
+      readonly kind: 'text'
+      readonly id: string
+      readonly text: string
+    }
+
 export interface Message {
   id: string
   role: 'user' | 'assistant' | 'system' | 'tool'
@@ -20,6 +46,8 @@ export interface Message {
   thinking?: string
   thinkingState?: 'streaming' | 'complete' | 'hidden'
   toolCalls?: ToolCallInfo[]
+  /** Chronological work/text segments mirroring Antigravity's interleaved workflow timeline. */
+  segments?: TimelineSegment[]
   /** Visual flavor for system notices: an error (red) or a neutral notice. */
   variant?: 'error' | 'notice'
   attachments?: readonly UserAttachment[]

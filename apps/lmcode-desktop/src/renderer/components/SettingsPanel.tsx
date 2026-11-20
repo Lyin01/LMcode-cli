@@ -128,6 +128,7 @@ export function SettingsPanel({
   const [permission, setPermission] = useState<PermissionMode>('manual')
   const [version, setVersion] = useState('')
   const [saving, setSaving] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
 
   // Memory state
   const [memories, setMemories] = useState<
@@ -224,10 +225,23 @@ export function SettingsPanel({
     return () => document.removeEventListener('keydown', handleKeyDown)
   }, [open, onClose])
 
+  useEffect(() => {
+    setActionError(null)
+  }, [activeTab, open])
+
+  const formatActionError = (fallback: string, err: unknown): string => {
+    const detail = err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : null
+    return detail !== null ? `${fallback}：${detail}` : fallback
+  }
+
   const handleThinkingChange = async (value: ThinkingEffort) => {
     setSaving('thinkingLevel')
+    setActionError(null)
     try {
       await setThinkingPreference(value)
+    } catch (err) {
+      console.error('Failed to update thinking level:', err)
+      setActionError(formatActionError('保存思考深度失败', err))
     } finally {
       setSaving(null)
     }
@@ -237,10 +251,13 @@ export function SettingsPanel({
     const previous = permission
     setPermission(value)
     setSaving('permission')
+    setActionError(null)
     try {
       await setPermissionPreference(value)
-    } catch {
+    } catch (err) {
       setPermission(previous)
+      console.error('Failed to update permission mode:', err)
+      setActionError(formatActionError('保存权限模式失败', err))
     } finally {
       setSaving(null)
     }
@@ -248,6 +265,7 @@ export function SettingsPanel({
 
   const handleAnchoredBootstrapChange = async (enabled: boolean) => {
     setSaving('anchoredBootstrap')
+    setActionError(null)
     try {
       // Preserve any custom bootstrap fields (bootstrapTools, promoteOn, …)
       // while flipping the master switch.
@@ -259,6 +277,7 @@ export function SettingsPanel({
       })
     } catch (err) {
       console.error('Failed to update anchored bootstrap:', err)
+      setActionError(formatActionError('保存首轮锚定引导配置失败', err))
     } finally {
       setSaving(null)
     }
@@ -268,6 +287,7 @@ export function SettingsPanel({
     if (!currentSessionId || compacting || useSessionStore.getState().isStreaming) return
     setCompacting(true)
     setCompactResult(null)
+    setActionError(null)
     try {
       // Resolves with the compaction's real outcome, not the begin-ack.
       const result = await window.lmcodeAPI?.compactSession(currentSessionId)
@@ -280,6 +300,7 @@ export function SettingsPanel({
     } catch (err) {
       console.error('Failed to compact session:', err)
       setCompactResult('failed')
+      setActionError(formatActionError('压缩会话上下文失败', err))
     } finally {
       setCompacting(false)
     }
@@ -287,21 +308,25 @@ export function SettingsPanel({
 
   const handleExport = async () => {
     if (!currentSessionId) return
+    setActionError(null)
     try {
       await window.lmcodeAPI?.exportSession(currentSessionId)
       setExportSuccess(true)
       setTimeout(() => setExportSuccess(false), 2000)
     } catch (err) {
       console.error('Failed to export session:', err)
+      setActionError(formatActionError('导出会话记录失败', err))
     }
   }
 
   const handleDeleteMemory = async (id: string) => {
+    setActionError(null)
     try {
       await window.lmcodeAPI?.deleteMemory(id)
       setMemories((prev) => prev.filter((m) => m.id !== id))
     } catch (err) {
       console.error('Failed to delete memory:', err)
+      setActionError(formatActionError('删除记忆条目失败', err))
     }
   }
 
@@ -444,6 +469,23 @@ export function SettingsPanel({
           <div className="border-b border-[var(--lm-border)] bg-[var(--lm-bg-bubble)] px-6 py-2 text-[11px] text-[var(--lm-text-muted)]">
             设置变更会立即同步到当前打开的任务与后台 Agent 服务。
           </div>
+
+          {actionError !== null && (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-3 border-b border-[var(--lm-danger)]/25 bg-[var(--lm-danger)]/8 px-6 py-2 text-[12px] text-[var(--lm-danger)]"
+            >
+              <span className="truncate">{actionError}</span>
+              <button
+                type="button"
+                onClick={() => setActionError(null)}
+                aria-label="关闭错误提示"
+                className="shrink-0 rounded p-0.5 hover:bg-[var(--lm-danger)]/15"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
 
           {/* Tab Content Panes */}
           <div className="flex-1 overflow-y-auto p-6">

@@ -1,6 +1,9 @@
 const STORAGE_KEY = 'lmcode-sidebar-open'
 const COLLAPSED_PROJECTS_KEY = 'lmcode-sidebar-collapsed-projects'
 const WIDTH_KEY = 'lmcode-sidebar-width'
+const SESSION_VIEW_KEY = 'lmcode-sidebar-session-view'
+
+export type SidebarSessionView = 'recent' | 'project'
 
 export const SIDEBAR_MIN_WIDTH = 240
 export const SIDEBAR_MAX_WIDTH = 360
@@ -44,6 +47,22 @@ export function setStoredSidebarOpen(open: boolean): void {
     localStorage.setItem(STORAGE_KEY, String(open))
   } catch {
     // Keep the in-memory preference when persistence is unavailable.
+  }
+}
+
+export function getStoredSidebarSessionView(): SidebarSessionView {
+  try {
+    return localStorage.getItem(SESSION_VIEW_KEY) === 'recent' ? 'recent' : 'project'
+  } catch {
+    return 'project'
+  }
+}
+
+export function setStoredSidebarSessionView(view: SidebarSessionView): void {
+  try {
+    localStorage.setItem(SESSION_VIEW_KEY, view)
+  } catch {
+    // Keep the current view when storage is unavailable.
   }
 }
 

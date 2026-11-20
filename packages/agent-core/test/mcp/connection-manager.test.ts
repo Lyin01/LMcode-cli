@@ -676,6 +676,90 @@ describe('McpConnectionManager', () => {
       await rm(storeDir, { recursive: true, force: true });
     }
   }, 15000);
+
+  it('auto-reconnects a crashed stdio server when autoReconnect is enabled and caps consecutive retries', async () => {
+    const cm = new McpConnectionManager({
+      autoReconnect: {
+        maxAttempts: 2,
+        initialDelayMs: 40,
+        maxDelayMs: 80,
+        stableUptimeMs: 60_000,
+      },
+    });
+    const statuses: McpServerEntry['status'][] = [];
+    cm.onStatusChange((entry) => {
+      if (entry.name === 'flaky') statuses.push(entry.status);
+    });
+    try {
+      await cm.connectAll({
+        flaky: {
+          transport: 'stdio',
+          command: process.execPath,
+          args: [crashAfterConnectFixture],
+          env: { LMCODE_TEST_MCP_EXIT_AFTER_MS: '150' },
+          startupTimeoutMs: 4_000,
+        },
+      });
+      expect(cm.get('flaky')?.status).toBe('connected');
+
+      // Wait until the initial run + 2 auto-reconnect cycles have each connected and failed.
+      for (let i = 0; i < 160; i++) {
+        const connectedCount = statuses.filter((s) => s === 'connected').length;
+        const failedCount = statuses.filter((s) => s === 'failed').length;
+        if (connectedCount >= 3 && failedCount >= 3) break;
+        await sleep(50);
+      }
+
+      // Give extra time to verify the circuit breaker stops after maxAttempts (2 retries = 3 total connects).
+      await sleep(300);
+      const connectedCount = statuses.filter((s) => s === 'connected').length;
+      const failedCount = statuses.filter((s) => s === 'failed').length;
+      expect(connectedCount).toBe(3);
+      expect(failedCount).toBe(3);
+      expect(cm.get('flaky')?.status).toBe('failed');
+    } finally {
+      await cm.shutdown();
+    }
+  }, 20000);
+
+  it('cancels a pending auto-reconnect timer when stopServer is called', async () => {
+    const cm = new McpConnectionManager({
+      autoReconnect: {
+        maxAttempts: 3,
+        initialDelayMs: 250,
+        maxDelayMs: 500,
+      },
+    });
+    const statuses: McpServerEntry['status'][] = [];
+    cm.onStatusChange((entry) => {
+      if (entry.name === 'flaky-stop') statuses.push(entry.status);
+    });
+    try {
+      await cm.connectAll({
+        'flaky-stop': {
+          transport: 'stdio',
+          command: process.execPath,
+          args: [crashAfterConnectFixture],
+          env: { LMCODE_TEST_MCP_EXIT_AFTER_MS: '120' },
+          startupTimeoutMs: 4_000,
+        },
+      });
+      expect(cm.get('flaky-stop')?.status).toBe('connected');
+
+      for (let i = 0; i < 80; i++) {
+        if (cm.get('flaky-stop')?.status === 'failed') break;
+        await sleep(25);
+      }
+      expect(cm.get('flaky-stop')?.status).toBe('failed');
+
+      await cm.stopServer('flaky-stop');
+      await sleep(400);
+      expect(cm.get('flaky-stop')?.status).toBe('disabled');
+      expect(statuses.filter((s) => s === 'connected')).toHaveLength(1);
+    } finally {
+      await cm.shutdown();
+    }
+  }, 15000);
 });
 
 describe('Session MCP startup', () => {

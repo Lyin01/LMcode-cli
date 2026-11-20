@@ -1,10 +1,11 @@
-import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'pathe';
 
 import { z } from 'zod';
 
 import { ErrorCodes, LmcodeError } from '#/errors';
+import { atomicWrite } from '#/utils/fs';
 import type { SessionIndexEntry } from '#/session/store/session-index';
 import {
   appendSessionIndexEntry,
@@ -172,7 +173,7 @@ export class SessionStore {
       title: normalized,
       isCustomTitle: true,
     };
-    await writeFile(statePath, `${JSON.stringify(next, null, 2)}\n`, 'utf-8');
+    await atomicWrite(statePath, `${JSON.stringify(next, null, 2)}\n`);
   }
 
   async delete(id: string): Promise<void> {
@@ -213,14 +214,18 @@ export class SessionStore {
       return [];
     }
 
-    const sessions: SessionSummary[] = [];
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const id = entry.name;
-      if (!isSafeSessionId(id)) continue;
-      const dir = join(bucketDir, id);
-      sessions.push(await this.summaryFromDir(id, dir, workDir));
-    }
+    const candidates = entries
+      .filter((entry) => entry.isDirectory() && isSafeSessionId(entry.name))
+      .map((entry) => ({ id: entry.name, dir: join(bucketDir, entry.name) }));
+
+    const summaries = await mapWithConcurrency(
+      candidates,
+      SESSION_LIST_CONCURRENCY,
+      async ({ id, dir }) => this.trySummaryFromDir(id, dir, workDir),
+    );
+    const sessions = summaries.filter(
+      (summary): summary is SessionSummary => summary !== undefined,
+    );
     sessions.sort(compareSessionSummary);
     return sessions;
   }
@@ -238,13 +243,21 @@ export class SessionStore {
 
   private async listAll(): Promise<readonly SessionSummary[]> {
     const index = await readSessionIndex(this.homeDir, this.sessionsDir);
+    const indexedEntries = Array.from(index.values());
+    const summaries = await mapWithConcurrency(
+      indexedEntries,
+      SESSION_LIST_CONCURRENCY,
+      async (entry) => {
+        if (!(await isDirectory(entry.sessionDir))) return undefined;
+        return this.trySummaryFromDir(entry.sessionId, entry.sessionDir, entry.workDir);
+      },
+    );
     const sessions: SessionSummary[] = [];
     const seenAgentIds = new Set<string>();
-    for (const entry of index.values()) {
-      if (!(await isDirectory(entry.sessionDir))) continue;
-      const summary = await this.summaryFromDir(entry.sessionId, entry.sessionDir, entry.workDir);
+    for (const summary of summaries) {
+      if (summary === undefined) continue;
       sessions.push(summary);
-      seenAgentIds.add(entry.sessionId);
+      seenAgentIds.add(summary.id);
     }
 
     // Merge cc-connect sessions.
@@ -324,7 +337,23 @@ export class SessionStore {
       agents: rewriteAgentHomedirs(parsed['agents'], sourceDir, targetDir),
       custom: Object.assign({}, isRecord(parsed['custom']) ? parsed['custom'] : {}, input.metadata),
     };
-    await writeFile(statePath, `${JSON.stringify(next, null, 2)}\n`, 'utf-8');
+    await atomicWrite(statePath, `${JSON.stringify(next, null, 2)}\n`);
+  }
+
+  private async trySummaryFromDir(
+    id: string,
+    sessionDir: string,
+    workDir: string,
+  ): Promise<SessionSummary | undefined> {
+    try {
+      return await this.summaryFromDir(id, sessionDir, workDir);
+    } catch (error) {
+      // A session deleted concurrently while `list()` is scanning must not
+      // fail the whole sidebar refresh.
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+      throw error;
+    }
   }
 
   private async summaryFromDir(
@@ -332,9 +361,9 @@ export class SessionStore {
     sessionDir: string,
     workDir: string,
   ): Promise<SessionSummary> {
-    const dirStat = await stat(sessionDir);
-    const state = await readOptionalState(sessionDir);
-    const [stateInfo, wireInfo, agentsWireMtime] = await Promise.all([
+    const [dirStat, state, stateInfo, wireInfo, agentsWireMtime] = await Promise.all([
+      stat(sessionDir),
+      readOptionalState(sessionDir),
       statIfExists(join(sessionDir, 'state.json')),
       statIfExists(join(sessionDir, 'wire.jsonl')),
       latestAgentWireMtime(sessionDir),
@@ -357,6 +386,29 @@ export class SessionStore {
   }
 }
 
+const SESSION_LIST_CONCURRENCY = 16;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  mapper: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = Array.from<R>({ length: items.length });
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= items.length) return;
+      results[index] = await mapper(items[index]!);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
 function metadataFromState(state: SessionSummaryState | undefined): JsonObject | undefined {
   if (state === undefined || state.custom === undefined) return undefined;
   return state.custom as JsonObject;
@@ -371,10 +423,13 @@ async function latestAgentWireMtime(sessionDir: string): Promise<number | undefi
     return undefined;
   }
 
+  const dirs = entries.filter((entry) => entry.isDirectory());
+  if (dirs.length === 0) return undefined;
+  const infos = await Promise.all(
+    dirs.map((entry) => statIfExists(join(agentsDir, entry.name, 'wire.jsonl'))),
+  );
   let latest = 0;
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const wireInfo = await statIfExists(join(agentsDir, entry.name, 'wire.jsonl'));
+  for (const wireInfo of infos) {
     latest = Math.max(latest, wireInfo?.mtimeMs ?? 0);
   }
   return latest > 0 ? latest : undefined;

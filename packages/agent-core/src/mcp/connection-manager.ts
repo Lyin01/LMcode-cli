@@ -43,11 +43,36 @@ interface InternalEntry {
   enabledNames?: ReadonlySet<string>;
   error?: string;
   client?: RuntimeMcpClient;
+  connectedAt?: number;
+  autoReconnectAttempts: number;
+  reconnectTimer?: NodeJS.Timeout;
 }
 
 export type McpStatusListener = (entry: McpServerEntry) => void;
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 60_000;
+const DEFAULT_AUTO_RECONNECT_MAX_ATTEMPTS = 3;
+const DEFAULT_AUTO_RECONNECT_INITIAL_DELAY_MS = 2_000;
+const DEFAULT_AUTO_RECONNECT_MAX_DELAY_MS = 20_000;
+const DEFAULT_AUTO_RECONNECT_STABLE_UPTIME_MS = 60_000;
+
+export interface McpAutoReconnectOptions {
+  /** Maximum consecutive automatic reconnect attempts after an unexpected drop. Defaults to 3. */
+  readonly maxAttempts?: number;
+  /** Initial delay before the first reconnect attempt, in milliseconds. Defaults to 2000. */
+  readonly initialDelayMs?: number;
+  /** Ceiling for exponential backoff delay, in milliseconds. Defaults to 20000. */
+  readonly maxDelayMs?: number;
+  /** Uptime threshold (ms) after which consecutive failure count resets to 0. Defaults to 60000. */
+  readonly stableUptimeMs?: number;
+}
+
+interface ResolvedAutoReconnectOptions {
+  readonly maxAttempts: number;
+  readonly initialDelayMs: number;
+  readonly maxDelayMs: number;
+  readonly stableUptimeMs: number;
+}
 
 type RuntimeMcpClient = StdioMcpClient | HttpMcpClient;
 
@@ -68,6 +93,11 @@ export interface McpConnectionManagerOptions {
    * `session.log` so MCP events land in the session log too.
    */
   readonly log?: Logger;
+  /**
+   * Automatically attempt bounded exponential-backoff reconnection when a
+   * previously connected MCP server closes unexpectedly. Disabled by default.
+   */
+  readonly autoReconnect?: boolean | McpAutoReconnectOptions;
 }
 
 /**
@@ -82,6 +112,8 @@ export interface McpConnectionManagerOptions {
 export class McpConnectionManager {
   private readonly entries = new Map<string, InternalEntry>();
   private readonly listeners = new Set<McpStatusListener>();
+  private readonly pendingCleanups = new Set<Promise<void>>();
+  private readonly autoReconnectConfig: ResolvedAutoReconnectOptions | undefined;
   private initialLoad: Promise<void> = Promise.resolve();
   private initialLoadAttemptId = 0;
   private initialLoadStartedAt: number | undefined;
@@ -98,6 +130,7 @@ export class McpConnectionManager {
   constructor(private readonly options: McpConnectionManagerOptions = {}) {
     this.oauthService = options.oauthService;
     this.log = options.log ?? defaultLog;
+    this.autoReconnectConfig = resolveAutoReconnectOptions(options.autoReconnect);
   }
 
   /**
@@ -222,12 +255,17 @@ export class McpConnectionManager {
   private async connectAllNow(configs: Record<string, McpServerConfig>): Promise<void> {
     const tasks: Promise<unknown>[] = [];
     for (const [name, config] of Object.entries(configs)) {
+      const existing = this.entries.get(name);
+      if (existing !== undefined) {
+        this.cancelReconnectTimer(existing);
+      }
       const disabled = config.enabled === false;
       const entry: InternalEntry = {
         name,
         config,
         attemptId: 0,
         status: disabled ? 'disabled' : 'pending',
+        autoReconnectAttempts: 0,
       };
       this.entries.set(name, entry);
       this.emit(entry);
@@ -246,6 +284,8 @@ export class McpConnectionManager {
     if (entry.config.enabled === false) {
       throw new LmcodeError(ErrorCodes.MCP_SERVER_DISABLED, `MCP server is disabled: ${name}`);
     }
+    this.cancelReconnectTimer(entry);
+    entry.autoReconnectAttempts = 0;
     const attemptId = this.beginConnectAttempt(entry);
     await this.closeClient(entry);
     if (!this.isCurrent(entry, attemptId)) return;
@@ -271,6 +311,7 @@ export class McpConnectionManager {
       config,
       attemptId: 0,
       status: 'pending',
+      autoReconnectAttempts: 0,
     };
     this.entries.set(name, entry);
     this.emit(entry);
@@ -281,6 +322,8 @@ export class McpConnectionManager {
   async stopServer(name: string): Promise<void> {
     const entry = this.entries.get(name);
     if (entry === undefined) return;
+    this.cancelReconnectTimer(entry);
+    entry.autoReconnectAttempts = 0;
     // Invalidate any in-flight connect attempt before closing the client:
     // otherwise its completion would overwrite the `disabled` status below
     // with `connected`/`failed` and could re-register tools after the stop.
@@ -297,6 +340,8 @@ export class McpConnectionManager {
   async removeServer(name: string): Promise<void> {
     const entry = this.entries.get(name);
     if (entry === undefined) return;
+    this.cancelReconnectTimer(entry);
+    this.beginConnectAttempt(entry);
     await this.closeClient(entry);
     this.entries.delete(name);
     // Emit a synthetic 'disabled' status so listeners (ToolManager) clean up
@@ -312,14 +357,23 @@ export class McpConnectionManager {
   async shutdown(): Promise<void> {
     const entries = Array.from(this.entries.values());
     this.entries.clear();
+    for (const entry of entries) {
+      this.cancelReconnectTimer(entry);
+      this.beginConnectAttempt(entry);
+    }
     const tasks = entries.map((entry) => this.closeClient(entry));
-    await Promise.allSettled(tasks);
+    await Promise.allSettled([...tasks, ...this.pendingCleanups]);
   }
 
-  private async connectOne(entry: InternalEntry, attemptId: number): Promise<void> {
+  private async connectOne(
+    entry: InternalEntry,
+    attemptId: number,
+    fromAutoReconnect = false,
+  ): Promise<void> {
     const timeoutMs = entry.config.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
 
     let client: RuntimeMcpClient | undefined;
+    let timedOut = false;
     try {
       const startupClient = this.createClient(entry.config, entry.name);
       client = startupClient;
@@ -328,8 +382,14 @@ export class McpConnectionManager {
         this.connectAndDiscoverTools(startupClient),
         timeoutMs,
         () => {
-          // Best-effort cleanup if the startup promise is still racing.
-          void this.closeRuntimeClient(startupClient);
+          timedOut = true;
+          if (entry.client === startupClient) {
+            entry.client = undefined;
+          }
+          // Detach and tear down in the background so slow OS process-tree
+          // kills (e.g. Windows taskkill.exe) cannot stall connectAll() past
+          // startupTimeoutMs. shutdown() still awaits all tracked cleanups.
+          this.trackCleanup(this.closeRuntimeClient(startupClient));
         },
       );
       if (!this.isCurrent(entry, attemptId)) {
@@ -339,10 +399,12 @@ export class McpConnectionManager {
       entry.tools = tools;
       entry.enabledNames = computeEnabledNames(entry.config, tools);
       entry.status = 'connected';
+      entry.connectedAt = Date.now();
       this.watchForUnexpectedClose(entry, startupClient, attemptId);
+      this.emit(entry);
     } catch (error) {
       if (!this.isCurrent(entry, attemptId)) {
-        if (client !== undefined) {
+        if (client !== undefined && !timedOut) {
           await this.closeRuntimeClient(client);
         }
         return;
@@ -357,10 +419,21 @@ export class McpConnectionManager {
       entry.tools = undefined;
       entry.enabledNames = undefined;
       // Drop the client reference so a later reconnect builds a fresh one.
-      await this.closeClient(entry);
+      // When startup timed out, background teardown was already scheduled by
+      // onTimeout above.
+      if (timedOut) {
+        if (entry.client === client) {
+          entry.client = undefined;
+        }
+      } else {
+        await this.closeClient(entry);
+      }
+      if (!this.isCurrent(entry, attemptId)) return;
+      this.emit(entry);
+      if (fromAutoReconnect && entry.status === 'failed') {
+        this.scheduleAutoReconnect(entry);
+      }
     }
-    if (!this.isCurrent(entry, attemptId)) return;
-    this.emit(entry);
   }
 
   private watchForUnexpectedClose(
@@ -380,9 +453,85 @@ export class McpConnectionManager {
       entry.client = undefined;
       // Best-effort close; the transport is already gone, but this lets the
       // SDK release timers and pending request handlers.
-      void this.closeRuntimeClient(client);
+      this.trackCleanup(this.closeRuntimeClient(client));
       this.emit(entry);
+
+      if (this.autoReconnectConfig !== undefined) {
+        if (
+          entry.connectedAt !== undefined &&
+          Date.now() - entry.connectedAt >= this.autoReconnectConfig.stableUptimeMs
+        ) {
+          entry.autoReconnectAttempts = 0;
+        }
+        this.scheduleAutoReconnect(entry);
+      }
     });
+  }
+
+  private scheduleAutoReconnect(entry: InternalEntry): void {
+    const config = this.autoReconnectConfig;
+    if (config === undefined) return;
+    if (this.entries.get(entry.name) !== entry) return;
+    if (entry.config.enabled === false) return;
+    if (entry.status !== 'failed') return;
+
+    this.cancelReconnectTimer(entry);
+    if (entry.autoReconnectAttempts >= config.maxAttempts) {
+      this.log.warn('mcp server auto-reconnect exhausted', {
+        server: entry.name,
+        attempts: entry.autoReconnectAttempts,
+      });
+      return;
+    }
+
+    entry.autoReconnectAttempts += 1;
+    const attempt = entry.autoReconnectAttempts;
+    const delayMs = Math.min(
+      config.maxDelayMs,
+      config.initialDelayMs * Math.pow(2, attempt - 1),
+    );
+    this.log.info('scheduling mcp server auto-reconnect', {
+      server: entry.name,
+      attempt,
+      maxAttempts: config.maxAttempts,
+      delayMs,
+    });
+    const timer = setTimeout(() => {
+      if (entry.reconnectTimer === timer) {
+        entry.reconnectTimer = undefined;
+      }
+      void this.runAutoReconnect(entry);
+    }, delayMs);
+    timer.unref?.();
+    entry.reconnectTimer = timer;
+  }
+
+  private async runAutoReconnect(entry: InternalEntry): Promise<void> {
+    if (this.entries.get(entry.name) !== entry) return;
+    if (entry.config.enabled === false) return;
+    if (entry.status !== 'failed') return;
+    const attemptId = this.beginConnectAttempt(entry);
+    entry.status = 'pending';
+    entry.tools = undefined;
+    entry.enabledNames = undefined;
+    entry.error = undefined;
+    this.emit(entry);
+    await this.connectOne(entry, attemptId, true);
+  }
+
+  private cancelReconnectTimer(entry: InternalEntry): void {
+    if (entry.reconnectTimer === undefined) return;
+    clearTimeout(entry.reconnectTimer);
+    entry.reconnectTimer = undefined;
+  }
+
+  private trackCleanup(task: Promise<void>): void {
+    const tracked = task
+      .catch(() => {})
+      .finally(() => {
+        this.pendingCleanups.delete(tracked);
+      });
+    this.pendingCleanups.add(tracked);
   }
 
   private beginConnectAttempt(entry: InternalEntry): number {
@@ -478,6 +627,22 @@ export class McpConnectionManager {
       }
     }
   }
+}
+
+function resolveAutoReconnectOptions(
+  option: boolean | McpAutoReconnectOptions | undefined,
+): ResolvedAutoReconnectOptions | undefined {
+  if (option === undefined || option === false) return undefined;
+  const opts: McpAutoReconnectOptions = option === true ? {} : option;
+  const maxAttempts = opts.maxAttempts ?? DEFAULT_AUTO_RECONNECT_MAX_ATTEMPTS;
+  if (maxAttempts <= 0) return undefined;
+  const initialDelayMs = Math.max(10, opts.initialDelayMs ?? DEFAULT_AUTO_RECONNECT_INITIAL_DELAY_MS);
+  const maxDelayMs = Math.max(initialDelayMs, opts.maxDelayMs ?? DEFAULT_AUTO_RECONNECT_MAX_DELAY_MS);
+  const stableUptimeMs = Math.max(
+    0,
+    opts.stableUptimeMs ?? DEFAULT_AUTO_RECONNECT_STABLE_UPTIME_MS,
+  );
+  return { maxAttempts, initialDelayMs, maxDelayMs, stableUptimeMs };
 }
 
 function toPublicEntry(entry: InternalEntry): McpServerEntry {

@@ -19,11 +19,17 @@ export function StallIndicator() {
   const messages = useSessionStore((s) => s.messages)
   const streamStatus = useSessionStore((s) => s.streamStatus)
   const lastEventAtRef = useRef(Date.now())
+  const wasVisibleRef = useRef(false)
   const [now, setNow] = useState(() => Date.now())
 
   useEffect(() => {
-    lastEventAtRef.current = Date.now()
-    setNow(Date.now())
+    const ts = Date.now()
+    lastEventAtRef.current = ts
+    // Avoid calling setNow on every 60Hz streaming batch while hidden — only
+    // force an immediate re-render when clearing a currently visible notice.
+    if (wasVisibleRef.current) {
+      setNow(ts)
+    }
   }, [messages, isStreaming, streamStatus])
 
   useEffect(() => {
@@ -32,9 +38,11 @@ export function StallIndicator() {
     return () => clearInterval(timer)
   }, [isStreaming])
 
-  if (!isStreaming) return null
   const elapsedMs = now - lastEventAtRef.current
-  if (elapsedMs < STALL_THRESHOLD_MS) return null
+  const visible = isStreaming && elapsedMs >= STALL_THRESHOLD_MS
+  wasVisibleRef.current = visible
+
+  if (!visible) return null
 
   return (
     <div

@@ -1,17 +1,23 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
-import type { ReactNode } from 'react'
+import { useRef, type ReactNode } from 'react'
 import {
   Bell,
   Bot,
   CalendarClock,
+  ChevronDown,
+  Download,
   FlaskConical,
+  Folder,
   GitCompareArrows,
   GitFork,
   ListTodo,
   Moon,
   MoreHorizontal,
+  PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
   QrCode,
+  Search,
   Settings,
   SquareTerminal,
   Sun,
@@ -23,11 +29,15 @@ import { useSubagentStore } from '@/stores/subagent-store'
 import { totalUnreadCount, useInboxStore } from '@/stores/inbox-store'
 import { resolveTheme, type ThemePref } from '@/lib/theme'
 import { isNoProjectWorkDir, projectDisplayName } from '@/lib/projects'
+import { sessionDisplayTitle } from '@/lib/session-list'
 import { GoalChip } from '@/components/GoalChip'
+import type { DesktopMenuCommand } from '../../shared/menu-types'
 
 interface TopBarProps {
   sidebarOpen: boolean
   onToggleSidebar: () => void
+  canFindInConversation: boolean
+  onConversationCommand: (command: DesktopMenuCommand) => void
   onOpenInbox: () => void
   onOpenTasks: () => void
   onOpenGitReview: () => void
@@ -55,12 +65,12 @@ function formatTokens(tokens: number): string {
 
 function TopBarAction({
   label,
-  disabled = false,
+  expanded,
   onClick,
   children,
 }: {
   readonly label: string
-  readonly disabled?: boolean
+  readonly expanded?: boolean
   readonly onClick: () => void
   readonly children: ReactNode
 }) {
@@ -68,10 +78,11 @@ function TopBarAction({
     <button
       type="button"
       onClick={onClick}
-      disabled={disabled}
       aria-label={label}
+      aria-expanded={expanded}
+      aria-controls={expanded === undefined ? undefined : 'lmcode-sidebar'}
       title={label}
-      className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--lm-text-secondary)] transition-colors duration-150 hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)] disabled:cursor-not-allowed disabled:opacity-35"
+      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition-colors duration-150 hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)]"
     >
       {children}
     </button>
@@ -86,6 +97,8 @@ function TopBarAction({
 export function TopBar({
   sidebarOpen,
   onToggleSidebar,
+  canFindInConversation,
+  onConversationCommand,
   onOpenInbox,
   onOpenTasks,
   onOpenGitReview,
@@ -100,6 +113,7 @@ export function TopBar({
   onToggleTheme,
 }: TopBarProps) {
   const currentSessionId = useSessionStore((state) => state.currentSessionId)
+  const restoreConversationMenuFocus = useRef(true)
   const current = useSessionStore((state) =>
     state.sessions.find((session) => session.id === state.currentSessionId),
   )
@@ -121,14 +135,12 @@ export function TopBar({
   const inboxUnread = useInboxStore((state) => totalUnreadCount(state.items))
 
   const isNoProject = isNoProjectWorkDir(current?.workDir, noProjectWorkDir)
-  const title = current?.title?.trim() || '新任务'
-  const locationLabel = !currentSessionId
-    ? '选择项目后开始'
-    : isNoProject
-      ? '未关联项目'
-      : current?.workDir
-        ? projectDisplayName(current.workDir)
-        : '正在加载项目'
+  const title = current ? sessionDisplayTitle(current) : '新对话'
+  const locationLabel = isNoProject
+    ? '未关联项目'
+    : current?.workDir
+      ? projectDisplayName(current.workDir)
+      : '正在加载项目'
 
   const contextPercentage =
     maxContextTokens > 0
@@ -148,22 +160,85 @@ export function TopBar({
   return (
     <header
       data-ui="header"
-      className="flex h-11 shrink-0 items-center gap-1.5 bg-[var(--lm-bg-base)] pl-4 pr-2.5"
+      className="flex h-14 shrink-0 items-center gap-2.5 border-b border-[var(--lm-border)] bg-[var(--lm-bg-base)] px-4"
     >
-      {!sidebarOpen && (
-        <TopBarAction label="展开侧栏" onClick={onToggleSidebar}>
-          <PanelLeftOpen size={17} />
-        </TopBarAction>
-      )}
+      <TopBarAction
+        label={sidebarOpen ? '收起侧栏' : '展开侧栏'}
+        expanded={sidebarOpen}
+        onClick={onToggleSidebar}
+      >
+        {sidebarOpen ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}
+      </TopBarAction>
 
-      <div className="flex min-w-0 flex-1 items-baseline gap-2">
-        <h1 className="truncate text-[13px] font-medium tracking-[-0.01em] text-[var(--lm-text-primary)]">
-          {title}
-        </h1>
-        <span className="hidden min-w-0 items-center gap-1.5 text-[11px] text-[var(--lm-text-muted)] sm:flex">
-          <span aria-hidden="true" className="h-[3px] w-[3px] shrink-0 rounded-full bg-[var(--lm-text-muted)]" />
-          <span className="truncate">{locationLabel}</span>
-        </span>
+      <div className="flex min-w-0 flex-1 flex-col justify-center">
+        {currentSessionId && (
+          <span
+            className="flex min-w-0 items-center gap-1.5 text-[10.5px] leading-snug text-[var(--lm-text-muted)]"
+            title={isNoProject ? undefined : current?.workDir}
+          >
+            <Folder size={12} aria-hidden="true" className="shrink-0" />
+            <span className="truncate">{locationLabel}</span>
+          </span>
+        )}
+        <div className="flex min-w-0 items-center gap-1">
+          <h1 className="min-w-0 truncate text-[16px] font-medium leading-snug text-[var(--lm-text-primary)]" title={title}>
+            {title}
+          </h1>
+          {currentSessionId && (
+            <DropdownMenu.Root modal={false}>
+              <DropdownMenu.Trigger asChild>
+                <button
+                  type="button"
+                  aria-label="会话操作"
+                  title="会话操作"
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--lm-text-muted)] hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)] data-[state=open]:bg-[var(--lm-bg-hover)]"
+                >
+                  <ChevronDown size={15} />
+                </button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content
+                  align="start"
+                  sideOffset={6}
+                  onCloseAutoFocus={(event) => {
+                    if (!restoreConversationMenuFocus.current) event.preventDefault()
+                    restoreConversationMenuFocus.current = true
+                  }}
+                  className="z-50 min-w-44 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-bg-elevated)] p-1 shadow-[var(--lm-shadow-pop)]"
+                >
+                  <DropdownMenu.Item
+                    className={menuItemClass}
+                    onSelect={() => {
+                      restoreConversationMenuFocus.current = false
+                      onConversationCommand('rename-conversation')
+                    }}
+                  >
+                    <Pencil size={14} />
+                    重命名会话
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item
+                    className={menuItemClass}
+                    disabled={!canFindInConversation}
+                    onSelect={() => {
+                      restoreConversationMenuFocus.current = false
+                      onConversationCommand('find-in-conversation')
+                    }}
+                  >
+                    <Search size={14} />
+                    在会话中查找
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item
+                    className={menuItemClass}
+                    onSelect={() => onConversationCommand('export-conversation')}
+                  >
+                    <Download size={14} />
+                    导出会话
+                  </DropdownMenu.Item>
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+          )}
+        </div>
       </div>
 
       {currentSessionId && maxContextTokens > 0 && (

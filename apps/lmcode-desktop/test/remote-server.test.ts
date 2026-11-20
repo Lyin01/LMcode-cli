@@ -499,6 +499,29 @@ describe('RemoteServer protocol', () => {
       vi.useRealTimers()
     }
   })
+
+  it('terminates a stalled slow-consumer socket when outbound bufferedAmount exceeds the cap', async () => {
+    const opened = await openServer('backpressure-token')
+    servers.push(opened)
+
+    const ws = await connect(opened.url)
+    send(ws, { type: 'auth', token: 'backpressure-token' })
+    await nextMessage(ws, 'auth-ok')
+    expect(opened.server.clientCount).toBe(1)
+
+    const serverSocket = [...opened.server['sockets']][0]!
+    Object.defineProperty(serverSocket, 'bufferedAmount', {
+      configurable: true,
+      get: () => 9 * 1024 * 1024,
+    })
+
+    const closed = new Promise<void>((resolve) => ws.on('close', () => resolve()))
+    opened.server.broadcastState()
+    await closed
+
+    expect(ws.readyState).toBe(WebSocket.CLOSED)
+    expect(opened.server.clientCount).toBe(0)
+  })
 })
 
 describe('RemoteServer static mobile page', () => {

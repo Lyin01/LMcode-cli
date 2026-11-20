@@ -8,12 +8,15 @@ import {
   LmcodeConfigSchema,
   formatConfigValidationError,
   getDefaultConfig,
+  type AnchoredBootstrapConfig,
   type BackgroundConfig,
   type ComputerUseConfig,
+  type DuckDuckGoConfig,
   type HookDefConfig,
   type LmcodeConfig,
   type LoopControl,
   type ModelAlias,
+  type ModelPricingConfig,
   type LmcodeCliServiceConfig,
   type OAuthRef,
   type PermissionConfig,
@@ -133,6 +136,8 @@ export function transformTomlData(data: Record<string, unknown>): Record<string,
       result[targetKey] = transformLoopControlData(value);
     } else if (targetKey === 'background' && isPlainObject(value)) {
       result[targetKey] = transformPlainObject(value);
+    } else if (targetKey === 'anchoredBootstrap' && isPlainObject(value)) {
+      result[targetKey] = transformPlainObject(value);
     } else if (targetKey === 'computerUse' && isPlainObject(value)) {
       result[targetKey] = transformPlainObject(value);
     } else if (!isPlainObject(value)) {
@@ -180,7 +185,11 @@ function transformProviderData(data: Record<string, unknown>): Record<string, un
 }
 
 function transformModelData(data: Record<string, unknown>): Record<string, unknown> {
-  return transformPlainObject(data);
+  const out = transformPlainObject(data);
+  if (isPlainObject(out['pricing'])) {
+    out['pricing'] = transformPlainObject(out['pricing']);
+  }
+  return out;
 }
 
 function transformPermissionData(data: Record<string, unknown>): Record<string, unknown> {
@@ -289,12 +298,17 @@ export function configToTomlData(config: LmcodeConfig): Record<string, unknown> 
     'utilityModel',
     'planMode',
     'yolo',
+    'unrestricted',
     'defaultThinking',
     'defaultPermissionMode',
     'defaultFileSandbox',
     'defaultPlanMode',
     'mergeAllAvailableSkills',
     'extraSkillDirs',
+    'enableSelfHealing',
+    'enableVisualAudit',
+    'enableSourceCritic',
+    'enableSpecCritic',
   ];
   for (const key of scalarFields) {
     setDefined(out, camelToSnake(key), config[key]);
@@ -306,6 +320,7 @@ export function configToTomlData(config: LmcodeConfig): Record<string, unknown> 
   setSection(out, 'services', config.services, servicesToToml);
   setSection(out, 'loop_control', config.loopControl, loopControlToToml);
   setSection(out, 'background', config.background, backgroundToToml);
+  setSection(out, 'anchored_bootstrap', config.anchoredBootstrap, anchoredBootstrapToToml);
   setSection(out, 'computer_use', config.computerUse, computerUseToToml);
   setSection(out, 'permission', config.permission, permissionToToml);
   setHooks(out, config.hooks);
@@ -375,9 +390,19 @@ function modelToToml(model: ModelAlias, rawModel: unknown): Record<string, unkno
   for (const [key, value] of Object.entries(model)) {
     if (key === 'capabilities' && Array.isArray(value)) {
       out[camelToSnake(key)] = [...value];
+    } else if (key === 'pricing' && value !== undefined) {
+      out['pricing'] = modelPricingToToml(value as ModelPricingConfig);
     } else {
       setDefined(out, camelToSnake(key), value);
     }
+  }
+  return out;
+}
+
+function modelPricingToToml(pricing: ModelPricingConfig): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(pricing)) {
+    setDefined(out, camelToSnake(key), value);
   }
   return out;
 }
@@ -429,6 +454,19 @@ function servicesToToml(services: ServicesConfig, rawServices: unknown): Record<
   } else {
     delete out['lmcode_cli_fetch'];
   }
+  if (services.duckduckgo !== undefined) {
+    out['duckduckgo'] = duckDuckGoToToml(services.duckduckgo);
+  } else {
+    delete out['duckduckgo'];
+  }
+  return out;
+}
+
+function duckDuckGoToToml(config: DuckDuckGoConfig): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(config)) {
+    setDefined(out, camelToSnake(key), value);
+  }
   return out;
 }
 
@@ -468,13 +506,24 @@ function backgroundToToml(
   return out;
 }
 
+function anchoredBootstrapToToml(
+  anchoredBootstrap: AnchoredBootstrapConfig,
+  rawAnchoredBootstrap: unknown,
+): Record<string, unknown> {
+  const out = cloneRecord(rawAnchoredBootstrap);
+  for (const [key, value] of Object.entries(anchoredBootstrap)) {
+    setDefined(out, camelToSnake(key), Array.isArray(value) ? [...value] : value);
+  }
+  return out;
+}
+
 function computerUseToToml(
   computerUse: ComputerUseConfig,
   rawComputerUse: unknown,
 ): Record<string, unknown> {
   const out = cloneRecord(rawComputerUse);
   for (const [key, value] of Object.entries(computerUse)) {
-    setDefined(out, camelToSnake(key), value);
+    setDefined(out, camelToSnake(key), Array.isArray(value) ? [...value] : value);
   }
   return out;
 }

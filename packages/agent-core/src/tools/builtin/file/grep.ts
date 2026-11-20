@@ -233,13 +233,28 @@ export class GrepTool implements BuiltinTool<GrepInput> {
     const { exitCode, stderrText, bufferTruncated, stderrTruncated, timedOut } = runResult;
     let { stdoutText } = runResult;
 
-    // rg exit codes: 0 = matches, 1 = no matches, 2 = error. Timeout kills
-    // usually surface as a signal exit code; keep any complete partial records.
+    // rg exit codes: 0 = matches, 1 = no matches, 2 = error or partial I/O warning
+    // (such as a locked file on Windows). Keep valid matches whenever stderr is
+    // only per-file read/lock warnings rather than a fatal regex or root error.
+    let partialIoWarning: string | undefined;
     if (exitCode !== 0 && exitCode !== 1 && !timedOut) {
-      return {
-        isError: true,
-        output: formatRipgrepError(exitCode, stderrText, stderrTruncated),
-      };
+      const hasMatches = stdoutText.trim().length > 0;
+      const nonFatalIo = isNonFatalIoRipgrepStderr(stderrText);
+      if (!hasMatches && !nonFatalIo) {
+        return {
+          isError: true,
+          output: formatRipgrepError(exitCode, stderrText, stderrTruncated),
+        };
+      }
+      if (isFatalRipgrepStderr(stderrText)) {
+        return {
+          isError: true,
+          output: formatRipgrepError(exitCode, stderrText, stderrTruncated),
+        };
+      }
+      if (stderrText.trim().length > 0) {
+        partialIoWarning = `[Skipped unreadable/locked file(s): ${summarizeRipgrepStderr(stderrText.trim())}]`;
+      }
     }
 
     const mode = args.output_mode ?? 'files_with_matches';
@@ -320,6 +335,15 @@ export class GrepTool implements BuiltinTool<GrepInput> {
       messages.push(
         `Grep timed out after ${String(DEFAULT_TIMEOUT_MS / 1000)}s; partial results returned`,
       );
+    }
+    if (partialIoWarning !== undefined) {
+      if (mode === 'count_matches' && orderedLines.length > 0) {
+        sideChannelMessages.push(partialIoWarning);
+      } else if (orderedLines.length === 0 && filteredSensitive.size === 0 && messages.length === 0) {
+        messages.push('No matches found', partialIoWarning);
+      } else {
+        messages.push(partialIoWarning);
+      }
     }
 
     const contentIncludesLineNumbers = mode === 'content' && args['-n'] !== false;
@@ -824,6 +848,27 @@ function formatRipgrepError(
     lines.push(`[stderr truncated at ${String(MAX_OUTPUT_BYTES)} bytes]`);
   }
   return lines.join('\n');
+}
+
+const FATAL_RIPGREP_STDERR_RE =
+  /\b(?:regex parse error|error parsing glob|error parsing regex|unrecognized (?:flag|option)|unexpected argument|invalid value)\b/i;
+
+const NON_FATAL_IO_RIPGREP_RE =
+  /\(os error (?:2|3|5|13|32|33)\)|Permission denied|Access is denied|being used by another process|locked a portion of the file|另一个程序已锁定|拒绝访问/i;
+
+function isFatalRipgrepStderr(stderr: string): boolean {
+  return FATAL_RIPGREP_STDERR_RE.test(stderr);
+}
+
+function isNonFatalIoRipgrepStderr(stderr: string): boolean {
+  const trimmed = stderr.trim();
+  if (trimmed.length === 0 || isFatalRipgrepStderr(trimmed)) {
+    return false;
+  }
+  const lines = splitRgLines(trimmed)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  return lines.length > 0 && lines.every((line) => NON_FATAL_IO_RIPGREP_RE.test(line));
 }
 
 function summarizeRipgrepStderr(stderr: string): string {

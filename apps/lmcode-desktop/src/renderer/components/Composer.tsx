@@ -849,7 +849,7 @@ export function Composer({
 
       <div
         data-ui="composer"
-        className="rounded-[12px] border border-[var(--lm-border)] bg-[var(--lm-bg-surface)] shadow-[var(--lm-shadow-composer)] transition-[border-color,box-shadow] duration-150 focus-within:border-[var(--lm-border-strong)]"
+        className="lm-composer-surface"
       >
         {attachments.length > 0 && (
           <div className="px-3 pt-3">
@@ -876,7 +876,7 @@ export function Composer({
           placeholder={
             isStreaming
               ? '继续输入…（Enter 排队，Ctrl+Enter 立即转向）'
-              : '给 LMCODE 发消息…（可粘贴截图或文件，/ 查看命令）'
+              : '给 LMCODE 发消息…  输入 / 查看命令'
           }
           rows={1}
           className="block max-h-[220px] w-full resize-none bg-transparent px-4 pt-3.5 pb-2.5 text-[16px] leading-[1.55] text-[var(--lm-text-primary)] placeholder-[var(--lm-text-muted)] outline-none"
@@ -910,7 +910,7 @@ export function Composer({
                 type="button"
                 onClick={() => handleSend()}
                 disabled={!canSend || isAttaching}
-                className="flex h-[34px] w-[34px] items-center justify-center rounded-full bg-[var(--lm-accent)] text-[var(--lm-accent-fg)] transition-colors duration-150 hover:bg-[var(--lm-accent-hover)] disabled:bg-[var(--lm-bg-active)] disabled:text-[var(--lm-text-muted)]"
+                className="flex h-[34px] w-[34px] items-center justify-center rounded-lg bg-[var(--lm-accent)] text-[var(--lm-accent-fg)] transition-colors duration-150 hover:bg-[var(--lm-accent-hover)] disabled:bg-[var(--lm-bg-active)] disabled:text-[var(--lm-text-muted)]"
                 title="加入待发送队列"
                 aria-label="加入待发送队列"
               >
@@ -919,7 +919,7 @@ export function Composer({
               <button
                 type="button"
                 onClick={cancel}
-                className="flex h-[34px] w-[34px] items-center justify-center rounded-full bg-[var(--lm-bg-active)] text-[var(--lm-text-secondary)] transition-colors duration-150 hover:bg-[var(--lm-error)] hover:text-white"
+                className="flex h-[34px] w-[34px] items-center justify-center rounded-lg bg-[var(--lm-bg-active)] text-[var(--lm-text-secondary)] transition-colors duration-150 hover:bg-[var(--lm-error)] hover:text-white"
                 title="停止"
                 aria-label="停止生成"
               >
@@ -931,7 +931,7 @@ export function Composer({
               type="button"
               onClick={() => handleSend()}
               disabled={!canSend || isAttaching}
-              className="flex h-[34px] w-[34px] items-center justify-center rounded-full bg-[var(--lm-accent)] text-[var(--lm-accent-fg)] transition-colors duration-150 hover:bg-[var(--lm-accent-hover)] disabled:bg-[var(--lm-bg-active)] disabled:text-[var(--lm-text-muted)]"
+              className="flex h-[34px] w-[34px] items-center justify-center rounded-lg bg-[var(--lm-accent)] text-[var(--lm-accent-fg)] transition-colors duration-150 hover:bg-[var(--lm-accent-hover)] disabled:bg-[var(--lm-bg-active)] disabled:text-[var(--lm-text-muted)]"
               title="发送"
               aria-label="发送消息"
             >

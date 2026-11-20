@@ -21,13 +21,14 @@ import {
   Folder,
   FolderOpen,
   LoaderCircle,
+  MessageSquare,
   MoreHorizontal,
-  PanelLeftClose,
   Pencil,
   Pin,
   Plus,
   Search,
   Settings,
+  SquareTerminal,
   Trash2,
   X,
 } from 'lucide-react'
@@ -51,10 +52,12 @@ import {
 } from '@/lib/session-list'
 import {
   getStoredCollapsedProjects,
+  getStoredSidebarSessionView,
   getStoredSidebarWidth,
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
   setStoredCollapsedProjects,
+  setStoredSidebarSessionView,
   setStoredSidebarWidth,
 } from '@/lib/sidebar-preference'
 import {
@@ -65,12 +68,12 @@ import { historyToMessages } from '@/lib/history'
 
 interface SidebarProps {
   open: boolean
-  onToggle: () => void
   onOpenSettings: () => void
   onOpenMemory: () => void
   onOpenExtensions: () => void
   searchRequestNonce: number
   renameRequest: RenameConversationRequest | null
+  onRenameRequestConsumed: (nonce: number) => void
 }
 
 interface SessionListItemProps {
@@ -79,6 +82,7 @@ interface SessionListItemProps {
   readonly isPinned: boolean
   readonly activityLabel: string
   readonly renameRequestNonce: number | null
+  readonly onRenameRequestConsumed: (nonce: number) => void
   readonly pendingDeletion: PendingSessionDeletion | null
   readonly deletingId: string | null
   readonly onSelect: (id: string) => void
@@ -146,7 +150,11 @@ function SessionStatusIndicator({
       </span>
     )
   }
-  return <span aria-hidden="true" className="h-4 w-4 shrink-0" />
+  return (
+    <span aria-hidden="true" className="flex h-4 w-4 shrink-0 items-center justify-center text-[var(--lm-text-muted)]">
+      <MessageSquare size={12} />
+    </span>
+  )
 }
 
 function CollapsedProjectActivity({
@@ -203,6 +211,7 @@ const SessionListItem = memo(function SessionListItem({
   isPinned,
   activityLabel,
   renameRequestNonce,
+  onRenameRequestConsumed,
   pendingDeletion,
   deletingId,
   onSelect,
@@ -239,7 +248,8 @@ const SessionListItem = memo(function SessionListItem({
     ) return
     handledRenameNonceRef.current = renameRequestNonce
     beginRename()
-  }, [beginRename, renameRequestNonce])
+    onRenameRequestConsumed(renameRequestNonce)
+  }, [beginRename, onRenameRequestConsumed, renameRequestNonce])
 
   const confirmRename = useCallback(async () => {
     if (!editing) return
@@ -257,10 +267,10 @@ const SessionListItem = memo(function SessionListItem({
   return (
     <div
       className={cn(
-        'lm-session-row group/session mb-px flex min-h-8 w-full items-center rounded-lg px-2 text-left transition-colors duration-150',
+        'lm-session-row group/session mb-px flex min-h-9 w-full items-center rounded-md border-l-2 pl-2 pr-1 text-left transition-colors duration-150',
         isCurrent
-          ? 'bg-[var(--lm-bg-active)] text-[var(--lm-text-primary)] font-medium'
-          : 'text-[var(--lm-text-secondary)] hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)]',
+          ? 'border-[var(--lm-text-muted)] bg-[var(--lm-bg-active)] text-[var(--lm-text-primary)] font-medium'
+          : 'border-transparent text-[var(--lm-text-secondary)] hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)]',
       )}
     >
       {editing ? (
@@ -320,14 +330,14 @@ const SessionListItem = memo(function SessionListItem({
             {isPinned && (
               <Pin size={11} className="shrink-0 text-[var(--lm-accent-text)]" aria-label="已置顶" />
             )}
-            <span className={cn('min-w-0 flex-1 truncate text-[12.5px]', isCurrent && 'font-medium')}>
+            <span className={cn('min-w-0 flex-1 truncate text-[14px]', isCurrent && 'font-medium')}>
               {title}
             </span>
           </button>
 
           <span
             className={cn(
-              'ml-1 shrink-0 text-[10px] tabular-nums text-[var(--lm-text-muted)] transition-opacity group-hover/session:hidden group-focus-within/session:hidden',
+              'ml-1 shrink-0 text-[10.5px] tabular-nums text-[var(--lm-text-muted)] transition-opacity group-hover/session:hidden group-focus-within/session:hidden',
               (menuOpen || deletePending) && 'hidden',
             )}
           >
@@ -418,14 +428,17 @@ const SessionListItem = memo(function SessionListItem({
   )
 })
 
+const sessionViewButtonClass =
+  'rounded-md px-2 py-1 text-[11px] font-medium text-[var(--lm-text-muted)] transition-colors hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)] aria-pressed:bg-[var(--lm-bg-active)] aria-pressed:text-[var(--lm-text-primary)]'
+
 export function Sidebar({
   open,
-  onToggle,
   onOpenSettings,
   onOpenMemory,
   onOpenExtensions,
   searchRequestNonce,
   renameRequest,
+  onRenameRequestConsumed,
 }: SidebarProps) {
   const sessions = useSessionStore((state) => state.sessions)
   const currentSessionId = useSessionStore((state) => state.currentSessionId)
@@ -441,6 +454,7 @@ export function Sidebar({
   const { createSessionInProject } = useProjectSwitcher()
 
   const [query, setQuery] = useState('')
+  const [sessionView, setSessionView] = useState(getStoredSidebarSessionView)
   const deferredQuery = useDeferredValue(query)
   const [activityNow, setActivityNow] = useState(() => Date.now())
   const [pendingDeletion, setPendingDeletion] = useState<PendingSessionDeletion | null>(null)
@@ -478,15 +492,18 @@ export function Sidebar({
     [noProjectWorkDir, sessions],
   )
 
-  const visibleSessionIds = useMemo(
-    () =>
-      groupedSessions.flatMap((group) => {
-        const groupKey = group.workDir || '__no_project__'
-        if (!searching && collapsedProjects.has(groupKey)) return []
-        return group.sessions.map((session) => session.id)
-      }),
-    [collapsedProjects, groupedSessions, searching],
-  )
+  const visibleSessionIds = useMemo(() => {
+    if (sessionView === 'recent') return filtered.map((session) => session.id)
+    return groupedSessions.flatMap((group) => {
+      const groupKey = group.workDir || '__no_project__'
+      if (!searching && collapsedProjects.has(groupKey)) return []
+      return group.sessions.map((session) => session.id)
+    })
+  }, [collapsedProjects, filtered, groupedSessions, searching, sessionView])
+
+  useEffect(() => {
+    setStoredSidebarSessionView(sessionView)
+  }, [sessionView])
 
   useEffect(() => {
     const interval = globalThis.setInterval(() => setActivityNow(Date.now()), 60_000)
@@ -540,6 +557,15 @@ export function Sidebar({
       return next
     })
   }, [])
+
+  useEffect(() => {
+    if (renameRequest === null || visibleSessionIds.includes(renameRequest.sessionId)) return
+    if (query) setQuery('')
+    const group = groupedSessions.find((item) =>
+      item.sessions.some((session) => session.id === renameRequest.sessionId),
+    )
+    if (group !== undefined) expandProject(group.workDir || '__no_project__')
+  }, [expandProject, groupedSessions, query, renameRequest, visibleSessionIds])
 
   const registerSessionButton = useCallback((id: string, node: HTMLButtonElement | null) => {
     if (node) sessionButtonRefs.current.set(id, node)
@@ -743,63 +769,75 @@ export function Sidebar({
     [sidebarWidth],
   )
 
+  const renderSession = (session: SessionInfo) => (
+    <SessionListItem
+      key={session.id}
+      session={session}
+      isCurrent={session.id === currentSessionId}
+      isPinned={pinnedSessions.has(session.id)}
+      activityLabel={formatSessionActivity(session.updatedAt || session.createdAt, activityNow)}
+      renameRequestNonce={renameRequest?.sessionId === session.id ? renameRequest.nonce : null}
+      onRenameRequestConsumed={onRenameRequestConsumed}
+      pendingDeletion={pendingDeletion}
+      deletingId={deletingId}
+      onSelect={selectSession}
+      onRename={handleRename}
+      onExport={handleExport}
+      onExportText={handleExportText}
+      onTogglePin={handleTogglePin}
+      onDelete={handleDelete}
+      onNavigateKey={handleSessionNavigateKey}
+      registerButton={registerSessionButton}
+    />
+  )
+
   return (
     <aside
+      id="lmcode-sidebar"
       data-ui="sidebar"
-      aria-label="任务侧栏"
+      aria-label="会话侧栏"
+      inert={!open}
+      aria-hidden={!open}
       className={cn(
         'relative flex h-full shrink-0 flex-col overflow-hidden bg-[var(--lm-bg-sidebar)] transition-[width] duration-200 ease-out',
         open ? 'border-r border-[var(--lm-border)]' : 'border-r-0',
       )}
       style={{ width: open ? sidebarWidth : 0 }}
     >
-      <div className="flex h-full w-full flex-col">
-        <div className="flex h-11 items-center justify-between px-3">
-          <div className="flex min-w-0 items-baseline gap-2 pl-0.5">
-            <span
-              className="truncate text-[15px] font-medium tracking-[-0.015em] text-[var(--lm-text-primary)]"
-              style={{ fontFamily: 'var(--lm-font-serif)' }}
-            >
-              LMCODE
-            </span>
-            <span className="shrink-0 rounded-full border border-[var(--lm-border)] px-1.5 py-px text-[8.5px] font-medium uppercase tracking-[0.12em] text-[var(--lm-text-muted)]">
-              Desktop
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={onToggle}
-            aria-label="收起侧栏"
-            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--lm-text-muted)] transition-colors hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)]"
-            title="收起侧栏"
-          >
-            <PanelLeftClose size={16} />
-          </button>
+      <div className="flex h-full shrink-0 flex-col" style={{ width: sidebarWidth }}>
+        <div className="flex h-14 shrink-0 items-center gap-2.5 px-4">
+          <span aria-hidden="true" className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--lm-border-strong)] text-[var(--lm-text-secondary)]">
+            <SquareTerminal size={16} />
+          </span>
+          <span className="text-[15px] font-semibold tracking-[-0.025em] text-[var(--lm-text-primary)]">
+            LMCODE
+          </span>
         </div>
 
-        <div className="flex items-center gap-1 px-2 pb-1 pt-0.5">
+        <div className="grid shrink-0 grid-cols-2 gap-1.5 px-3 pb-2">
           <button
             type="button"
             onClick={clearCurrentSession}
-            className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 py-2 text-[13px] font-medium text-[var(--lm-text-primary)] transition-colors hover:bg-[var(--lm-bg-hover)]"
+            className="flex h-9 min-w-0 items-center justify-center gap-1.5 rounded-md border border-[var(--lm-border-strong)] px-2 text-[13px] font-medium text-[var(--lm-text-primary)] transition-colors hover:bg-[var(--lm-bg-hover)]"
           >
-            <Plus size={15} className="shrink-0 text-[var(--lm-text-muted)]" />
+            <Plus size={15} className="shrink-0" />
             <span>新建对话</span>
           </button>
           <button
             type="button"
             onClick={() => void createSession()}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--lm-text-secondary)] transition-colors hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)]"
+            className="flex h-9 min-w-0 items-center justify-center gap-1.5 rounded-md px-2 text-[13px] font-medium text-[var(--lm-text-secondary)] transition-colors hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)]"
             title="打开项目"
             aria-label="打开项目"
           >
-            <FolderOpen size={16} />
+            <FolderOpen size={15} className="shrink-0" />
+            <span>打开项目</span>
           </button>
         </div>
 
-        <ProjectPicker display="path" className="px-3 pb-2" />
+        <ProjectPicker display="path" className="shrink-0 px-3 pb-2" />
 
-        <div className="px-3 pb-1">
+        <div className="shrink-0 px-3">
           <div className="relative">
             <Search
               size={13}
@@ -819,9 +857,9 @@ export function Sidebar({
                   else event.currentTarget.blur()
                 }
               }}
-              placeholder="搜索任务或项目"
-              aria-label="搜索任务或项目"
-              className="w-full rounded-[9px] border border-transparent bg-[var(--lm-bg-hover)] py-1.5 pl-8 pr-8 text-[12px] text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] transition-colors focus:border-[var(--lm-border-strong)] focus:bg-[var(--lm-bg-surface)]"
+              placeholder="搜索会话或项目"
+              aria-label="搜索会话或项目"
+              className="h-9 w-full rounded-md border border-[var(--lm-border)] bg-transparent pl-8 pr-8 text-[13px] text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] transition-colors focus:border-[var(--lm-text-muted)] focus:bg-[var(--lm-bg-surface)]"
             />
             {query && (
               <button
@@ -844,9 +882,33 @@ export function Sidebar({
           )}
         </div>
 
+        <div className="flex shrink-0 items-center justify-between gap-2 px-4 pb-1.5 pt-3">
+          <h2 id="lmcode-session-list-label" className="text-[12px] font-medium text-[var(--lm-text-secondary)]">
+            会话
+          </h2>
+          <div role="group" aria-label="会话排列方式" className="flex gap-0.5">
+            <button
+              type="button"
+              aria-pressed={sessionView === 'recent'}
+              onClick={() => setSessionView('recent')}
+              className={sessionViewButtonClass}
+            >
+              最近
+            </button>
+            <button
+              type="button"
+              aria-pressed={sessionView === 'project'}
+              onClick={() => setSessionView('project')}
+              className={sessionViewButtonClass}
+            >
+              项目
+            </button>
+          </div>
+        </div>
+
         <nav
           data-ui="sidebar-nav"
-          aria-label="任务列表"
+          aria-labelledby="lmcode-session-list-label"
           className="min-h-0 flex-1 overflow-y-auto px-2 pb-2 pt-0.5"
         >
           {filtered.length === 0 && (
@@ -861,7 +923,7 @@ export function Sidebar({
             </div>
           )}
 
-          {groupedSessions.map((group) => {
+          {sessionView === 'recent' ? filtered.map(renderSession) : groupedSessions.map((group) => {
             const groupKey = group.workDir || '__no_project__'
             const isCollapsed = !searching && collapsedProjects.has(groupKey)
             const groupName = group.workDir ? projectDisplayName(group.workDir) : '未关联项目'
@@ -906,37 +968,13 @@ export function Sidebar({
                   )}
                 </div>
 
-                {!isCollapsed && group.sessions.map((session) => (
-                  <SessionListItem
-                    key={session.id}
-                    session={session}
-                    isCurrent={session.id === currentSessionId}
-                    isPinned={pinnedSessions.has(session.id)}
-                    activityLabel={formatSessionActivity(
-                      session.updatedAt || session.createdAt,
-                      activityNow,
-                    )}
-                    renameRequestNonce={
-                      renameRequest?.sessionId === session.id ? renameRequest.nonce : null
-                    }
-                    pendingDeletion={pendingDeletion}
-                    deletingId={deletingId}
-                    onSelect={selectSession}
-                    onRename={handleRename}
-                    onExport={handleExport}
-                    onExportText={handleExportText}
-                    onTogglePin={handleTogglePin}
-                    onDelete={handleDelete}
-                    onNavigateKey={handleSessionNavigateKey}
-                    registerButton={registerSessionButton}
-                  />
-                ))}
+                {!isCollapsed && group.sessions.map(renderSession)}
               </section>
             )
           })}
         </nav>
 
-        <div className="border-t border-[var(--lm-border)] p-1.5">
+        <div className="shrink-0 border-t border-[var(--lm-border)] p-1.5">
           <button
             type="button"
             onClick={onOpenExtensions}

@@ -126,6 +126,8 @@ const SIDE_QUESTION_SYSTEM =
   'You are a helpful coding assistant answering a quick side question. The user is in the middle of a coding session and needs a fast, concise answer. Keep your response short and focused — this is a side question, not the main task.';
 
 const EXIT_MEMORY_CLOSE_GRACE_MS = 1_000;
+const DEFAULT_STREAM_FIRST_TOKEN_TIMEOUT_MS = 180_000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 90_000;
 
 interface ExitMemoryExtraction {
   readonly abortController: AbortController;
@@ -400,6 +402,9 @@ export class Agent {
       capability: this.config.modelCapabilities,
       generate: this.generate,
       completionBudgetConfig,
+      streamFirstTokenTimeoutMs:
+        loopControl?.streamFirstTokenTimeoutMs ?? DEFAULT_STREAM_FIRST_TOKEN_TIMEOUT_MS,
+      streamIdleTimeoutMs: loopControl?.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     });
   }
 

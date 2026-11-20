@@ -4,9 +4,11 @@ import type {
   PendingInteraction,
   QueuedUserMessage,
   SessionInfo,
+  TimelineSegment,
   TokenUsageSummary,
   ToolCallInfo,
   UserAttachment,
+  WorkEntry,
 } from '@/types'
 import { summarizeUsage } from '@/lib/usage'
 import {
@@ -78,6 +80,10 @@ interface StepBaseline {
   readonly content: number
   readonly thinking: number
   readonly toolCallIds: readonly string[]
+  readonly segmentCount: number
+  readonly lastTextLength?: number
+  readonly lastWorkEntryCount?: number
+  readonly lastWorkThinkingLength?: number
 }
 
 /**
@@ -177,6 +183,201 @@ function patchLastAssistant(msgs: Message[], fn: (m: Message) => Message): Messa
   return msgs
 }
 
+let timelineSegSeq = 1
+const nextSegId = () => `seg_${timelineSegSeq++}`
+
+type WorkSegment = Extract<TimelineSegment, { readonly kind: 'work' }>
+
+function closeOpenThinking(entries: readonly WorkEntry[]): WorkEntry[] {
+  let changed = false
+  const next = entries.map((entry) => {
+    if (entry.kind === 'thinking' && entry.state === 'streaming') {
+      changed = true
+      return { ...entry, state: 'complete' as const }
+    }
+    return entry
+  })
+  return changed ? next : [...entries]
+}
+
+function appendThinkingToSegments(
+  segments: readonly TimelineSegment[],
+  delta: string,
+  now: number,
+): TimelineSegment[] {
+  if (!delta) return [...segments]
+  const next = segments.slice()
+  const last = next.at(-1)
+  if (last?.kind === 'work') {
+    const entries = last.entries.slice()
+    const tail = entries.at(-1)
+    if (tail?.kind === 'thinking') {
+      entries[entries.length - 1] = {
+        ...tail,
+        text: tail.text + delta,
+        state: 'streaming',
+      }
+    } else {
+      entries.push({
+        kind: 'thinking',
+        id: nextSegId(),
+        text: delta,
+        state: 'streaming',
+      })
+    }
+    next[next.length - 1] = {
+      ...last,
+      entries,
+      endedAt: undefined,
+    }
+    return next
+  }
+  next.push({
+    kind: 'work',
+    id: nextSegId(),
+    entries: [
+      {
+        kind: 'thinking',
+        id: nextSegId(),
+        text: delta,
+        state: 'streaming',
+      },
+    ],
+    startedAt: now,
+  })
+  return next
+}
+
+function appendToolToSegments(
+  segments: readonly TimelineSegment[],
+  toolCallId: string,
+  now: number,
+): TimelineSegment[] {
+  const next = segments.slice()
+  const last = next.at(-1)
+  if (last?.kind === 'work') {
+    if (last.entries.some((entry) => entry.kind === 'tool' && entry.toolCallId === toolCallId)) {
+      return next
+    }
+    next[next.length - 1] = {
+      ...last,
+      entries: [...closeOpenThinking(last.entries), { kind: 'tool', toolCallId }],
+      endedAt: undefined,
+    }
+    return next
+  }
+  next.push({
+    kind: 'work',
+    id: nextSegId(),
+    entries: [{ kind: 'tool', toolCallId }],
+    startedAt: now,
+  })
+  return next
+}
+
+function markToolResultInSegments(
+  segments: readonly TimelineSegment[],
+  toolCallId: string,
+  now: number,
+): TimelineSegment[] {
+  let changed = false
+  const next = segments.map((segment) => {
+    if (
+      segment.kind === 'work' &&
+      segment.entries.some((entry) => entry.kind === 'tool' && entry.toolCallId === toolCallId)
+    ) {
+      changed = true
+      return { ...segment, endedAt: now }
+    }
+    return segment
+  })
+  return changed ? next : [...segments]
+}
+
+function appendTextToSegments(
+  segments: readonly TimelineSegment[],
+  delta: string,
+  now: number,
+): TimelineSegment[] {
+  if (!delta) return [...segments]
+  const next = segments.slice()
+  const last = next.at(-1)
+  if (last?.kind === 'work') {
+    const entries = closeOpenThinking(last.entries)
+    next[next.length - 1] = {
+      ...last,
+      entries,
+      endedAt: last.endedAt ?? now,
+    }
+  }
+  const updatedLast = next.at(-1)
+  if (updatedLast?.kind === 'text') {
+    next[next.length - 1] = {
+      ...updatedLast,
+      text: updatedLast.text + delta,
+    }
+    return next
+  }
+  // Ignore isolated whitespace deltas before an opening prose block so leading
+  // newlines don't split two consecutive work phases into an empty text gap.
+  if (!delta.trim()) return next
+  next.push({
+    kind: 'text',
+    id: nextSegId(),
+    text: delta,
+  })
+  return next
+}
+
+function finalizeSegmentsOnTurnEnd(
+  segments: readonly TimelineSegment[],
+  now: number,
+): TimelineSegment[] {
+  let changed = false
+  const next = segments.map((segment) => {
+    if (segment.kind !== 'work') return segment
+    const closedEntries = closeOpenThinking(segment.entries)
+    const entriesChanged = closedEntries.some((entry, idx) => entry !== segment.entries[idx])
+    const endedAt = segment.endedAt ?? (segment.startedAt !== undefined ? now : undefined)
+    if (!entriesChanged && endedAt === segment.endedAt) return segment
+    changed = true
+    return {
+      ...segment,
+      entries: closedEntries,
+      ...(endedAt !== undefined ? { endedAt } : {}),
+    }
+  })
+  return changed ? next : [...segments]
+}
+
+function rewindSegments(
+  segments: readonly TimelineSegment[],
+  baseline: StepBaseline,
+): TimelineSegment[] {
+  const sliced: TimelineSegment[] = segments.slice(0, baseline.segmentCount)
+  if (sliced.length === 0) return sliced
+  const tailIndex = sliced.length - 1
+  const tail = sliced[tailIndex]
+  if (tail?.kind === 'text' && baseline.lastTextLength !== undefined) {
+    sliced[tailIndex] = { ...tail, text: tail.text.slice(0, baseline.lastTextLength) }
+  } else if (tail?.kind === 'work' && baseline.lastWorkEntryCount !== undefined) {
+    const entries = tail.entries.slice(0, baseline.lastWorkEntryCount)
+    const tailEntry = entries.at(-1)
+    if (
+      tailEntry?.kind === 'thinking' &&
+      baseline.lastWorkThinkingLength !== undefined
+    ) {
+      entries[entries.length - 1] = {
+        ...tailEntry,
+        text: tailEntry.text.slice(0, baseline.lastWorkThinkingLength),
+      }
+    }
+    const workTail: WorkSegment = { ...tail, entries }
+    sliced[tailIndex] = workTail
+  }
+  return sliced
+}
+
 /**
  * Pure reducer: apply one streaming Event to a session slice and return the new
  * slice. Used for both the in-view session and background sessions, so they
@@ -203,6 +404,7 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
         timestamp: Date.now(),
         thinkingState: 'streaming',
         toolCalls: [],
+        segments: [],
       }
       return { messages: [...msgs, msg], isStreaming: true, streamStatus: null }
     }
@@ -210,6 +412,9 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
     case 'turn.step.started': {
       const last = msgs.at(-1)
       if (last?.role !== 'assistant') return slice
+      const segments = last.segments ?? []
+      const tailSegment = segments.at(-1)
+      const tailWorkEntry = tailSegment?.kind === 'work' ? tailSegment.entries.at(-1) : undefined
       return {
         ...slice,
         stepBaseline: {
@@ -217,27 +422,47 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
           content: last.content.length,
           thinking: last.thinking?.length ?? 0,
           toolCallIds: (last.toolCalls ?? []).map((toolCall) => toolCall.id),
+          segmentCount: segments.length,
+          ...(tailSegment?.kind === 'text' ? { lastTextLength: tailSegment.text.length } : {}),
+          ...(tailSegment?.kind === 'work'
+            ? {
+                lastWorkEntryCount: tailSegment.entries.length,
+                ...(tailWorkEntry?.kind === 'thinking'
+                  ? { lastWorkThinkingLength: tailWorkEntry.text.length }
+                  : {}),
+              }
+            : {}),
         },
       }
     }
 
     case 'assistant.delta': {
       const ev = event as AssistantDeltaEvent
+      const now = Date.now()
       return {
         ...slice,
-        messages: patchLastAssistant(msgs, (m) => ({ ...m, content: m.content + ev.delta })),
+        messages: patchLastAssistant(msgs, (m) => ({
+          ...m,
+          content: m.content + ev.delta,
+          ...(ev.delta.trim() && m.thinkingState === 'streaming'
+            ? { thinkingState: m.thinking ? ('complete' as const) : undefined }
+            : {}),
+          segments: appendTextToSegments(m.segments ?? [], ev.delta, now),
+        })),
         streamStatus: null,
       }
     }
 
     case 'thinking.delta': {
       const ev = event as ThinkingDeltaEvent
+      const now = Date.now()
       return {
         ...slice,
         messages: patchLastAssistant(msgs, (m) => ({
           ...m,
           thinking: (m.thinking ?? '') + ev.delta,
           thinkingState: 'streaming',
+          segments: appendThinkingToSegments(m.segments ?? [], ev.delta, now),
         })),
         streamStatus: null,
       }
@@ -245,18 +470,20 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
 
     case 'tool.call.started': {
       const ev = event as ToolCallStartedEvent
+      const now = Date.now()
       const toolCall: ToolCallInfo = {
         id: ev.toolCallId,
         toolName: ev.name,
         args: JSON.stringify(ev.args, null, 2),
         status: 'running',
-        startedAt: Date.now(),
+        startedAt: now,
       }
       return {
         ...slice,
         messages: patchLastAssistant(msgs, (m) => ({
           ...m,
           toolCalls: [...(m.toolCalls ?? []), toolCall],
+          segments: appendToolToSegments(m.segments ?? [], ev.toolCallId, now),
         })),
       }
     }
@@ -286,6 +513,7 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
 
     case 'tool.result': {
       const ev = event as ToolResultEvent
+      const now = Date.now()
       // Text rides in `result` (it is also what the copy button copies) while
       // image parts stay in `resultImages`, so a screenshot never lands in the
       // card body as base64.
@@ -302,10 +530,11 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
                         ...tc,
                         status: ev.isError ? ('failed' as const) : ('completed' as const),
                         ...projection,
-                        endedAt: Date.now(),
+                        endedAt: now,
                       }
                     : tc,
                 ),
+                segments: markToolResultInSegments(m.segments ?? [], ev.toolCallId, now),
               }
             : m,
         ),
@@ -339,9 +568,16 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
 
     case 'turn.ended': {
       const ev = event as TurnEndedEvent
+      const now = Date.now()
       let lastAssistant: Message | undefined
       const patched = patchLastAssistant(msgs, (m) => {
-        const u: Message = { ...m, thinkingState: m.thinking ? 'complete' : undefined }
+        const u: Message = {
+          ...m,
+          thinkingState: m.thinking ? 'complete' : undefined,
+          ...(m.segments !== undefined
+            ? { segments: finalizeSegmentsOnTurnEnd(m.segments, now) }
+            : {}),
+        }
         lastAssistant = u
         return u
       })
@@ -444,6 +680,9 @@ function reduceMessageEvent(slice: SessionSlice, event: Event): SessionSlice {
               toolCalls: (message.toolCalls ?? []).filter((toolCall) =>
                 baseline.toolCallIds.includes(toolCall.id),
               ),
+              ...(message.segments !== undefined
+                ? { segments: rewindSegments(message.segments, baseline) }
+                : {}),
             }))
           : msgs
       return {

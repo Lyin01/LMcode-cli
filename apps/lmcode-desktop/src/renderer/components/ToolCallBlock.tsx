@@ -4,7 +4,13 @@ import { cn } from '@/lib/utils'
 import type { ToolCallInfo } from '@/types'
 import { artifactIdForToolCall, useArtifactsStore } from '@/stores/artifacts-store'
 import { pruneToolOutputCached, formatCharCount } from '@/lib/tool-pruner'
-import { toolFamily, summarizeToolArgs, summarizeToolResult, toolFilePath } from '@/lib/tool-summary'
+import {
+  describeToolIntent,
+  summarizeToolArgs,
+  summarizeToolOutcome,
+  toolFamily,
+  toolFilePath,
+} from '@/lib/tool-summary'
 import { useFileContextMenu, openFileWithSystem, FileOutputCard } from '@/components/FileActionMenu'
 import { resolveOpenTarget } from '@/lib/open-target'
 import {
@@ -107,13 +113,14 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolCall, workDir }: 
   const isFailed = toolCall.status === 'failed'
   const isCompleted = toolCall.status === 'completed'
 
-  // 运行中展示「要做什么」（参数摘要），结束后展示「做成了什么」（结果摘要）。
-  const summary = useMemo(() => {
-    if (isCompleted || isFailed) {
-      return summarizeToolResult(toolCall.toolName, toolCall.args, toolCall.result, isFailed)
-        ?? summarizeToolArgs(toolCall.toolName, toolCall.args)
-    }
-    return summarizeToolArgs(toolCall.toolName, toolCall.args)
+  // 主标题始终保留清晰意图（如「运行 检查系统服务」「读取 bash.ts」），结果只作次要后缀，不再在完成后把意图擦掉。
+  const intent = useMemo(
+    () => describeToolIntent(toolCall.toolName, toolCall.args),
+    [toolCall.toolName, toolCall.args],
+  )
+  const outcome = useMemo(() => {
+    if (!isCompleted && !isFailed) return undefined
+    return summarizeToolOutcome(toolCall.toolName, toolCall.args, toolCall.result, isFailed)
   }, [toolCall.toolName, toolCall.args, toolCall.result, isCompleted, isFailed])
 
   const prunedResult = useMemo(() => {
@@ -166,10 +173,9 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolCall, workDir }: 
 
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <ToolIcon size={13} className="text-[var(--lm-text-muted)] shrink-0" />
-          <span className="shrink-0 font-medium text-[var(--lm-text-secondary)]">{meta.title}</span>
+          <span className="shrink-0 font-medium text-[var(--lm-text-secondary)]">{intent.verb}</span>
           {filePath !== undefined && fileLabel !== undefined ? (
             <>
-              <span className="shrink-0 text-[var(--lm-text-muted)]/60">·</span>
               <span
                 role={fileTarget === null ? undefined : 'button'}
                 tabIndex={fileTarget === null ? undefined : 0}
@@ -193,19 +199,33 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolCall, workDir }: 
               >
                 {fileLabel}
               </span>
-              {summary !== undefined && summary !== fileLabel && (
+              {outcome !== undefined && outcome !== fileLabel && (
                 <>
                   <span className="shrink-0 text-[var(--lm-text-muted)]/60">·</span>
-                  <span className="truncate font-mono text-[11.5px] text-[var(--lm-text-muted)]">{summary}</span>
+                  <span className="truncate font-mono text-[11px] text-[var(--lm-text-muted)]">{outcome}</span>
                 </>
               )}
             </>
-          ) : summary ? (
+          ) : (
             <>
-              <span className="shrink-0 text-[var(--lm-text-muted)]/60">·</span>
-              <span className="truncate font-mono text-[11.5px] text-[var(--lm-text-muted)]">{summary}</span>
+              {intent.target && (
+                <span className="truncate text-[12px] text-[var(--lm-text-secondary)]">{intent.target}</span>
+              )}
+              {outcome !== undefined && outcome !== intent.target && (
+                <>
+                  <span className="shrink-0 text-[var(--lm-text-muted)]/60">·</span>
+                  <span
+                    className={cn(
+                      'truncate font-mono text-[11px]',
+                      isFailed ? 'text-[var(--lm-error)]' : 'text-[var(--lm-text-muted)]',
+                    )}
+                  >
+                    {outcome}
+                  </span>
+                </>
+              )}
             </>
-          ) : null}
+          )}
         </div>
 
         <div className="ml-auto flex shrink-0 items-center gap-2">

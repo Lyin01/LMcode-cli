@@ -973,4 +973,54 @@ describe('BashTool prompt / runtime consistency', () => {
     // (`Command failed with exit code: N`), never via a system tag.
     expect(tool.description).not.toMatch(/exit code will be provided in a system tag/);
   });
+
+  it('decodes Windows CP936/GBK stderr bytes without garbling mixed with UTF-8 lines', async () => {
+    // GBK for "无法" = CE DE B7 A8; UTF-8 line + GBK line separated by newline
+    const utf8Line = Buffer.from('utf8 line: 测试\n', 'utf8');
+    const gbkLine = Buffer.from([
+      0xce, 0xde, 0xb7, 0xa8, 0x20, 0x3a, 0x20, 0xcb, 0xf9, 0xd4, 0xda, 0xce, 0xbb, 0xd6, 0xc3,
+    ]);
+    const proc = processWithOutput({
+      stdout: utf8Line,
+      stderr: Buffer.concat([utf8Line, gbkLine]),
+      exitCode: 1,
+    });
+    const execWithEnv = vi.fn().mockResolvedValue(proc);
+    const tool = new BashTool(
+      createFakeJian({ execWithEnv, osEnv: windowsBashEnv }),
+      'C:\\Users\\me\\project',
+    );
+
+    const result = await executeTool(tool, context({ command: 'powershell -Command bad', timeout: 60 }));
+
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain('utf8 line: 测试');
+    expect(result.output).toContain('无法 : 所在位置');
+    expect(result.output).not.toContain('\ufffd');
+  });
+
+  it('sets PYTHONUTF8=1 and PYTHONIOENCODING=utf-8 by default on Windows', async () => {
+    const execWithEnv = vi.fn().mockResolvedValue(processWithOutput({ stdout: 'ok' }));
+    const tool = new BashTool(
+      createFakeJian({ execWithEnv, osEnv: windowsBashEnv }),
+      'C:\\Users\\me\\project',
+    );
+
+    await executeTool(tool, context({ command: 'python script.py', timeout: 60 }));
+
+    const spawnEnv = execWithEnv.mock.calls[0]?.[1] as Record<string, string> | undefined;
+    expect(spawnEnv?.['PYTHONUTF8']).toBe('1');
+    expect(spawnEnv?.['PYTHONIOENCODING']).toBe('utf-8');
+  });
+
+  it('documents PowerShell single-quote / heredoc rules and /tmp caveats on Windows', () => {
+    const tool = new BashTool(
+      createFakeJian({ osEnv: windowsBashEnv }),
+      'C:\\Users\\me\\project',
+    );
+
+    expect(tool.description).toContain('NEVER wrap PowerShell `$variables`');
+    expect(tool.description).toContain('OutputEncoding');
+    expect(tool.description).toContain('NEVER pass `/tmp/...` paths to native Windows');
+  });
 });

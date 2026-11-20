@@ -110,6 +110,10 @@ pub struct LoopControlConfig {
     pub micro_compaction_working_set_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_block_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_first_token_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_idle_timeout_ms: Option<u64>,
 }
 
 /// Desktop computer-use permission mode (`standard` / `bounded` / `unrestricted`).
@@ -512,6 +516,8 @@ fn loop_control_is_set(loop_control: &LoopControlConfig) -> bool {
         || loop_control.media_tool_result_image_limit.is_some()
         || loop_control.micro_compaction_working_set_tokens.is_some()
         || loop_control.compaction_block_timeout_ms.is_some()
+        || loop_control.stream_first_token_timeout_ms.is_some()
+        || loop_control.stream_idle_timeout_ms.is_some()
 }
 
 /// A model selection fully resolved against the config file.

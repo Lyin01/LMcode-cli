@@ -109,6 +109,19 @@ export interface GenerateOptions {
    * drained, before post-processing the assembled response.
    */
   onStreamEnd?: () => void;
+  /**
+   * Maximum time in milliseconds to wait for the provider to establish the
+   * response and emit the first streamed part before aborting the request with
+   * {@link APITimeoutError}. `0` or `undefined` disables the watchdog.
+   */
+  firstChunkTimeoutMs?: number;
+  /**
+   * Maximum idle gap in milliseconds between consecutive streamed parts before
+   * aborting the stalled stream with {@link APITimeoutError}. Also acts as the
+   * first-chunk timeout when `firstChunkTimeoutMs` is omitted. `0` or
+   * `undefined` disables the watchdog.
+   */
+  streamIdleTimeoutMs?: number;
 }
 
 /**

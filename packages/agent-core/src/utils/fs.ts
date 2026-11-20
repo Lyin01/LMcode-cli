@@ -70,6 +70,48 @@ function syncFd(fd: number): Promise<void> {
   });
 }
 
+const WINDOWS_RENAME_RETRY_DELAYS_MS = [15, 40, 100, 200] as const;
+
+function isTransientWindowsRenameError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function renameWithWindowsRetry(
+  tmpPath: string,
+  filePath: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<void> {
+  if (platform !== 'win32') {
+    await rename(tmpPath, filePath);
+    return;
+  }
+
+  // Node/libuv `fs.rename` on Windows maps to `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`,
+  // which atomically replaces an existing destination without deleting it first.
+  // Pre-unlinking `filePath` would create a crash/race window where the live file
+  // vanishes completely. Instead, rename directly and retry transient Windows
+  // sharing locks (antivirus scanners, search indexers, concurrent readers).
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(tmpPath, filePath);
+      return;
+    } catch (error) {
+      const waitMs = WINDOWS_RENAME_RETRY_DELAYS_MS[attempt];
+      if (!isTransientWindowsRenameError(error) || waitMs === undefined) {
+        throw error;
+      }
+      await delayMs(waitMs);
+    }
+  }
+}
+
 /**
  * Atomically write `content` to `filePath`. If the target already exists
  * it is replaced; if it does not exist it is created.
@@ -95,18 +137,7 @@ export async function atomicWrite(
     } finally {
       await fh.close();
     }
-    // Windows `fs.rename` maps to MoveFileEx and fails with EPERM if
-    // the target is held by another handle. Pre-unlinking
-    // before the rename turns this into the POSIX-style "replace" case.
-    if (process.platform === 'win32') {
-      try {
-        await unlink(filePath);
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== 'ENOENT') throw error;
-      }
-    }
-    await rename(tmpPath, filePath);
+    await renameWithWindowsRetry(tmpPath, filePath);
     renamed = true;
   } finally {
     if (!renamed) {

@@ -143,25 +143,6 @@ export class GlobTool implements BuiltinTool<GlobInput> {
     const patterns = expandedPatterns.slice(0, MAX_BRACE_PATTERNS);
 
     for (const pattern of patterns) {
-      if (startsWithDoubleStarPrefix(pattern)) {
-        let tree: string;
-        try {
-          tree = await listDirectory(this.jian, this.workspace.workspaceDir);
-        } catch {
-          tree = '(listing unavailable)';
-        }
-        return {
-          isError: true,
-          output:
-            `Pattern "${pattern}" starts with '**' which is not allowed — ` +
-            `the leading '**/' has no literal anchor in front of it and would ` +
-            `enumerate every file under the search root, typically exhausting ` +
-            `the caller's context on large trees. Use more specific patterns ` +
-            `instead, such as "src/**/*.py" or "test/**/*.py".\n\n` +
-            `Top of ${this.workspace.workspaceDir}:\n${tree}`,
-        };
-      }
-
       if (isPureWildcard(pattern)) {
         const allowedRoots = [this.workspace.workspaceDir, ...this.workspace.additionalDirs];
         const rootList = allowedRoots.map((d) => `  - ${d}`).join('\n');
@@ -352,16 +333,6 @@ function relativizeIfUnder(candidate: string, base: string, pathClass: PathClass
     return normCandidate.slice(prefix.length);
   }
   return normCandidate;
-}
-
-// Return true iff `pattern` begins with the literal sequence `**` followed
-// by a `/`. Such patterns have no literal anchor in front of the recursive
-// wildcard, so the walk has nothing to bound it on the left and would
-// descend into every top-level directory of the search root before any
-// suffix constraint can filter. Rejected up-front to match the Python Glob
-// behavior — callers must anchor with a top-level subdirectory.
-function startsWithDoubleStarPrefix(pattern: string): boolean {
-  return pattern.startsWith('**/');
 }
 
 /**

@@ -10,6 +10,8 @@ const REMOTE_FORBIDDEN_CONFIG_KEYS = [
   'defaultPlanMode',
   'defaultFileSandbox',
   'enableSelfHealing',
+  'enableVisualAudit',
+  'enableSourceCritic',
   'mergeAllAvailableSkills',
   'loopControl',
   'background',

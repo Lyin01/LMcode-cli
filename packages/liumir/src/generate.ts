@@ -1,4 +1,4 @@
-import { APIEmptyResponseError } from './errors';
+import { APIEmptyResponseError, APITimeoutError } from './errors';
 import {
   isContentPart,
   isToolCall,
@@ -100,64 +100,159 @@ export async function generate(
   // must not issue the provider request at all. Providers that do not
   // themselves honor `signal` would otherwise emit a network call that the
   // caller has explicitly cancelled.
-  if (options?.signal?.aborted) {
+  const callerSignal = options?.signal;
+  if (callerSignal?.aborted) {
     throwAbortError();
   }
 
+  const idleTimeoutMs = normalizeTimeoutMs(options?.streamIdleTimeoutMs);
+  const firstChunkTimeoutMs =
+    options?.firstChunkTimeoutMs === undefined
+      ? idleTimeoutMs
+      : normalizeTimeoutMs(options.firstChunkTimeoutMs);
+  const hasWatchdog = firstChunkTimeoutMs !== undefined || idleTimeoutMs !== undefined;
+  const watchdogController = hasWatchdog ? new AbortController() : undefined;
+  const providerSignal =
+    watchdogController === undefined
+      ? callerSignal
+      : callerSignal !== undefined
+        ? AbortSignal.any([callerSignal, watchdogController.signal])
+        : watchdogController.signal;
+  const providerOptions: GenerateOptions | undefined =
+    providerSignal !== callerSignal
+      ? { ...options, signal: providerSignal }
+      : options;
+
+  let timedOutError: APITimeoutError | undefined;
+  const awaitWithWatchdog = <T>(
+    operation: Promise<T>,
+    timeoutMs: number | undefined,
+    phase: 'first-chunk' | 'stream-idle',
+  ): Promise<T> => {
+    if (timeoutMs === undefined) return operation;
+    let timer: NodeJS.Timeout | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        const detail =
+          phase === 'first-chunk'
+            ? `Timed out waiting for first chunk after ${String(timeoutMs)}ms`
+            : `Stream stalled with no chunk received for ${String(timeoutMs)}ms`;
+        const err = new APITimeoutError(
+          `${detail} (provider: ${provider.name}, model: ${provider.modelName})`,
+        );
+        timedOutError = err;
+        watchdogController?.abort(err);
+        reject(err);
+      }, timeoutMs);
+      timer.unref();
+    });
+    // Suppress late rejections from the underlying provider call once the
+    // watchdog has already settled this race with APITimeoutError.
+    void operation.catch(() => {});
+    return Promise.race([operation, timeoutPromise]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
+  };
+
   options?.onRequestStart?.();
-  const stream = await provider.generate(systemPrompt, tools, history, options);
+  const requestStartedAt = Date.now();
+  let stream: StreamedMessage;
+  try {
+    stream = await awaitWithWatchdog(
+      provider.generate(systemPrompt, tools, history, providerOptions),
+      firstChunkTimeoutMs,
+      'first-chunk',
+    );
+  } catch (error) {
+    if (callerSignal?.aborted) throwAbortError();
+    if (timedOutError !== undefined) throw timedOutError;
+    throw error;
+  }
 
   // Post-await abort check: `provider.generate()` may have resolved before
   // noticing a mid-flight abort. Reject immediately rather than draining
   // the stream.
-  await throwIfAborted(options?.signal, stream);
+  await throwIfAborted(callerSignal, stream);
 
-  for await (const part of stream) {
-    await throwIfAborted(options?.signal, stream);
-
-    // Notify raw part callback (deep copy to avoid aliasing mutations).
-    if (callbacks?.onMessagePart !== undefined) {
-      await callbacks.onMessagePart(deepCopyPart(part));
-      await throwIfAborted(options?.signal, stream);
-    }
-
-    // Index-based routing for parallel tool call argument deltas.
-    // When a ToolCallPart arrives with an index referring to a tool call
-    // that is NOT the currently-pending one, append it directly to the
-    // correct ToolCall in message.toolCalls instead of relying on sequential
-    // merging. This prevents argument cross-contamination across parallel calls.
-    if (
-      isToolCallPart(part) &&
-      part.index !== undefined &&
-      !isPendingToolCallAtIndex(pendingPart, part.index)
-    ) {
-      const arrayIdx = toolCallIndexMap.get(part.index);
-      if (arrayIdx !== undefined) {
-        const target = message.toolCalls[arrayIdx];
-        if (target !== undefined && part.argumentsPart !== null) {
-          target.arguments =
-            target.arguments === null
-              ? part.argumentsPart
-              : target.arguments + part.argumentsPart;
-        }
-        continue;
+  const iterator = stream[Symbol.asyncIterator]();
+  let receivedAnyPart = false;
+  try {
+    while (true) {
+      let step: IteratorResult<StreamedMessagePart>;
+      if (!hasWatchdog) {
+        step = await iterator.next();
+      } else {
+        const stepTimeoutMs = receivedAnyPart
+          ? idleTimeoutMs
+          : firstChunkTimeoutMs !== undefined
+            ? Math.max(1, firstChunkTimeoutMs - (Date.now() - requestStartedAt))
+            : undefined;
+        step = await awaitWithWatchdog(
+          iterator.next(),
+          stepTimeoutMs,
+          receivedAnyPart ? 'stream-idle' : 'first-chunk',
+        );
       }
-      // Unknown index — fall through to the sequential logic as a safety net.
-    }
+      if (step.done === true) break;
+      receivedAnyPart = true;
+      const part = step.value;
 
-    if (pendingPart === null) {
-      pendingPart = part;
-    } else if (!mergeInPlace(pendingPart, part)) {
-      // Could not merge — flush the pending part and start a new one.
-      // For parallel tool calls this happens when a new ToolCall header arrives
-      // while a previous ToolCall is still pending; the flush finalizes the
-      // previous tool call into `message.toolCalls`.
-      flushPart(message, pendingPart, toolCallIndexMap);
-      pendingPart = part;
+      await throwIfAborted(callerSignal, stream, iterator);
+
+      // Notify raw part callback (deep copy to avoid aliasing mutations).
+      if (callbacks?.onMessagePart !== undefined) {
+        await callbacks.onMessagePart(deepCopyPart(part));
+        await throwIfAborted(callerSignal, stream, iterator);
+      }
+
+      // Index-based routing for parallel tool call argument deltas.
+      // When a ToolCallPart arrives with an index referring to a tool call
+      // that is NOT the currently-pending one, append it directly to the
+      // correct ToolCall in message.toolCalls instead of relying on sequential
+      // merging. This prevents argument cross-contamination across parallel calls.
+      if (
+        isToolCallPart(part) &&
+        part.index !== undefined &&
+        !isPendingToolCallAtIndex(pendingPart, part.index)
+      ) {
+        const arrayIdx = toolCallIndexMap.get(part.index);
+        if (arrayIdx !== undefined) {
+          const target = message.toolCalls[arrayIdx];
+          if (target !== undefined && part.argumentsPart !== null) {
+            target.arguments =
+              target.arguments === null
+                ? part.argumentsPart
+                : target.arguments + part.argumentsPart;
+          }
+          continue;
+        }
+        // Unknown index — fall through to the sequential logic as a safety net.
+      }
+
+      if (pendingPart === null) {
+        pendingPart = part;
+      } else if (!mergeInPlace(pendingPart, part)) {
+        // Could not merge — flush the pending part and start a new one.
+        // For parallel tool calls this happens when a new ToolCall header arrives
+        // while a previous ToolCall is still pending; the flush finalizes the
+        // previous tool call into `message.toolCalls`.
+        flushPart(message, pendingPart, toolCallIndexMap);
+        pendingPart = part;
+      }
     }
+  } catch (error) {
+    if (callerSignal?.aborted) {
+      await cancelStream(stream, iterator, false);
+      throwAbortError();
+    }
+    if (timedOutError !== undefined) {
+      await cancelStream(stream, iterator, true);
+      throw timedOutError;
+    }
+    throw error;
   }
 
-  await throwIfAborted(options?.signal, stream);
+  await throwIfAborted(callerSignal, stream, iterator);
   options?.onStreamEnd?.();
 
   // Flush the last pending part.
@@ -173,7 +268,7 @@ export async function generate(
   // Fire onToolCall for every fully-assembled tool call, in final order.
   if (callbacks?.onToolCall !== undefined) {
     for (const toolCall of message.toolCalls) {
-      await throwIfAborted(options?.signal, stream);
+      await throwIfAborted(callerSignal, stream, iterator);
       await callbacks.onToolCall(toolCall);
     }
   }
@@ -203,29 +298,66 @@ export function isThinkOnlyAssistantMessage(message: Message): boolean {
   return hasThink && !hasText && message.toolCalls.length === 0;
 }
 
+function normalizeTimeoutMs(value: number | undefined): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return undefined;
+  }
+  return value;
+}
+
 function throwAbortError(): never {
   throw new DOMException('The operation was aborted.', 'AbortError');
 }
 
-async function cancelStream(stream: StreamedMessage): Promise<void> {
+async function cancelStream(
+  stream: StreamedMessage,
+  iterator?: AsyncIterator<StreamedMessagePart>,
+  detachIterator = false,
+): Promise<void> {
   const cancelable = stream as CancelableStream;
 
   try {
     await cancelable.cancel?.();
   } catch {}
 
-  try {
-    await cancelable.return?.();
-  } catch {}
+  if (!detachIterator) {
+    try {
+      await cancelable.return?.();
+    } catch {}
+  } else {
+    try {
+      void Promise.resolve(cancelable.return?.()).catch(() => {});
+    } catch {}
+  }
+
+  if (iterator !== undefined && (iterator as unknown) !== (stream as unknown)) {
+    if (detachIterator) {
+      // On a stream stall timeout, `iterator.next()` is still pending inside
+      // the generator; awaiting `iterator.return()` would queue behind the
+      // stuck `next()` and hang forever. Trigger best-effort cleanup without
+      // blocking the timeout error from reaching the retry layer.
+      try {
+        void Promise.resolve(iterator.return?.()).catch(() => {});
+      } catch {}
+    } else {
+      try {
+        await iterator.return?.();
+      } catch {}
+    }
+  }
 }
 
-async function throwIfAborted(signal?: AbortSignal, stream?: StreamedMessage): Promise<void> {
+async function throwIfAborted(
+  signal?: AbortSignal,
+  stream?: StreamedMessage,
+  iterator?: AsyncIterator<StreamedMessagePart>,
+): Promise<void> {
   if (!signal?.aborted) {
     return;
   }
 
   if (stream !== undefined) {
-    await cancelStream(stream);
+    await cancelStream(stream, iterator);
   }
 
   throwAbortError();

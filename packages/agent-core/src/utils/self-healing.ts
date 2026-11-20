@@ -2,6 +2,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import * as vm from 'node:vm';
+import { inflateSync } from 'node:zlib';
 import { parseHTML } from 'linkedom';
 import type { Browser, BrowserType } from 'playwright-core';
 
@@ -67,6 +68,141 @@ export interface FileValidationResult {
   readonly runtime: HtmlRuntimeValidation | undefined;
   readonly screenshots: string[] | undefined;
   readonly keyframeTimesMs: number[] | undefined;
+  /**
+   * True only when every captured keyframe is a nearly uniform image (blank
+   * page or full-screen loading veil). Callers should treat the visual review
+   * as inconclusive in that case instead of rejecting the file.
+   */
+  readonly framesNearlyBlank?: boolean | undefined;
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+/** A frame counts as blank when >=99.5% of sampled pixels share one color. */
+export const BLANK_FRAME_UNIFORM_SHARE = 0.995;
+
+/**
+ * Decode a non-interlaced 8-bit PNG and report whether it is a single flat
+ * color. Sampling is quantized to a 5-bit-per-channel 64x64 grid, so the cost
+ * is bounded regardless of screenshot size. Returns null when the PNG uses an
+ * unsupported layout, letting callers distinguish "not blank" from "unknown".
+ */
+export function isNearlyUniformPng(
+  png: Buffer,
+  uniformShare: number = BLANK_FRAME_UNIFORM_SHARE,
+): boolean | null {
+  if (png.length < 8 || !png.subarray(0, 8).equals(PNG_SIGNATURE)) return null;
+
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let interlace = 0;
+  const idat: Buffer[] = [];
+  while (offset + 8 <= png.length) {
+    const length = png.readUInt32BE(offset);
+    const type = png.toString('latin1', offset + 4, offset + 8);
+    const data = png.subarray(offset + 8, offset + 8 + length);
+    if (type === 'IHDR') {
+      if (data.length < 13) return null;
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8] ?? 0;
+      colorType = data[9] ?? 0;
+      interlace = data[12] ?? 0;
+    } else if (type === 'IDAT') {
+      idat.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset += 12 + length;
+  }
+
+  const channels =
+    colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : colorType === 0 ? 1 : 0;
+  if (width <= 0 || height <= 0 || bitDepth !== 8 || interlace !== 0 || channels === 0) {
+    return null;
+  }
+  // Screenshots are ~1200x800; refuse absurd dimensions instead of allocating.
+  if (width > 8000 || height > 8000) return null;
+
+  const stride = width * channels;
+  let raw: Buffer;
+  try {
+    raw = inflateSync(Buffer.concat(idat), {
+      maxOutputLength: (stride + 1) * height,
+    });
+  } catch {
+    return null;
+  }
+  if (raw.length < (stride + 1) * height) return null;
+
+  // Undo PNG scanline filters in place so pixels can be sampled.
+  const pixels = Buffer.alloc(stride * height);
+  let cursor = 0;
+  for (let y = 0; y < height; y += 1) {
+    const filter = raw[cursor] ?? 0;
+    cursor += 1;
+    const lineStart = cursor;
+    const outStart = y * stride;
+    const prevStart = outStart - stride;
+    for (let x = 0; x < stride; x += 1) {
+      const value = raw[lineStart + x] ?? 0;
+      const left = x >= channels ? (pixels[outStart + x - channels] ?? 0) : 0;
+      const up = y > 0 ? (pixels[prevStart + x] ?? 0) : 0;
+      const upLeft = y > 0 && x >= channels ? (pixels[prevStart + x - channels] ?? 0) : 0;
+      let restored: number;
+      switch (filter) {
+        case 0:
+          restored = value;
+          break;
+        case 1:
+          restored = value + left;
+          break;
+        case 2:
+          restored = value + up;
+          break;
+        case 3:
+          restored = value + ((left + up) >> 1);
+          break;
+        case 4: {
+          const estimate = left + up - upLeft;
+          const dLeft = Math.abs(estimate - left);
+          const dUp = Math.abs(estimate - up);
+          const dUpLeft = Math.abs(estimate - upLeft);
+          restored =
+            value + (dLeft <= dUp && dLeft <= dUpLeft ? left : dUp <= dUpLeft ? up : upLeft);
+          break;
+        }
+        default:
+          return null;
+      }
+      pixels[outStart + x] = restored & 0xff;
+    }
+    cursor += stride;
+  }
+
+  const stepX = Math.max(1, Math.floor(width / 64));
+  const stepY = Math.max(1, Math.floor(height / 64));
+  const counts = new Map<number, number>();
+  let sampled = 0;
+  for (let y = 0; y < height; y += stepY) {
+    for (let x = 0; x < width; x += stepX) {
+      const i = y * stride + x * channels;
+      const r = pixels[i] ?? 0;
+      const g = channels >= 3 ? (pixels[i + 1] ?? 0) : r;
+      const b = channels >= 3 ? (pixels[i + 2] ?? 0) : r;
+      const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      sampled += 1;
+    }
+  }
+  if (sampled === 0) return null;
+  let top = 0;
+  for (const count of counts.values()) {
+    if (count > top) top = count;
+  }
+  return top / sampled >= uniformShare;
 }
 
 interface SyntaxCheckResult {
@@ -76,6 +212,7 @@ interface SyntaxCheckResult {
 
 export interface HtmlRuntimeValidationOptions {
   readonly loadPlaywright?: (() => Promise<PlaywrightRuntime | null>) | undefined;
+  readonly captureScreenshots?: boolean | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -87,6 +224,7 @@ export interface SyntaxValidationOptions {
 export interface FileValidationOptions {
   readonly loadPlaywright?: (() => Promise<PlaywrightRuntime | null>) | undefined;
   readonly loadTypeScript?: (() => Promise<TypeScriptRuntime | null>) | undefined;
+  readonly captureScreenshots?: boolean | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -579,28 +717,52 @@ export async function validateHtmlRuntime(
       page.goto(fileUrl, { waitUntil: 'load', timeout: 5000 }),
       options.signal,
     );
+    // `load` fires before CDN bundles, fonts and module graphs settle. Give the
+    // page a short quiet-network window so checks do not run mid-boot.
+    await awaitWithSignal(
+      page.waitForLoadState('networkidle', { timeout: 2000 }).catch(() => {}),
+      options.signal,
+    );
 
-    const screenshots: string[] = [];
+    const captureScreenshots = options.captureScreenshots !== false;
     const isCanvasAnimation =
       content.includes('<canvas') &&
       (content.includes('requestAnimationFrame') || content.includes('getContext'));
 
-    if (isCanvasAnimation) {
-      let lastAt = 0;
-      for (const at of RUNTIME_KEYFRAME_TIMES_MS) {
-        const wait = at - lastAt;
-        lastAt = at;
-        if (wait > 0) await sleepWithSignal(wait, options.signal);
+    let screenshots: string[] | undefined;
+    let keyframeTimesMs: number[] | undefined;
+    let framesNearlyBlank: boolean | undefined;
+
+    if (captureScreenshots) {
+      screenshots = [];
+      if (isCanvasAnimation) {
+        let lastAt = 0;
+        for (const at of RUNTIME_KEYFRAME_TIMES_MS) {
+          const wait = at - lastAt;
+          lastAt = at;
+          if (wait > 0) await sleepWithSignal(wait, options.signal);
+          const buf = await awaitWithSignal(page.screenshot({ type: 'png' }), options.signal);
+          screenshots.push(buf.toString('base64'));
+        }
+      } else {
+        await sleepWithSignal(2000, options.signal);
         const buf = await awaitWithSignal(page.screenshot({ type: 'png' }), options.signal);
         screenshots.push(buf.toString('base64'));
       }
-    } else {
-      await sleepWithSignal(2000, options.signal);
-      const buf = await awaitWithSignal(page.screenshot({ type: 'png' }), options.signal);
-      screenshots.push(buf.toString('base64'));
-    }
 
-    const keyframeTimesMs = isCanvasAnimation ? [...RUNTIME_KEYFRAME_TIMES_MS] : [2000];
+      keyframeTimesMs = isCanvasAnimation ? [...RUNTIME_KEYFRAME_TIMES_MS] : [2000];
+
+      // A canvas that renders the same flat color at every keyframe is almost
+      // always blank or still covered by a loading veil. That is not evidence of
+      // a defect the model should "fix", so mark it inconclusive for callers.
+      const blankVerdicts = isCanvasAnimation
+        ? screenshots.map((shot) => isNearlyUniformPng(Buffer.from(shot, 'base64')))
+        : [];
+      framesNearlyBlank =
+        blankVerdicts.length > 0 && blankVerdicts.every((verdict) => verdict === true);
+    } else {
+      await sleepWithSignal(800, options.signal);
+    }
 
     if (errorsMap.size > 0) {
       const formattedErrors: string[] = [];
@@ -628,6 +790,7 @@ export async function validateHtmlRuntime(
         runtime: { status: 'failed' },
         screenshots,
         keyframeTimesMs,
+        framesNearlyBlank,
       };
     }
     return {
@@ -636,6 +799,7 @@ export async function validateHtmlRuntime(
       runtime: { status: 'passed' },
       screenshots,
       keyframeTimesMs,
+      framesNearlyBlank,
     };
   } catch (error: unknown) {
     if (options.signal?.aborted === true) options.signal.throwIfAborted();

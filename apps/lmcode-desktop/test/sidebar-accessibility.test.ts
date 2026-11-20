@@ -7,12 +7,12 @@ import type { SessionStore } from '@/stores/session-store'
 
 const sidebarProps = {
   open: true,
-  onToggle: vi.fn(),
   onOpenSettings: vi.fn(),
   onOpenMemory: vi.fn(),
   onOpenExtensions: vi.fn(),
   searchRequestNonce: 0,
   renameRequest: null,
+  onRenameRequestConsumed: vi.fn(),
 }
 
 let sidebarState: SessionStore
@@ -47,13 +47,14 @@ describe('desktop sidebar accessibility contract', () => {
 
   afterEach(() => {
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
   })
 
   it('renders task navigation and the consolidated action menu with accessible names', () => {
     const html = renderToStaticMarkup(createElement(Sidebar, sidebarProps))
 
-    expect(html).toContain('aria-label="任务侧栏"')
-    expect(html).toContain('aria-label="收起侧栏"')
+    expect(html).toContain('aria-label="会话侧栏"')
+    expect(html).toContain('role="group" aria-label="会话排列方式"')
     expect(html).toContain('aria-current="page"')
     expect(html).toContain('aria-label="打开任务操作：发布检查"')
   })

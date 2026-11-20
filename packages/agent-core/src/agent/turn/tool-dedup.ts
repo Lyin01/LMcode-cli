@@ -84,7 +84,7 @@ const FILE_MUTATING_TOOLS = new Set(['Edit', 'MultiEdit', 'Write']);
 const MUTATING_TOOLS = new Set([...FILE_MUTATING_TOOLS, 'Bash']);
 
 const EXACT_MUTATION_STORM_THRESHOLD = 3;
-const TARGET_MUTATION_STORM_THRESHOLD = 6;
+const TARGET_FAILURE_STORM_THRESHOLD = 5;
 
 interface ReadRange {
   readonly start: number;
@@ -102,6 +102,7 @@ interface StormCall {
   readonly exactKey: string;
   readonly targetKey: string;
   readonly displayTarget: string;
+  failed: boolean;
 }
 
 interface ReadObservation {
@@ -208,6 +209,7 @@ function stormCall(
     exactKey,
     targetKey: pathKey === undefined ? exactKey : `file ${pathKey}`,
     displayTarget: path ?? canonicalDedupArgs(args),
+    failed: false,
   };
 }
 
@@ -388,6 +390,7 @@ export class ToolCallDeduplicator {
   // Storm Breaker sliding window (persisted across steps within one turn).
   private stepStormCalls: StormCall[] = [];
   private readonly stormWindow: StormCall[] = [];
+  private readonly pendingStormCallByCallId = new Map<string, StormCall>();
   private readonly stormWindowSize = 8;
 
   constructor(
@@ -440,6 +443,7 @@ export class ToolCallDeduplicator {
     this.pendingReadInvalidations.clear();
     this.stepReadInvalidations = [];
     this.stepStormCalls = [];
+    this.pendingStormCallByCallId.clear();
   }
 
   isSameStepDuplicate(toolCallId: string): boolean {
@@ -544,14 +548,14 @@ export class ToolCallDeduplicator {
           isError: true,
         };
       }
-      const targetCount = priorCalls.filter(
-        (call) => call.targetKey === candidateStormCall.targetKey,
+      const failedTargetCount = priorCalls.filter(
+        (call) => call.targetKey === candidateStormCall.targetKey && call.failed,
       ).length;
-      if (targetCount >= TARGET_MUTATION_STORM_THRESHOLD - 1) {
+      if (failedTargetCount >= TARGET_FAILURE_STORM_THRESHOLD - 1) {
         return {
           output:
-            `Storm Breaker: ${candidateStormCall.displayTarget} already had ${String(targetCount)} mutation attempts in the recent window. ` +
-            'Re-read only the unresolved section, identify a concrete remaining defect, or finish if validation already passed.',
+            `Storm Breaker: ${candidateStormCall.displayTarget} already had ${String(failedTargetCount)} failed mutation attempts in the recent window. ` +
+            'Re-read only the unresolved section, inspect the errors, or choose a different approach.',
           isError: true,
         };
       }
@@ -563,7 +567,10 @@ export class ToolCallDeduplicator {
 
     this.stepDeferreds.set(key, makeDeferred<ExecutableToolResult>());
     this.originalCallIndex.set(toolCallId, index);
-    if (candidateStormCall !== undefined) this.stepStormCalls.push(candidateStormCall);
+    if (candidateStormCall !== undefined) {
+      this.stepStormCalls.push(candidateStormCall);
+      this.pendingStormCallByCallId.set(toolCallId, candidateStormCall);
+    }
     return null;
   }
 
@@ -583,6 +590,11 @@ export class ToolCallDeduplicator {
   ): Promise<ExecutableToolResult> {
     const invalidation = this.pendingReadInvalidations.get(toolCallId);
     this.pendingReadInvalidations.delete(toolCallId);
+    const stormEntry = this.pendingStormCallByCallId.get(toolCallId);
+    this.pendingStormCallByCallId.delete(toolCallId);
+    if (stormEntry !== undefined) {
+      stormEntry.failed = result.isError === true;
+    }
 
     // Use the key recorded at registration time, NOT a fresh key from the args
     // passed here — the loop may have rewritten args via updatedArgs.

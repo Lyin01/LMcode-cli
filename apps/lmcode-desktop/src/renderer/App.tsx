@@ -159,6 +159,10 @@ export default function App() {
     return menuRequestNonceRef.current
   }, [])
 
+  const handleRenameRequestConsumed = useCallback((nonce: number) => {
+    setRenameRequest((current) => current?.nonce === nonce ? null : current)
+  }, [])
+
   const handleCommandPaletteRequestConsumed = useCallback((nonce: number) => {
     setCommandPaletteRequest((current) => current?.nonce === nonce ? null : current)
   }, [])
@@ -295,6 +299,7 @@ export default function App() {
         const mapped: SessionInfo[] = rawSessions.map((s) => ({
           id: s.id,
           title: s.title,
+          lastPrompt: s.lastPrompt,
           workDir: s.workDir,
           createdAt: s.createdAt,
           updatedAt: s.updatedAt,
@@ -514,12 +519,12 @@ export default function App() {
       <div className="flex min-h-0 w-full flex-1 overflow-hidden">
         <Sidebar
           open={sidebarOpen}
-          onToggle={() => setSidebarOpen((v) => !v)}
           onOpenSettings={handleOpenSettings}
           onOpenMemory={handleOpenMemory}
           onOpenExtensions={handleOpenExtensions}
           searchRequestNonce={searchRequestNonce}
           renameRequest={renameRequest}
+          onRenameRequestConsumed={handleRenameRequestConsumed}
         />
 
         <div
@@ -529,6 +534,8 @@ export default function App() {
           <TopBar
             sidebarOpen={sidebarOpen}
             onToggleSidebar={() => setSidebarOpen((v) => !v)}
+            canFindInConversation={messageCount > 0}
+            onConversationCommand={handleMenuCommand}
             onOpenInbox={handleOpenInbox}
             onOpenTasks={handleToggleTasks}
             onOpenGitReview={handleOpenGitReview}

@@ -826,3 +826,51 @@ describe('buildExitExtractionPrompt', () => {
     expect(line).toContain('修复 换行 任务');
   });
 });
+
+describe('SQLite schema indexes and single-query vector search', () => {
+  it('creates idx_memos_recorded_at and returns complete memo metadata from searchByVector', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'lmcode-memory-index-test-'));
+    const store = new MemoryMemoStore(dir);
+    try {
+      store.setEmbeddingEngine(fakeEmbeddingEngine);
+      await store.init();
+
+      const memoA = makeMemo({
+        userNeed: 'closest match need',
+        approach: 'single join query',
+        outcome: '完成',
+        whatWorked: 'direct column mapping',
+        tags: ['sqlite', 'perf'],
+        kind: 'preference',
+      });
+      const memoB = makeMemo({
+        userNeed: 'unrelated topic',
+        approach: 'something else',
+      });
+      await store.append(memoA);
+      await store.append(memoB);
+      await store.flushEmbeddings();
+
+      const results = await store.searchByVector(new Float32Array([1, 0]));
+      expect(results).toHaveLength(1);
+      expect(results[0]!.memo.id).toBe(memoA.id);
+      expect(results[0]!.memo.tags).toEqual(['sqlite', 'perf']);
+      expect(results[0]!.memo.kind).toBe('preference');
+      expect(results[0]!.memo.whatWorked).toBe('direct column mapping');
+
+      await store.close();
+      const db = new DatabaseSync(join(dir, 'memory', 'memos.sqlite'));
+      try {
+        const indexes = db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'memos'")
+          .all() as Array<{ name: string }>;
+        expect(indexes.map((row) => row.name)).toContain('idx_memos_recorded_at');
+      } finally {
+        db.close();
+      }
+    } finally {
+      await store.close().catch(() => {});
+      await removeTempDir(dir);
+    }
+  });
+});

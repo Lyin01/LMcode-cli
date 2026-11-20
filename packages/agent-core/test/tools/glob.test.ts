@@ -281,25 +281,24 @@ describe('GlobTool', () => {
     });
   });
 
-  it('rejects "**/" prefix patterns even with a literal anchor', async () => {
-    // py rejects every pattern starting with "**/". TS only rejects pure-
-    // wildcard patterns and accepts "**/*.py" because the `.py` literal
-    // anchors the walk. Test as a lockdown of the py contract — expected
-    // to fail under the current TS policy.
-    const glob = vi.fn();
+  it('accepts "**/" prefix patterns when anchored by a literal suffix', async () => {
+    const glob = vi.fn().mockReturnValue(
+      asyncPaths(['/workspace/src/main.py', '/workspace/src/nested/helper.py']),
+    );
     const tool = new GlobTool(
       createFakeJian({
         glob,
-        iterdir: vi.fn().mockReturnValue(asyncPaths([])),
-        stat: vi.fn().mockResolvedValue(stat(0, 0o040000)),
+        stat: vi.fn().mockResolvedValue(stat(1)),
       }),
       workspace,
     );
 
     const result = await executeTool(tool, context({ pattern: '**/*.py' }));
 
-    expect(result).toMatchObject({ isError: true });
-    expect(result.output).toMatch(/starts with '\*\*' which is not allowed/);
+    expect(result.isError).not.toBe(true);
+    expect(result.output).toContain('main.py');
+    expect(result.output).toContain('helper.py');
+    expect(glob).toHaveBeenCalledWith('/workspace', '**/*.py', { caseSensitive: true });
   });
 
   it('walks safe recursive patterns with a literal subdirectory anchor', async () => {
@@ -398,8 +397,7 @@ describe('GlobTool', () => {
     expect(result.output).toContain(`Only the first ${String(MAX_MATCHES)} matches are returned`);
   });
 
-  it('includes a directory listing in the rejection message for "**/" patterns', async () => {
-    // py rejection includes the top-level directory listing as a hint.
+  it('includes a directory listing in the rejection message for pure-wildcard patterns', async () => {
     const iterdir = vi
       .fn()
       .mockReturnValue(asyncPaths(['/workspace/file1.txt', '/workspace/file2.py', '/workspace/src', '/workspace/docs']));
@@ -413,11 +411,11 @@ describe('GlobTool', () => {
       workspace,
     );
 
-    const result = await executeTool(tool, context({ pattern: '**/*.txt' }));
+    const result = await executeTool(tool, context({ pattern: '**/' }));
 
     expect(result).toMatchObject({ isError: true });
-    expect(result.output).toMatch(/starts with '\*\*' which is not allowed/);
-    expect(result.output).toContain('Use more specific patterns instead');
+    expect(result.output).toContain('is a pure wildcard');
+    expect(result.output).toContain('Add an extension ("**/*.md")');
     expect(result.output).toContain('file1.txt');
     expect(result.output).toContain('file2.py');
     expect(result.output).toContain('src');
@@ -443,22 +441,23 @@ describe('GlobTool', () => {
     expect(result.output).toContain(`Found ${String(MAX_MATCHES)} matches`);
   });
 
-  it('rejects "**/" patterns with literal subdirectory anchors after the prefix', async () => {
-    const glob = vi.fn();
+  it('accepts "**/" patterns with literal subdirectory anchors after the prefix', async () => {
+    const glob = vi.fn().mockReturnValue(
+      asyncPaths(['/workspace/src/main/app.py', '/workspace/src/main/config.py']),
+    );
     const tool = new GlobTool(
       createFakeJian({
         glob,
-        iterdir: vi.fn().mockReturnValue(asyncPaths([])),
-        stat: vi.fn().mockResolvedValue(stat(0, 0o040000)),
+        stat: vi.fn().mockResolvedValue(stat(1)),
       }),
       workspace,
     );
 
     const result = await executeTool(tool, context({ pattern: '**/main/*.py' }));
 
-    expect(result).toMatchObject({ isError: true });
-    expect(result.output).toMatch(/starts with '\*\*' which is not allowed/);
-    expect(glob).not.toHaveBeenCalled();
+    expect(result.isError).not.toBe(true);
+    expect(result.output).toContain('app.py');
+    expect(glob).toHaveBeenCalledWith('/workspace', '**/main/*.py', { caseSensitive: true });
   });
 
   it('matches dotfiles like .gitlab-ci.yml under a simple "*.yml" pattern', async () => {

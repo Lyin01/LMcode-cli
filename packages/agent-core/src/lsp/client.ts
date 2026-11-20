@@ -33,6 +33,7 @@ interface JsonRpcMessage {
 
 const SEVERITY_LABELS = ['Error', 'Warning', 'Information', 'Hint'];
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
+const HEADER_SEPARATOR = Buffer.from('\r\n\r\n', 'ascii');
 
 export class LspClient {
   private process: JianProcess | undefined;
@@ -46,9 +47,11 @@ export class LspClient {
     }
   >();
   private collectedDiagnostics = new Map<string, LspDiagnostic[]>();
-  private buffer = '';
+  private diagnosticWaiters = new Map<string, Set<(diagnostics: LspDiagnostic[]) => void>>();
+  private buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
   private contentLength = -1;
   private started = false;
+  private exited = false;
   /** URIs currently open on the server, mapped to their last sync version. */
   private readonly openDocuments = new Map<string, number>();
 
@@ -58,9 +61,17 @@ export class LspClient {
     private readonly jian: Jian,
   ) {}
 
+  /** True after the server process has exited unexpectedly or been stopped. */
+  get hasExited(): boolean {
+    return this.exited;
+  }
+
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
+    this.exited = false;
+    this.buffer = Buffer.alloc(0);
+    this.contentLength = -1;
 
     if (this.command.length === 0) {
       this.started = false;
@@ -102,15 +113,30 @@ export class LspClient {
     }
     this.process = spawnedProcess;
 
-    spawnedProcess.stdout.on('data', (chunk: Buffer) => {
-      this.buffer += chunk.toString('utf8');
+    spawnedProcess.stdout.on('data', (chunk: Buffer | string) => {
+      if (this.process !== spawnedProcess) return;
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+      this.buffer = this.buffer.length === 0 ? bytes : Buffer.concat([this.buffer, bytes]);
       this.processMessages();
+    });
+
+    spawnedProcess.stdout.once('close', () => {
+      this.handleProcessExit(spawnedProcess, spawnedProcess.exitCode);
     });
 
     spawnedProcess.stderr.on('data', (chunk: Buffer) => {
       // Ignore stderr noise from language servers.
       void chunk;
     });
+
+    void spawnedProcess.wait().then(
+      (code) => {
+        this.handleProcessExit(spawnedProcess, code);
+      },
+      () => {
+        this.handleProcessExit(spawnedProcess, spawnedProcess.exitCode);
+      },
+    );
 
     try {
       await this.request('initialize', {
@@ -128,22 +154,19 @@ export class LspClient {
 
   async stop(): Promise<void> {
     this.started = false;
-    this.openDocuments.clear();
-    for (const { reject, timer } of this.pending.values()) {
-      clearTimeout(timer);
-      reject(new Error('LSP client stopped'));
-    }
-    this.pending.clear();
+    this.exited = true;
+    const proc = this.process;
+    this.process = undefined;
+    this.resetSessionState('LSP client stopped');
 
-    if (this.process === undefined) return;
+    if (proc === undefined) return;
     try {
-      this.notify('shutdown', {});
-      this.notify('exit', {});
-      await this.process.kill('SIGTERM');
+      this.writeMessage(proc, { method: 'shutdown', params: {} });
+      this.writeMessage(proc, { method: 'exit', params: {} });
+      await proc.kill('SIGTERM');
     } catch {
       // Already exited or not killable.
     }
-    this.process = undefined;
   }
 
   didOpen(path: string, content: string, languageId: string): void {
@@ -201,17 +224,35 @@ export class LspClient {
   async diagnostics(path: string, timeoutMs = 5000): Promise<LspDiagnostic[]> {
     const uri = pathToUri(path);
     this.collectedDiagnostics.delete(uri);
+    if (!this.started || this.process === undefined) return [];
 
-    const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
-      const collected = this.collectedDiagnostics.get(uri);
-      if (collected !== undefined) {
-        return collected;
+    return new Promise<LspDiagnostic[]>((resolve) => {
+      let settled = false;
+      const finish = (diagnostics: LspDiagnostic[]): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const waiters = this.diagnosticWaiters.get(uri);
+        if (waiters !== undefined) {
+          waiters.delete(finish);
+          if (waiters.size === 0) {
+            this.diagnosticWaiters.delete(uri);
+          }
+        }
+        resolve(diagnostics);
+      };
+
+      const timer = setTimeout(() => {
+        finish(this.collectedDiagnostics.get(uri) ?? []);
+      }, timeoutMs);
+
+      let waiters = this.diagnosticWaiters.get(uri);
+      if (waiters === undefined) {
+        waiters = new Set();
+        this.diagnosticWaiters.set(uri, waiters);
       }
-      await sleep(100);
-    }
-
-    return this.collectedDiagnostics.get(uri) ?? [];
+      waiters.add(finish);
+    });
   }
 
   private notify(method: string, params: unknown): void {
@@ -219,6 +260,9 @@ export class LspClient {
   }
 
   private request(method: string, params: unknown): Promise<unknown> {
+    if (!this.started || this.process === undefined) {
+      return Promise.reject(new Error(`LSP client is not running for request '${method}'`));
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -227,35 +271,76 @@ export class LspClient {
       }, DEFAULT_REQUEST_TIMEOUT_MS);
 
       this.pending.set(id, { resolve, reject, timer });
-      this.send({ id, method, params });
+      if (!this.send({ id, method, params })) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(new Error(`Failed to send LSP request '${method}': language server stdin is closed`));
+      }
     });
   }
 
-  private send(message: Omit<JsonRpcMessage, 'jsonrpc'>): void {
-    if (this.process === undefined) return;
+  private send(message: Omit<JsonRpcMessage, 'jsonrpc'>): boolean {
+    if (this.process === undefined) return false;
+    return this.writeMessage(this.process, message);
+  }
+
+  private writeMessage(proc: JianProcess, message: Omit<JsonRpcMessage, 'jsonrpc'>): boolean {
+    if (proc.stdin.destroyed || proc.stdin.writableEnded) return false;
     const payload = JSON.stringify({ jsonrpc: '2.0', ...message });
     const data = `Content-Length: ${Buffer.byteLength(payload, 'utf8')}\r\n\r\n${payload}`;
-    this.process.stdin.write(data);
+    try {
+      proc.stdin.write(data);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private handleProcessExit(proc: JianProcess, code: number | null): void {
+    if (this.process !== proc) return;
+    this.process = undefined;
+    this.started = false;
+    this.exited = true;
+    const suffix = code === null ? '' : ` (code ${code})`;
+    this.resetSessionState(`LSP language server exited unexpectedly${suffix}`);
+  }
+
+  private resetSessionState(reason: string): void {
+    this.openDocuments.clear();
+    this.buffer = Buffer.alloc(0);
+    this.contentLength = -1;
+    for (const { reject, timer } of this.pending.values()) {
+      clearTimeout(timer);
+      reject(new Error(reason));
+    }
+    this.pending.clear();
+    const pendingWaiters = Array.from(this.diagnosticWaiters.values());
+    this.diagnosticWaiters.clear();
+    for (const waiters of pendingWaiters) {
+      for (const resolve of waiters) {
+        resolve([]);
+      }
+    }
   }
 
   private processMessages(): void {
     while (true) {
       if (this.contentLength === -1) {
-        const headerEnd = this.buffer.indexOf('\r\n\r\n');
+        const headerEnd = this.buffer.indexOf(HEADER_SEPARATOR);
         if (headerEnd === -1) return;
-        const header = this.buffer.slice(0, headerEnd);
+        const header = this.buffer.subarray(0, headerEnd).toString('ascii');
         const match = /Content-Length:\s*(\d+)/i.exec(header);
         if (match === null) {
-          this.buffer = this.buffer.slice(headerEnd + 4);
+          this.buffer = this.buffer.subarray(headerEnd + HEADER_SEPARATOR.length);
           continue;
         }
         this.contentLength = Number(match[1]);
-        this.buffer = this.buffer.slice(headerEnd + 4);
+        this.buffer = this.buffer.subarray(headerEnd + HEADER_SEPARATOR.length);
       }
 
       if (this.buffer.length < this.contentLength) return;
-      const raw = this.buffer.slice(0, this.contentLength);
-      this.buffer = this.buffer.slice(this.contentLength);
+      const raw = this.buffer.subarray(0, this.contentLength).toString('utf8');
+      this.buffer = this.buffer.subarray(this.contentLength);
       this.contentLength = -1;
 
       try {
@@ -284,6 +369,13 @@ export class LspClient {
     if (message.method === 'textDocument/publishDiagnostics' && message.params !== undefined) {
       const params = message.params as { uri: string; diagnostics: LspDiagnostic[] };
       this.collectedDiagnostics.set(params.uri, params.diagnostics);
+      const waiters = this.diagnosticWaiters.get(params.uri);
+      if (waiters !== undefined) {
+        this.diagnosticWaiters.delete(params.uri);
+        for (const resolve of waiters) {
+          resolve(params.diagnostics);
+        }
+      }
     }
   }
 }
@@ -302,14 +394,23 @@ export function pathToUri(path: string): string {
   return `file://${absolute}`;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
+export function uriToDisplayPath(uri: string): string {
+  if (!uri.startsWith('file://')) return uri;
+  const raw = uri.slice(7);
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    // Keep raw path when percent-encoding is malformed.
+  }
+  if (/^\/[A-Za-z]:\//.test(decoded)) {
+    return decoded.slice(1);
+  }
+  return decoded;
 }
 
 export function formatLocation(location: LspLocation): string {
-  const uri = location.uri.startsWith('file://') ? location.uri.slice(7) : location.uri;
+  const uri = uriToDisplayPath(location.uri);
   const { start } = location.range;
   return `- ${uri}:${start.line + 1}:${start.character + 1}`;
 }

@@ -20,6 +20,8 @@ const MAX_PENDING_AUTH_PER_IP = 2
 const AUTH_TIMEOUT_MS = 10_000
 const HEARTBEAT_INTERVAL_MS = 30_000
 const MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
+/** Hard cap on per-socket outbound buffer so a stalled mobile client cannot grow main-process RAM unboundedly. */
+const MAX_SOCKET_BUFFERED_BYTES = 8 * 1024 * 1024
 /** Auth frames are a tiny JSON object; reject oversized pre-auth dumps. */
 const AUTH_MAX_PAYLOAD_BYTES = 4_096
 const FAILED_AUTH_WINDOW_MS = 60_000
@@ -129,9 +131,7 @@ export class RemoteServer {
           return socket.readyState === WebSocket.OPEN
         },
         send: (message: RemoteServerMessage): void => {
-          if (socket.readyState === WebSocket.OPEN) {
-            socket.send(JSON.stringify(message))
-          }
+          this.safeSend(socket, message)
         },
       }
 
@@ -324,11 +324,41 @@ export class RemoteServer {
           continue
         }
         this.awaitingPong.add(socket)
-        socket.ping()
+        try {
+          socket.ping()
+        } catch {
+          this.awaitingPong.delete(socket)
+        }
       }
     }, HEARTBEAT_INTERVAL_MS)
     timer.unref()
     this.heartbeatTimer = timer
+  }
+
+  private safeSend(socket: WebSocket, message: RemoteServerMessage): boolean {
+    if (socket.readyState !== WebSocket.OPEN) return false
+    if (socket.bufferedAmount > MAX_SOCKET_BUFFERED_BYTES) {
+      this.options.logger?.warn('remote client exceeded send buffer limit; terminating', {
+        bufferedAmount: socket.bufferedAmount,
+      })
+      const active = this.connections.get(socket)
+      if (active !== undefined) {
+        this.connections.delete(socket)
+        this.options.bridge.detachConnection(active)
+      }
+      this.sockets.delete(socket)
+      socket.terminate()
+      return false
+    }
+    try {
+      socket.send(JSON.stringify(message))
+      return true
+    } catch (error) {
+      this.options.logger?.warn('remote client socket send failed', {
+        message: error instanceof Error ? error.message : String(error),
+      })
+      return false
+    }
   }
 
   private broadcast(message: RemoteServerMessage): void {
@@ -380,25 +410,21 @@ export class RemoteServer {
       case 'request':
         void this.handleRequest(socket, message).catch((error: unknown) => {
           const errorText = error instanceof Error ? error.message : String(error)
-          socket.send(
-            JSON.stringify({
-              type: 'response',
-              id: message.id,
-              ok: false,
-              error: errorText,
-            } satisfies RemoteServerMessage),
-          )
+          this.safeSend(socket, {
+            type: 'response',
+            id: message.id,
+            ok: false,
+            error: errorText,
+          })
         })
         break
       case 'approval':
         if (!this.options.hub.respondApproval(message.requestId, message.response)) {
-          socket.send(
-            JSON.stringify({
-              type: 'settled',
-              sessionId: '',
-              requestId: message.requestId,
-            } satisfies RemoteServerMessage),
-          )
+          this.safeSend(socket, {
+            type: 'settled',
+            sessionId: '',
+            requestId: message.requestId,
+          })
         }
         break
       case 'question':
@@ -406,17 +432,15 @@ export class RemoteServer {
         // missing value to `null` (dismissal) exactly like the IPC schema, so
         // `undefined` cannot reach the core's answer normalization.
         if (!this.options.hub.respondQuestion(message.requestId, message.result ?? null)) {
-          socket.send(
-            JSON.stringify({
-              type: 'settled',
-              sessionId: '',
-              requestId: message.requestId,
-            } satisfies RemoteServerMessage),
-          )
+          this.safeSend(socket, {
+            type: 'settled',
+            sessionId: '',
+            requestId: message.requestId,
+          })
         }
         break
       case 'ping':
-        socket.send(JSON.stringify({ type: 'pong', t: message.t } satisfies RemoteServerMessage))
+        this.safeSend(socket, { type: 'pong', t: message.t })
         break
       default:
         // Unknown client message types are ignored (forward-compatible).
@@ -434,13 +458,10 @@ export class RemoteServer {
       socket.close(4001, 'invalid token')
       return false
     }
-    socket.send(
-      JSON.stringify({
-        type: 'auth-ok',
-        state: this.options.getState(),
-      } satisfies RemoteServerMessage),
-    )
-    return true
+    return this.safeSend(socket, {
+      type: 'auth-ok',
+      state: this.options.getState(),
+    })
   }
 
   private pruneFailedAuth(ip: string, now = Date.now()): void {
@@ -474,16 +495,12 @@ export class RemoteServer {
     message: RemoteRequestMessage,
   ): Promise<void> {
     const result = await this.options.bridge.invoke(message.method as never, message.params)
-    if (socket.readyState === WebSocket.OPEN) {
-      socket.send(
-        JSON.stringify({
-          type: 'response',
-          id: message.id,
-          ok: true,
-          result,
-        } satisfies RemoteServerMessage),
-      )
-    }
+    this.safeSend(socket, {
+      type: 'response',
+      id: message.id,
+      ok: true,
+      result,
+    })
   }
 }
 

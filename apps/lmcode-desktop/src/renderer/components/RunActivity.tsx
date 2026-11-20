@@ -40,6 +40,16 @@ export function RunActivity() {
 
   if (status === null) return null
 
+  const activeAssistant = messages.findLast((message) => message.role === 'assistant')
+  if (
+    status.phase === 'thinking' &&
+    activeAssistant?.segments !== undefined &&
+    activeAssistant.segments.length > 0
+  ) {
+    // Active WorkflowBlock already displays live thinking/working progress.
+    return null
+  }
+
   const Icon = PHASE_ICONS[status.phase]
   const isActive = status.phase !== 'finishing'
 

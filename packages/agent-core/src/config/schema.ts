@@ -134,6 +134,12 @@ export const LoopControlSchema = z.object({
   /** Overrides the dynamic blocked-compaction timeout (base 60s, scaled
    *  up with context size, capped at 300s). */
   compactionBlockTimeoutMs: z.number().int().min(1000).optional(),
+  /** Maximum milliseconds to wait for the first chunk from the LLM provider
+   *  before aborting and retrying the request. Defaults to 180000; 0 disables. */
+  streamFirstTokenTimeoutMs: z.number().int().min(0).optional(),
+  /** Maximum milliseconds of silence between streamed chunks before aborting
+   *  and retrying the request. Defaults to 90000; 0 disables. */
+  streamIdleTimeoutMs: z.number().int().min(0).optional(),
 });
 
 export type LoopControl = z.infer<typeof LoopControlSchema>;
@@ -342,6 +348,13 @@ export const LmcodeConfigSchema = z.object({
   loopControl: LoopControlSchema.optional(),
   background: BackgroundConfigSchema.optional(),
   enableSelfHealing: z.boolean().optional(),
+  /** LMM review of the rendered keyframe screenshots captured after a write.
+   *  Opt-in: defaults to disabled. Even when enabled the verdict is advisory
+   *  and never turns a successful write into a failed tool call. */
+  enableVisualAudit: z.boolean().optional(),
+  /** Whole-file source review run after every successful write.
+   *  Opt-in: defaults to disabled. The verdict is advisory and non-blocking. */
+  enableSourceCritic: z.boolean().optional(),
   /** One-shot utility-model review of spec compliance when a user turn
    *  that changed files stops. Defaults to enabled; set false to skip. */
   enableSpecCritic: z.boolean().optional(),
@@ -392,6 +405,8 @@ export const LmcodeConfigPatchSchema = z
     loopControl: LoopControlPatchSchema.optional(),
     background: BackgroundConfigPatchSchema.optional(),
     enableSelfHealing: z.boolean().optional(),
+    enableVisualAudit: z.boolean().optional(),
+    enableSourceCritic: z.boolean().optional(),
     enableSpecCritic: z.boolean().optional(),
     anchoredBootstrap: AnchoredBootstrapSchema.optional(),
     computerUse: ComputerUseConfigSchema.partial().optional(),

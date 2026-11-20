@@ -65,6 +65,16 @@ export interface LiumirLLMConfig {
    * final cap is applied to each request.
    */
   readonly completionBudgetConfig?: CompletionBudgetConfig | undefined;
+  /**
+   * Maximum milliseconds to wait for the first chunk from the provider before
+   * aborting with a retryable timeout. `0` or `undefined` disables.
+   */
+  readonly streamFirstTokenTimeoutMs?: number | undefined;
+  /**
+   * Maximum milliseconds of silence between streamed chunks before aborting
+   * with a retryable timeout. `0` or `undefined` disables.
+   */
+  readonly streamIdleTimeoutMs?: number | undefined;
 }
 
 export class LiumirLLM implements LLM {
@@ -75,6 +85,8 @@ export class LiumirLLM implements LLM {
   private readonly provider: ChatProvider;
   private readonly generate: GenerateFn;
   private readonly completionBudgetConfig: CompletionBudgetConfig | undefined;
+  private readonly streamFirstTokenTimeoutMs: number | undefined;
+  private readonly streamIdleTimeoutMs: number | undefined;
 
   constructor(config: LiumirLLMConfig) {
     this.provider = config.provider;
@@ -83,6 +95,8 @@ export class LiumirLLM implements LLM {
     this.capability = config.capability;
     this.generate = config.generate ?? liumirGenerate;
     this.completionBudgetConfig = config.completionBudgetConfig;
+    this.streamFirstTokenTimeoutMs = config.streamFirstTokenTimeoutMs;
+    this.streamIdleTimeoutMs = config.streamIdleTimeoutMs;
   }
 
   async chat(params: LLMChatParams): Promise<LLMChatResponse> {
@@ -121,6 +135,8 @@ export class LiumirLLM implements LLM {
       generateOptions(params, {
         onRequestStart: markRequestStart,
         onStreamEnd: markStreamEnd,
+        firstChunkTimeoutMs: this.streamFirstTokenTimeoutMs,
+        streamIdleTimeoutMs: this.streamIdleTimeoutMs,
       }),
     );
     params.signal.throwIfAborted();
@@ -178,12 +194,17 @@ function thinkOnlyFinishReason(result: GenerateResult): FinishReason | undefined
 
 function generateOptions(
   params: LLMChatParams,
-  hooks: Pick<GenerateOptions, 'onRequestStart' | 'onStreamEnd'>,
+  hooks: Pick<
+    GenerateOptions,
+    'onRequestStart' | 'onStreamEnd' | 'firstChunkTimeoutMs' | 'streamIdleTimeoutMs'
+  >,
 ): GenerateOptionsWithRequestLog {
   return {
     signal: params.signal,
     onRequestStart: hooks.onRequestStart,
     onStreamEnd: hooks.onStreamEnd,
+    firstChunkTimeoutMs: hooks.firstChunkTimeoutMs,
+    streamIdleTimeoutMs: hooks.streamIdleTimeoutMs,
     [GENERATE_REQUEST_LOG_CONTEXT]: params.requestLogContext,
   };
 }

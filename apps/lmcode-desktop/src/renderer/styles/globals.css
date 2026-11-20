@@ -2,65 +2,60 @@
 
 /* ══════════════════════════════════════════════════════════════════
    LMCODE Desktop — focused agent workspace
-   Neutral surfaces keep long-running work readable; a restrained green
-   activity color is reserved for state, progress and successful actions.
+   Neutral surfaces keep the transcript in focus. Color is reserved
+   for links, syntax highlights and status.
    ════════════════════════════════════════════════════════════════ */
 
 :root,
 [data-theme='light'] {
-  /* Surfaces - values lifted from Claude desktop's own tokens (--bg-000..500) */
-  --lm-bg-base: #faf9f5; /* bg-100 */
-  --lm-bg-sidebar: #f5f4ee; /* bg-200 */
-  --lm-bg-surface: #ffffff; /* bg-000 */
+  /* Surfaces */
+  --lm-bg-base: #f7f7f6;
+  --lm-bg-sidebar: #eeeeec;
+  --lm-bg-surface: #ffffff;
   --lm-bg-elevated: #ffffff;
-  --lm-bg-hover: #efede6; /* bg-300 */
-  --lm-bg-active: #e5e2d9; /* bg-400 */
-  --lm-bg-bubble: #efede6;
-  --lm-bg-code: #f4f1ea;
+  --lm-bg-hover: #e7e7e5;
+  --lm-bg-active: #ddddd9;
+  --lm-bg-bubble: #efefec;
+  --lm-bg-code: #f0f0ee;
 
-  /* Borders - hsl(var(--border-300) / .15) */
-  --lm-border: rgba(31, 30, 29, 0.15);
-  --lm-border-strong: rgba(31, 30, 29, 0.28);
+  /* Borders */
+  --lm-border: rgba(36, 36, 36, 0.14);
+  --lm-border-strong: rgba(36, 36, 36, 0.29);
 
-  /* Text - text-000 / 200 / 400 */
-  --lm-text-primary: #141413;
-  --lm-text-secondary: #3d3d3a;
-  --lm-text-muted: #6f6d66;
+  /* Text */
+  --lm-text-primary: #252525;
+  --lm-text-secondary: #474747;
+  --lm-text-muted: #646463;
 
-  /* Accent - hsl(15 63.1% 59.6%) = accent-brand */
-  --lm-accent: #d87754;
-  --lm-accent-hover: #c46744;
+  /* Accent */
+  --lm-accent: #4a4945;
+  --lm-accent-hover: #353430;
   --lm-accent-fg: #ffffff;
-  --lm-accent-soft: rgba(216, 119, 84, 0.12);
-  --lm-accent-text: #b35a33;
+  --lm-accent-soft: rgba(40, 39, 37, 0.12);
+  --lm-accent-text: #403f3b;
+  --lm-link: #315d90;
 
   /* Status */
-  --lm-success: #3f8f5b;
-  --lm-warning: #c98a2e;
-  --lm-error: #c9503f;
+  --lm-success: #2c784f;
+  --lm-warning: #90601f;
+  --lm-error: #aa4237;
 
   /* Typography */
   --lm-font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI',
-    'PingFang SC', 'Microsoft YaHei', Roboto, 'Helvetica Neue', Arial, sans-serif;
-  /* Latin serif, CJK falls through to the sans stack on purpose: Claude's
-     Copernicus has no CJK glyphs either, so Chinese body copy stays clean. */
-  --lm-font-serif: 'Tiempos Text', 'Source Serif 4', Georgia,
-    'PingFang SC', 'Microsoft YaHei', 'Noto Serif SC', serif;
+    'Microsoft YaHei UI', 'PingFang SC', 'Microsoft YaHei', Roboto, Arial, sans-serif;
+  --lm-font-serif: Georgia, 'Noto Serif SC', 'Microsoft YaHei UI', serif;
   --lm-font-mono: 'SF Mono', 'Cascadia Code', 'JetBrains Mono',
     Menlo, Consolas, monospace;
 
-  /* Shape - --cds-radius steps (4/5/6/7/8/10/12/14px), composer = .75rem */
+  /* Shape */
   --lm-radius-sm: 6px;
   --lm-radius-md: 8px;
   --lm-radius-lg: 10px;
   --lm-radius-xl: 12px;
 
-  --lm-shadow-soft: 0 1px 2px rgba(20, 20, 19, 0.05), 0 8px 24px rgba(20, 20, 19, 0.06);
-  --lm-shadow-composer: 0 1px 2px rgba(20, 20, 19, 0.04), 0 10px 30px rgba(20, 20, 19, 0.07);
-  --lm-shadow-pop: 0 18px 48px -12px rgba(20, 20, 19, 0.22);
-  /* Drawers need a directional edge shadow: a centred pop shadow is invisible
-     against warm paper and left the panel looking pasted on. */
-  --lm-shadow-drawer: -1px 0 0 rgba(20, 20, 19, 0.06), -24px 0 64px -24px rgba(20, 20, 19, 0.32);
+  --lm-shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.06), 0 6px 20px rgba(0, 0, 0, 0.08);
+  --lm-shadow-pop: 0 18px 48px -12px rgba(0, 0, 0, 0.24);
+  --lm-shadow-drawer: -1px 0 0 rgba(0, 0, 0, 0.06), -24px 0 64px -24px rgba(0, 0, 0, 0.32);
   --lm-global-usage-height: 34px;
 
   color-scheme: light;
@@ -68,30 +63,31 @@
 
 [data-theme='dark'] {
   /* Surfaces */
-  --lm-bg-base: #262624; /* bg-100 */
-  --lm-bg-sidebar: #1f1e1d; /* bg-200 */
-  --lm-bg-surface: #30302e; /* bg-000 */
-  --lm-bg-elevated: #353531;
-  --lm-bg-hover: rgba(250, 249, 245, 0.06);
-  --lm-bg-active: rgba(250, 249, 245, 0.1);
-  --lm-bg-bubble: #353531;
-  --lm-bg-code: #1b1a19;
+  --lm-bg-base: #1e1e20;
+  --lm-bg-sidebar: #252526;
+  --lm-bg-surface: #28282a;
+  --lm-bg-elevated: #313133;
+  --lm-bg-hover: #2e2e30;
+  --lm-bg-active: #383839;
+  --lm-bg-bubble: #2a2a2c;
+  --lm-bg-code: #212123;
 
   /* Borders */
-  --lm-border: rgba(221, 217, 206, 0.15);
-  --lm-border-strong: rgba(221, 217, 206, 0.28);
+  --lm-border: rgba(235, 235, 240, 0.13);
+  --lm-border-strong: rgba(235, 235, 240, 0.26);
 
   /* Text */
-  --lm-text-primary: #faf9f5;
-  --lm-text-secondary: #bdb9b1;
-  --lm-text-muted: #9c9990;
+  --lm-text-primary: #efefed;
+  --lm-text-secondary: #cfcfcd;
+  --lm-text-muted: #a5a5a4;
 
   /* Accent */
-  --lm-accent: #d87754;
-  --lm-accent-hover: #e08a6b;
-  --lm-accent-fg: #1b1a19;
-  --lm-accent-soft: rgba(216, 119, 84, 0.18);
-  --lm-accent-text: #e5947a;
+  --lm-accent: #deddd8;
+  --lm-accent-hover: #f1f0ec;
+  --lm-accent-fg: #232322;
+  --lm-accent-soft: rgba(236, 236, 234, 0.12);
+  --lm-accent-text: #e5e4df;
+  --lm-link: #a8c4e7;
 
   /* Status */
   --lm-success: #6fbf8b;
@@ -99,7 +95,6 @@
   --lm-error: #e97b6a;
 
   --lm-shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 24px rgba(0, 0, 0, 0.35);
-  --lm-shadow-composer: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 32px rgba(0, 0, 0, 0.45);
   --lm-shadow-pop: 0 20px 54px -12px rgba(0, 0, 0, 0.7);
   --lm-shadow-drawer: -1px 0 0 rgba(0, 0, 0, 0.45), -24px 0 64px -24px rgba(0, 0, 0, 0.72);
 
@@ -183,11 +178,52 @@ h1, h2, h3, h4, h5, h6 {
   background-clip: padding-box;
 }
 
+/* ─── Conversation layout ────────────────────────────────────── */
+.lm-conversation {
+  container-type: inline-size;
+  --lm-conversation-measure: 54rem;
+  --lm-conversation-gutter: clamp(1.25rem, 7cqi, 4rem);
+}
+
+/* Measure against the chat column so scrollbars and drawers do not shift the
+   transcript away from the composer. */
+.lm-conversation-content {
+  width: min(var(--lm-conversation-measure), calc(100cqi - var(--lm-conversation-gutter) * 2));
+  max-width: 100%;
+  margin-inline: auto;
+}
+
+.lm-conversation-scroll {
+  scrollbar-gutter: stable both-edges;
+}
+
+.lm-conversation-end {
+  inset-inline-end: max(var(--lm-conversation-gutter), calc((100% - var(--lm-conversation-measure)) / 2));
+}
+
+.lm-composer-surface {
+  border: 1px solid var(--lm-border);
+  border-radius: var(--lm-radius-xl);
+  background: var(--lm-bg-surface);
+  transition: border-color 150ms;
+}
+
+.lm-composer-surface:focus-within {
+  border-color: var(--lm-border-strong);
+}
+
+[data-ui='transcript'] {
+  --lm-font-serif: var(--lm-font-sans);
+  --lm-prose-size: 16px;
+  --lm-prose-line-height: 1.8;
+}
+
 /* ─── Markdown (theme-aware, replaces @tailwind prose) ───────── */
-.lm-markdown {
+.lm-markdown,
+.lm-streaming-text {
   font-family: var(--lm-font-serif);
-  font-size: 15px;
-  line-height: 1.72;
+  font-size: var(--lm-prose-size, 15px);
+  line-height: var(--lm-prose-line-height, 1.72);
   letter-spacing: 0.002em;
   color: var(--lm-text-primary);
   word-break: break-word;
@@ -207,11 +243,12 @@ h1, h2, h3, h4, h5, h6 {
 .lm-markdown h2 { font-size: 1.26em; }
 .lm-markdown h3 { font-size: 1.1em; }
 .lm-markdown a {
-  color: var(--lm-accent-text);
-  text-decoration: none;
-  border-bottom: 1px solid var(--lm-accent-soft);
+  color: var(--lm-link);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--lm-link) 50%, transparent);
+  text-underline-offset: 0.18em;
 }
-.lm-markdown a:hover { border-bottom-color: var(--lm-accent); }
+.lm-markdown a:hover { text-decoration-color: currentColor; }
 .lm-markdown strong { color: var(--lm-text-primary); font-weight: 600; }
 .lm-markdown ul, .lm-markdown ol { margin: 0.55em 0; padding-left: 1.35em; }
 .lm-markdown ul { list-style: disc outside; }
@@ -262,6 +299,33 @@ h1, h2, h3, h4, h5, h6 {
   text-align: left;
 }
 .lm-markdown th { background: var(--lm-bg-hover); font-weight: 600; }
+
+[data-ui='transcript'] .lm-markdown :is(h1, h2, h3, h4, h5, h6) {
+  font-weight: 650;
+}
+
+.lm-markdown-table {
+  margin-block: 0.75em;
+  overflow-x: auto;
+}
+
+.lm-markdown-table > table {
+  display: table;
+  width: 100%;
+  margin: 0;
+}
+
+[data-ui='transcript'] .lm-markdown th,
+[data-ui='transcript'] .lm-markdown td {
+  border: 0;
+  border-block-end: 1px solid var(--lm-border);
+  padding: 0.55em 0.9em 0.55em 0;
+}
+
+[data-ui='transcript'] .lm-markdown th {
+  background: transparent;
+  border-block-end-color: var(--lm-border-strong);
+}
 
 /* ─── highlight.js (theme-aware) ─────────────────────────────── */
 .hljs { color: var(--lm-text-primary); background: transparent; }

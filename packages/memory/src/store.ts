@@ -92,6 +92,8 @@ export class MemoryMemoStore {
       this.db = new dbSyncClass(this.dbPath, { timeout: 5000 });
       this.db.exec('PRAGMA foreign_keys = ON;');
       this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec('PRAGMA synchronous = NORMAL;');
+      this.db.exec('PRAGMA temp_store = MEMORY;');
       this.createSchema();
       await this.migrateFromJsonl();
       this.initialized = true;
@@ -447,6 +449,7 @@ export class MemoryMemoStore {
     // Ensure indexes exist even for databases created before these indexes were added.
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_memos_project_dir ON memos(project_dir);
+      CREATE INDEX IF NOT EXISTS idx_memos_recorded_at ON memos(recorded_at DESC);
       CREATE INDEX IF NOT EXISTS idx_memory_embeddings_created_at ON memory_embeddings(created_at DESC);
     `);
   }
@@ -797,24 +800,23 @@ export class MemoryMemoStore {
     }
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const stmt = this.db.prepare(`
-      SELECT e.memory_id, e.embedding_json
+      SELECT m.*, e.embedding_json AS _embedding_json
       FROM memory_embeddings e
       JOIN memos m ON m.id = e.memory_id
       ${where}
       ORDER BY m.recorded_at DESC
       LIMIT ?
     `);
-    const rows = stmt.all(...params, limit) as Array<{
-      memory_id: string;
-      embedding_json: string;
-    }>;
+    const rows = stmt.all(...params, limit) as Array<Record<string, unknown>>;
 
     if (rows.length === 0) return [];
 
-    const scored: Array<{ id: string; score: number }> = [];
+    const scored: Array<{ row: Record<string, unknown>; score: number }> = [];
     for (const row of rows) {
+      const embeddingJson = row['_embedding_json'];
+      if (typeof embeddingJson !== 'string') continue;
       try {
-        const parsed = JSON.parse(row.embedding_json) as unknown;
+        const parsed = JSON.parse(embeddingJson) as unknown;
         if (
           !Array.isArray(parsed) ||
           parsed.length === 0 ||
@@ -825,7 +827,7 @@ export class MemoryMemoStore {
         const vec = new Float32Array(parsed);
         const similarity = this.embeddingEngine?.cosineSimilarity(queryEmbedding, vec) ?? 0;
         if (similarity > 0) {
-          scored.push({ id: row.memory_id, score: similarity });
+          scored.push({ row, score: similarity });
         }
       } catch {
         // Skip corrupted embeddings
@@ -833,19 +835,10 @@ export class MemoryMemoStore {
     }
 
     scored.sort((a, b) => b.score - a.score);
-    const topScored = scored.slice(0, limit);
-
-    const results: Array<{ memo: MemoryMemo; score: number }> = [];
-    for (const { id, score } of topScored) {
-      const row = this.db
-        .prepare('SELECT * FROM memos WHERE id = ?')
-        .get(id) as Record<string, unknown> | undefined;
-      if (row !== undefined) {
-        results.push({ memo: rowToMemo(row), score });
-      }
-    }
-
-    return results;
+    return scored.slice(0, limit).map(({ row, score }) => ({
+      memo: rowToMemo(row),
+      score,
+    }));
   }
 
   /**

@@ -1,10 +1,38 @@
-import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'pathe';
+
+import { atomicWrite } from '#/utils/fs';
 
 export interface SessionIndexEntry {
   readonly sessionId: string;
   readonly sessionDir: string;
   readonly workDir: string;
+}
+
+/**
+ * Per-index-path write queue so concurrent `appendSessionIndexEntry` and
+ * `removeSessionIndexEntry` calls never clobber each other's updates.
+ */
+const indexWriteQueues = new Map<string, Promise<void>>();
+
+async function withIndexWriteLock<T>(indexPath: string, fn: () => Promise<T>): Promise<T> {
+  const key = resolve(indexPath);
+  const previous = indexWriteQueues.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const tail = previous.then(() => gate, () => gate);
+  indexWriteQueues.set(key, tail);
+  await previous.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (indexWriteQueues.get(key) === tail) {
+      indexWriteQueues.delete(key);
+    }
+  }
 }
 
 export function sessionIndexPath(homeDir: string): string {
@@ -16,8 +44,10 @@ export async function appendSessionIndexEntry(
   entry: SessionIndexEntry,
 ): Promise<void> {
   const indexPath = sessionIndexPath(homeDir);
-  await mkdir(dirname(indexPath), { recursive: true, mode: 0o700 });
-  await appendFile(indexPath, `${JSON.stringify(entry)}\n`, 'utf-8');
+  await withIndexWriteLock(indexPath, async () => {
+    await mkdir(dirname(indexPath), { recursive: true, mode: 0o700 });
+    await appendFile(indexPath, `${JSON.stringify(entry)}\n`, 'utf-8');
+  });
 }
 
 export async function readSessionIndex(
@@ -53,28 +83,27 @@ export async function readSessionIndex(
 
 export async function removeSessionIndexEntry(homeDir: string, sessionId: string): Promise<void> {
   const indexPath = sessionIndexPath(homeDir);
-  let raw: string;
-  try {
-    raw = await readFile(indexPath, 'utf-8');
-  } catch {
-    return;
-  }
+  await withIndexWriteLock(indexPath, async () => {
+    let raw: string;
+    try {
+      raw = await readFile(indexPath, 'utf-8');
+    } catch {
+      return;
+    }
 
-  const lines = raw.split(/\r?\n/);
-  const kept: string[] = [];
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed === '') continue;
-    const entry = parseIndexLine(trimmed);
-    if (entry === undefined || entry.sessionId === sessionId) continue;
-    kept.push(line);
-  }
+    const lines = raw.split(/\r?\n/);
+    const kept: string[] = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed === '') continue;
+      const entry = parseIndexLine(trimmed);
+      if (entry === undefined || entry.sessionId === sessionId) continue;
+      kept.push(line);
+    }
 
-  if (kept.length === 0) {
-    await writeFile(indexPath, '', 'utf-8');
-  } else {
-    await writeFile(indexPath, kept.join('\n') + '\n', 'utf-8');
-  }
+    const nextContent = kept.length === 0 ? '' : `${kept.join('\n')}\n`;
+    await atomicWrite(indexPath, nextContent);
+  });
 }
 
 function parseIndexLine(line: string): SessionIndexEntry | undefined {

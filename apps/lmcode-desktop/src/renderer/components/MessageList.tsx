@@ -334,6 +334,10 @@ export function MessageList({ findRequest }: MessageListProps) {
     sessionIdForStickRef.current = currentSessionId
     stickToBottomRef.current = true
     lastUserStickIdRef.current = undefined
+    rowHeightsRef.current.clear()
+    estimateRef.current = MESSAGE_LIST_ESTIMATED_ROW_PX
+    anchorRef.current = null
+    lastScrollTopRef.current = 0
   }
   messagesRef.current = messages
   const lastMessage = messages[messages.length - 1]
@@ -534,9 +538,9 @@ export function MessageList({ findRequest }: MessageListProps) {
         ref={scrollRef}
         onScroll={handleScroll}
         style={{ overflowAnchor: 'none' }}
-        className="flex-1 overflow-y-auto"
+        className="lm-conversation-scroll min-h-0 flex-1 overflow-y-auto"
       >
-        <div data-ui="transcript" className="mx-auto flex max-w-[736px] flex-col gap-6 px-6 py-8">
+        <div data-ui="transcript" className="lm-conversation-content flex flex-col gap-7 py-7">
           {topSpacer > 0 && <div style={{ height: topSpacer }} aria-hidden />}
           {visibleMessages.map((msg) => (
             <div
@@ -577,12 +581,14 @@ export function MessageList({ findRequest }: MessageListProps) {
       </div>
       {showJumpToBottom && (
         <button
+          type="button"
           onClick={jumpToBottom}
-          className="absolute bottom-4 left-1/2 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--lm-border)] bg-[var(--lm-bg-surface)] text-[var(--lm-text-secondary)] shadow-[var(--lm-shadow-soft)] transition-colors hover:text-[var(--lm-text-primary)]"
+          className="lm-conversation-end absolute bottom-3 flex h-8 items-center gap-1.5 rounded-lg border border-[var(--lm-border-strong)] bg-[var(--lm-bg-surface)] px-2.5 text-[11px] font-medium text-[var(--lm-text-secondary)] shadow-[var(--lm-shadow-soft)] transition-colors hover:text-[var(--lm-text-primary)]"
           title="回到底部"
           aria-label="回到底部"
         >
           <ArrowDown size={15} />
+          最新消息
         </button>
       )}
     </div>

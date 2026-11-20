@@ -1,7 +1,7 @@
-import { APIEmptyResponseError } from '#/errors';
+import { APIEmptyResponseError, APITimeoutError, isRetryableGenerateError } from '#/errors';
 import { generate, isThinkOnlyAssistantMessage } from '#/generate';
 import type { Message, StreamedMessagePart, ToolCall } from '#/message';
-import type { ChatProvider, StreamedMessage, ThinkingEffort } from '#/provider';
+import type { ChatProvider, GenerateOptions, StreamedMessage, ThinkingEffort } from '#/provider';
 import type { Tool } from '#/tool';
 import type { TokenUsage } from '#/usage';
 import { describe, expect, it, vi } from 'vitest';
@@ -928,6 +928,165 @@ describe('generate()', () => {
       const result = await generate(provider, '', [], []);
       expect(result.finishReason).toBe('filtered');
       expect(result.rawFinishReason).toBe('content_filter');
+    });
+  });
+
+  describe('stream timeout watchdog', () => {
+    it('aborts the provider signal and throws retryable APITimeoutError when first chunk stalls', async () => {
+      let receivedSignal: AbortSignal | undefined;
+      const provider: ChatProvider = {
+        name: 'stalled-provider',
+        modelName: 'stalled-model',
+        thinkingEffort: null,
+        generate: async (_sys, _tools, _hist, opts?: GenerateOptions): Promise<StreamedMessage> => {
+          receivedSignal = opts?.signal;
+          return new Promise<StreamedMessage>(() => {
+            // Never resolves (simulates hung headers / dead proxy).
+          });
+        },
+        withThinking(): ChatProvider {
+          return this;
+        },
+      };
+
+      const error = await generate(provider, '', [], [], undefined, {
+        firstChunkTimeoutMs: 40,
+      }).catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(APITimeoutError);
+      expect(isRetryableGenerateError(error)).toBe(true);
+      expect(receivedSignal?.aborted).toBe(true);
+    });
+
+    it('throws APITimeoutError when a stream stalls mid-response after yielding initial chunks', async () => {
+      let receivedSignal: AbortSignal | undefined;
+      const provider: ChatProvider = {
+        name: 'mid-stall',
+        modelName: 'mid-stall-model',
+        thinkingEffort: null,
+        generate: async (_sys, _tools, _hist, opts?: GenerateOptions): Promise<StreamedMessage> => {
+          receivedSignal = opts?.signal;
+          return {
+            id: 'mid-stall-1',
+            usage: null,
+            finishReason: null,
+            rawFinishReason: null,
+            async *[Symbol.asyncIterator](): AsyncIterator<StreamedMessagePart> {
+              yield { type: 'text', text: 'partial ' };
+              await new Promise<void>(() => {
+                // Hangs forever before the second chunk.
+              });
+            },
+          };
+        },
+        withThinking(): ChatProvider {
+          return this;
+        },
+      };
+
+      const seen: string[] = [];
+      const error = await generate(
+        provider,
+        '',
+        [],
+        [],
+        {
+          onMessagePart: (part) => {
+            if (part.type === 'text') seen.push(part.text);
+          },
+        },
+        {
+          firstChunkTimeoutMs: 200,
+          streamIdleTimeoutMs: 40,
+        },
+      ).catch((err: unknown) => err);
+
+      expect(seen).toEqual(['partial ']);
+      expect(error).toBeInstanceOf(APITimeoutError);
+      expect((error as Error).message).toContain('Stream stalled');
+      expect(receivedSignal?.aborted).toBe(true);
+    });
+
+    it('resets the idle watchdog on each arriving chunk so healthy streams finish cleanly', async () => {
+      const provider: ChatProvider = {
+        name: 'steady-provider',
+        modelName: 'steady-model',
+        thinkingEffort: null,
+        generate: async (): Promise<StreamedMessage> => ({
+          id: 'steady-1',
+          usage: null,
+          finishReason: 'completed',
+          rawFinishReason: 'stop',
+          async *[Symbol.asyncIterator](): AsyncIterator<StreamedMessagePart> {
+            for (const text of ['a', 'b', 'c', 'd']) {
+              await new Promise<void>((resolve) => setTimeout(resolve, 20));
+              yield { type: 'text', text };
+            }
+          },
+        }),
+        withThinking(): ChatProvider {
+          return this;
+        },
+      };
+
+      const result = await generate(provider, '', [], [], undefined, {
+        firstChunkTimeoutMs: 120,
+        streamIdleTimeoutMs: 80,
+      });
+
+      expect(result.message.content).toEqual([{ type: 'text', text: 'abcd' }]);
+    });
+
+    it('preserves AbortError when caller aborts before the watchdog expires', async () => {
+      const controller = new AbortController();
+      const provider: ChatProvider = {
+        name: 'abortable-provider',
+        modelName: 'abortable-model',
+        thinkingEffort: null,
+        generate: async (_sys, _tools, _hist, opts?: GenerateOptions): Promise<StreamedMessage> => {
+          return new Promise<StreamedMessage>((_resolve, reject) => {
+            opts?.signal?.addEventListener(
+              'abort',
+              () => reject(new DOMException('aborted', 'AbortError')),
+              { once: true },
+            );
+          });
+        },
+        withThinking(): ChatProvider {
+          return this;
+        },
+      };
+
+      setTimeout(() => controller.abort(), 20);
+      const error = await generate(provider, '', [], [], undefined, {
+        signal: controller.signal,
+        firstChunkTimeoutMs: 500,
+      }).catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(DOMException);
+      expect((error as DOMException).name).toBe('AbortError');
+    });
+
+    it('treats firstChunkTimeoutMs: 0 as explicitly disabled even when streamIdleTimeoutMs is set', async () => {
+      const provider: ChatProvider = {
+        name: 'slow-first-token-provider',
+        modelName: 'thinking-model',
+        thinkingEffort: null,
+        generate: async (): Promise<StreamedMessage> => {
+          await new Promise<void>((resolve) => setTimeout(resolve, 60));
+          return createMockStream([{ type: 'text', text: 'thoughtful answer' }]);
+        },
+        withThinking(): ChatProvider {
+          return this;
+        },
+      };
+
+      const result = await generate(provider, '', [], [], undefined, {
+        firstChunkTimeoutMs: 0,
+        streamIdleTimeoutMs: 25,
+      });
+
+      expect(result.message.content).toEqual([{ type: 'text', text: 'thoughtful answer' }]);
     });
   });
 });

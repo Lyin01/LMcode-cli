@@ -1260,6 +1260,8 @@ export class TurnFlow {
                       this.agent.jian.pathClass() === 'win32'
                         ? resolvedPath.toLowerCase()
                         : resolvedPath;
+                    const visualAuditEnabled =
+                      this.agent.lmcodeConfig?.enableVisualAudit === true;
                     const { content, validationRes } = await withPostWriteStageDeadline(
                       signal,
                       async (validationSignal) => {
@@ -1270,7 +1272,10 @@ export class TurnFlow {
                         const validationRes = await validateFileSyntaxWithScreenshots(
                           resolvedPath,
                           content,
-                          { signal: validationSignal },
+                          {
+                            signal: validationSignal,
+                            captureScreenshots: visualAuditEnabled,
+                          },
                         );
                         return { content, validationRes };
                       },
@@ -1348,12 +1353,35 @@ export class TurnFlow {
                         output: `Code validation failed. Please fix the following issue:\n${validationRes.error}`,
                       };
                     } else {
-                      // Run the visual auditor only when keyframes exist and the model can inspect them.
-                      let visualRejected = false;
-                      let visualFeedback = '';
+                      // Visual review is opt-in: it costs an extra multimodal model call
+                      // with keyframes attached, and its verdict is advisory only.
                       const screenshots = validationRes.screenshots;
-                      if (screenshots !== undefined && screenshots.length > 0) {
-                        if (!this.agent.config.modelCapabilities.image_in) {
+                      if (!visualAuditEnabled) {
+                        if (
+                          validationRes.runtime?.status === 'passed' ||
+                          (screenshots !== undefined && screenshots.length > 0)
+                        ) {
+                          recordValidationLimitation(
+                            validationLimitations,
+                            validationPathKey,
+                            validationPath,
+                            'visual',
+                            'Visual review is disabled (enableVisualAudit is not true). ' +
+                              'Do not claim that visual compliance was verified.',
+                          );
+                        }
+                      } else if (screenshots !== undefined && screenshots.length > 0) {
+                        if (validationRes.framesNearlyBlank === true) {
+                          addValidationLimitation(
+                            validationNotices,
+                            validationLimitations,
+                            validationPathKey,
+                            validationPath,
+                            'visual',
+                            'Every captured keyframe is a nearly uniform image (blank page or loading veil), ' +
+                              'so visual review was skipped as inconclusive instead of rejecting the file.',
+                          );
+                        } else if (!this.agent.config.modelCapabilities.image_in) {
                           addValidationLimitation(
                             validationNotices,
                             validationLimitations,
@@ -1446,16 +1474,15 @@ export class TurnFlow {
                             ).trim();
 
                             if (visualText.startsWith('VISUAL_REJECT:')) {
-                              visualRejected = true;
                               const rejection = visualText.substring(14).trim();
-                              visualFeedback = `Visual review rejected by LMM Auditor:\n${rejection}`;
                               addValidationLimitation(
                                 validationNotices,
                                 validationLimitations,
                                 validationPathKey,
                                 validationPath,
                                 'visual',
-                                `Automatic visual review rejected the rendered output: ${summarizeValidationFailure(rejection)}`,
+                                'Automatic visual review flagged issues (advisory; the write still succeeded): ' +
+                                  summarizeValidationFailure(rejection),
                               );
                             } else if (visualText.startsWith('VISUAL_APPROVE')) {
                               clearValidationLimitation(
@@ -1501,14 +1528,7 @@ export class TurnFlow {
                         }
                       }
 
-                      if (visualRejected) {
-                        finalResult = {
-                          isError: true,
-                          output: visualFeedback,
-                        };
-                      } else if (
-                        Buffer.byteLength(content, 'utf8') > MAX_SELF_HEALING_SOURCE_BYTES
-                      ) {
+                      if (Buffer.byteLength(content, 'utf8') > MAX_SELF_HEALING_SOURCE_BYTES) {
                         addValidationLimitation(
                           validationNotices,
                           validationLimitations,
@@ -1518,7 +1538,7 @@ export class TurnFlow {
                           'Automatic source review was skipped because the file exceeds the safe validation size limit. ' +
                             'Do not describe automated code review as passed.',
                         );
-                      } else {
+                      } else if (this.agent.lmcodeConfig?.enableSourceCritic === true) {
                         // Run a source review independently of runtime and visual evidence.
                         try {
                           this.agent.emitEvent({
@@ -1576,17 +1596,14 @@ Reject only concrete blocking defects that make the file incorrect, broken, unsa
 
                           if (criticText.startsWith('REJECT:')) {
                             const rejection = criticText.substring(7).trim();
-                            finalResult = {
-                              isError: true,
-                              output: `Code review rejected by Critic:\n${rejection}`,
-                            };
                             addValidationLimitation(
                               validationNotices,
                               validationLimitations,
                               validationPathKey,
                               validationPath,
                               'source',
-                              `Automatic source review rejected the file: ${summarizeValidationFailure(rejection)}`,
+                              'Automatic source review flagged issues (advisory; the write still succeeded): ' +
+                                summarizeValidationFailure(rejection),
                             );
                           } else if (criticText.startsWith('APPROVE')) {
                             clearValidationLimitation(
@@ -1630,6 +1647,15 @@ Reject only concrete blocking defects that make the file incorrect, broken, unsa
                               'Do not describe automated code review as passed.',
                           );
                         }
+                      } else {
+                        recordValidationLimitation(
+                          validationLimitations,
+                          validationPathKey,
+                          validationPath,
+                          'source',
+                          'Source review is disabled (enableSourceCritic is not true). ' +
+                            'Do not describe automated code review as passed.',
+                        );
                       }
                     }
                   } catch (error) {
@@ -2056,6 +2082,20 @@ function addValidationLimitation(
   const rendered = `File ${JSON.stringify(displayPath)}: ${notice}`;
   limitations.set(`${pathKey}\0${kind}`, rendered);
   notices.push(rendered);
+}
+
+/**
+ * Record a limitation for later consumers (the spec critic) without appending a
+ * tool-result notice when an optional review stage is switched off.
+ */
+function recordValidationLimitation(
+  limitations: Map<string, string>,
+  pathKey: string,
+  displayPath: string,
+  kind: ValidationLimitationKind,
+  notice: string,
+): void {
+  limitations.set(`${pathKey}\0${kind}`, `File ${JSON.stringify(displayPath)}: ${notice}`);
 }
 
 function clearValidationLimitation(

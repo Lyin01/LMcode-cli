@@ -67,6 +67,50 @@ function summarizeCommand(command: string): string | undefined {
   return oneLine(target, 48)
 }
 
+function unwrapCommandCore(command: string): string {
+  const segments = command
+    .split(/(?:&&|\|\||;|\n)/)
+    .map((s) => s.trim())
+    .filter(
+      (s) =>
+        s.length > 0 &&
+        !/^cd\s/.test(s) &&
+        !/^\[Console\]::OutputEncoding/i.test(s) &&
+        !/^[A-Za-z_][\w]*=/.test(s),
+    )
+  const rawCore = segments.at(-1) ?? command.trim()
+  const psMatch = /^powershell(?:\.exe)?\b[\s\S]*?-Command\s+(['"])([\s\S]*)\1$/i.exec(rawCore)
+  if (psMatch?.[2] !== undefined) {
+    return psMatch[2].trim()
+  }
+  return rawCore
+}
+
+function inferCommandIntent(command: string): string | undefined {
+  const core = unwrapCommandCore(command)
+  if (!core) return undefined
+  if (/^git\s+status\b/i.test(core)) return '检查 Git 状态'
+  if (/^git\s+diff\b/i.test(core)) return '查看代码变更'
+  if (/^git\s+log\b/i.test(core)) return '查看提交记录'
+  if (/^git\s+branch\b/i.test(core)) return '查看 Git 分支'
+  if (/\b(?:vitest|pytest|jest|cargo\s+test|(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?test)\b/i.test(core)) {
+    return '运行测试'
+  }
+  if (/\b(?:tsc|typecheck)\b/i.test(core)) return '执行类型检查'
+  if (/\b(?:vite\s+build|cargo\s+build|(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?build)\b/i.test(core)) {
+    return '构建项目'
+  }
+  if (/Win32_Service|\bsc(?:\.exe)?\s+query\b/i.test(core)) return '检查系统服务'
+  if (/Get-MpComputerStatus|Get-MpPreference/i.test(core)) return '检查安全防护状态'
+  if (/Get-AuthenticodeSignature/i.test(core)) return '校验数字签名'
+  if (/\btasklist\b|\bGet-Process\b/i.test(core)) return '查看运行进程'
+  if (/^(?:ls|dir|Get-ChildItem)\b/i.test(core)) return '列出目录内容'
+  if (/^(?:rg|grep|Select-String)\b/i.test(core)) return '搜索文本内容'
+  if (/^node\b/i.test(core)) return '运行 Node 脚本'
+  if (/^(?:python|py)\b/i.test(core)) return '运行 Python 脚本'
+  return summarizeCommand(core)
+}
+
 function countLines(text: string): number {
   return text.replace(/\n+$/, '').split('\n').length
 }
@@ -227,4 +271,74 @@ export function summarizeToolResult(
     default:
       return oneLine(result, 48) || (lines > 1 ? `${lines} 行输出` : undefined)
   }
+}
+
+export interface ToolIntent {
+  readonly verb: string
+  readonly target?: string
+  readonly label: string
+}
+
+/** 人类可读的动作意图描述（即使工具完成后也保留，避免只剩“21 行输出”）。 */
+export function describeToolIntent(toolName: string, argsRaw?: string): ToolIntent {
+  const family = toolFamily(toolName, argsRaw)
+  const args = parseArgs(argsRaw)
+
+  if (family === 'bash') {
+    const explicit = args.get(['description', 'Description', 'toolSummary', 'summary'])
+    const command = args.get(['CommandLine', 'command', 'cmd', 'script'])
+    const target = explicit
+      ? oneLine(explicit.replace(/[.。]+$/, ''), 56)
+      : command
+        ? inferCommandIntent(command)
+        : undefined
+    return {
+      verb: '运行',
+      ...(target !== undefined ? { target } : {}),
+      label: target ? `运行 ${target}` : '运行命令',
+    }
+  }
+
+  const target = summarizeToolArgs(toolName, argsRaw)
+  switch (family) {
+    case 'read':
+      return { verb: '读取', ...(target ? { target } : {}), label: target ? `读取 ${target}` : '读取文件' }
+    case 'write':
+      return { verb: '写入', ...(target ? { target } : {}), label: target ? `写入 ${target}` : '写入文件' }
+    case 'edit':
+      return { verb: '编辑', ...(target ? { target } : {}), label: target ? `编辑 ${target}` : '编辑文件' }
+    case 'search':
+      return { verb: '搜索', ...(target ? { target } : {}), label: target ? `搜索 ${target}` : '搜索代码' }
+    case 'agent':
+      return { verb: '子任务', ...(target ? { target } : {}), label: target ? `子任务 ${target}` : '调度子任务' }
+    case 'todo':
+      return { verb: '更新任务清单', label: '更新任务清单' }
+    case 'web':
+      return { verb: '联网', ...(target ? { target } : {}), label: target ? `联网 ${target}` : '联网查询' }
+    default: {
+      const verb = toolName || '工具'
+      return { verb, ...(target ? { target } : {}), label: target ? `${verb} ${target}` : verb }
+    }
+  }
+}
+
+/** 次要结果标签：简洁提取退出码、超时或输出规模，不覆盖主要意图。 */
+export function summarizeToolOutcome(
+  toolName: string,
+  argsRaw: string | undefined,
+  result: string | undefined,
+  failed: boolean,
+): string | undefined {
+  if (result === undefined || result === null) return undefined
+  const family = toolFamily(toolName, argsRaw)
+  if (failed) {
+    if (family === 'bash') {
+      const exitMatch = /Command failed with exit code:\s*(\d+)/i.exec(result)
+      if (exitMatch?.[1] !== undefined) return `退出码 ${exitMatch[1]}`
+      const timeoutMatch = /Killed by timeout \(([^)]+)\)/i.exec(result)
+      if (timeoutMatch?.[1] !== undefined) return `超时 (${timeoutMatch[1]})`
+    }
+    return oneLine(result, 48) || '失败'
+  }
+  return summarizeToolResult(toolName, argsRaw, result, false)
 }

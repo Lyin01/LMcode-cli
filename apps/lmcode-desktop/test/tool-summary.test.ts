@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { toolFamily, summarizeToolArgs, summarizeToolResult, toolFilePath } from '../src/renderer/lib/tool-summary'
+import {
+  describeToolIntent,
+  summarizeToolArgs,
+  summarizeToolOutcome,
+  summarizeToolResult,
+  toolFamily,
+  toolFilePath,
+} from '../src/renderer/lib/tool-summary'
 
 describe('tool-summary', () => {
   it('classifies the DeepSeek anchor str_replace_editor by its command argument', () => {
@@ -49,5 +56,17 @@ describe('tool-summary', () => {
     expect(toolFilePath('Write', JSON.stringify({ path: 'output/profile.html' }))).toBe('output/profile.html')
     expect(toolFilePath('Edit', JSON.stringify({ file_path: '/c/Users/me/profile.html' }))).toBe('/c/Users/me/profile.html')
     expect(toolFilePath('Bash', JSON.stringify({ path: 'output/profile.html' }))).toBeUndefined()
+  })
+
+  it('extracts clear tool intent from explicit descriptions or inferred commands and concise exit codes', () => {
+    expect(
+      describeToolIntent('Bash', JSON.stringify({ command: 'ls', description: 'List workspace directory.' })),
+    ).toEqual({ verb: '运行', target: 'List workspace directory', label: '运行 List workspace directory' })
+    expect(
+      describeToolIntent('Bash', JSON.stringify({ command: 'cd /e/repo && git status' })),
+    ).toEqual({ verb: '运行', target: '检查 Git 状态', label: '运行 检查 Git 状态' })
+    expect(
+      summarizeToolOutcome('Bash', '{}', 'Command failed with exit code: 1.', true),
+    ).toBe('退出码 1')
   })
 })

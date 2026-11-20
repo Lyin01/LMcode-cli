@@ -184,7 +184,10 @@ describe('post-write validation evidence', () => {
       (event) => event.type === '[rpc]' && event.event === 'tool.result',
     );
     expect(toolResults).toHaveLength(2);
-    expect(toolResults[0]?.args).toMatchObject({ isError: true });
+    expect((toolResults[0]!.args as { isError?: boolean }).isError).not.toBe(true);
+    expect(toolResults[0]?.args).toMatchObject({
+      output: expect.stringContaining('Automatic source review flagged issues'),
+    });
     expect(toolResults[1]?.args).toMatchObject({
       output: expect.stringContaining('reached its 1-review limit'),
     });
@@ -494,6 +497,7 @@ describe('post-write validation evidence', () => {
 
     ctx.mockNextResponse(writeCall('call_write', 'page.html'));
     ctx.mockNextResponse({ type: 'text', text: 'VISUAL_REJECT: the canvas is blank' });
+    ctx.mockNextResponse({ type: 'text', text: 'APPROVE' });
     ctx.mockNextResponse({ type: 'text', text: 'page.html is complete.' });
     ctx.mockNextResponse({ type: 'text', text: 'SPEC_OK' });
 
@@ -504,7 +508,7 @@ describe('post-write validation evidence', () => {
       call.systemPrompt.includes('specification-compliance reviewer'),
     );
     const specCriticInput = messageText(specCriticCall?.history.at(-1));
-    expect(specCriticInput).toContain('Automatic visual review rejected');
+    expect(specCriticInput).toContain('Automatic visual review flagged issues');
     expect(specCriticInput).toContain('canvas is blank');
   });
 
@@ -530,7 +534,7 @@ describe('post-write validation evidence', () => {
       call.systemPrompt.includes('specification-compliance reviewer'),
     );
     const specCriticInput = messageText(specCriticCall?.history.at(-1));
-    expect(specCriticInput).toContain('Automatic source review rejected');
+    expect(specCriticInput).toContain('Automatic source review flagged issues');
     expect(specCriticInput).toContain('completion handler is missing');
   });
 
@@ -970,12 +974,101 @@ describe('post-write validation evidence', () => {
       }),
     );
   });
+
+  it('skips both automatic LMM reviews and screenshot capture by default while keeping the write successful', async () => {
+    const validateSpy = vi
+      .spyOn(selfHealing, 'validateFileSyntaxWithScreenshots')
+      .mockResolvedValue({
+        error: null,
+        syntax: { status: 'passed' },
+        runtime: { status: 'passed' },
+        screenshots: undefined,
+        keyframeTimesMs: undefined,
+      });
+    const ctx = await validationAgent(false, true, undefined, {});
+
+    ctx.mockNextResponse(writeCall('call_write', 'page.html'));
+    ctx.mockNextResponse({ type: 'text', text: 'Created page.html.' });
+
+    await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Create page.html' }] });
+    await ctx.untilTurnEnd();
+
+    expect(validateSpy).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(String),
+      expect.objectContaining({ captureScreenshots: false }),
+    );
+    expect(ctx.llmCalls).toHaveLength(2);
+    expect(
+      ctx.llmCalls.some((call) => call.systemPrompt.includes('visual quality inspector')),
+    ).toBe(false);
+    expect(
+      ctx.llmCalls.some((call) => call.systemPrompt.startsWith('You are a critical code reviewer')),
+    ).toBe(false);
+    const toolMessages = ctx.agent.context.history.filter((message) => message.role === 'tool');
+    expect(toolMessages).toHaveLength(1);
+    expect(messageText(toolMessages[0])).not.toContain('Automatic validation notice');
+  });
+
+  it('reports a visual rejection as advisory instead of failing the write', async () => {
+    vi.spyOn(selfHealing, 'validateFileSyntaxWithScreenshots').mockResolvedValue({
+      error: null,
+      syntax: { status: 'passed' },
+      runtime: { status: 'passed' },
+      screenshots: ['ZmFrZS1wbmc='],
+      keyframeTimesMs: [2000],
+    });
+    const ctx = await validationAgent(false, true, undefined, { visual: true, source: false });
+
+    ctx.mockNextResponse(writeCall('call_write', 'page.html'));
+    ctx.mockNextResponse({ type: 'text', text: 'VISUAL_REJECT: the canvas is blank' });
+    ctx.mockNextResponse({ type: 'text', text: 'Created page.html.' });
+
+    await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Create page.html' }] });
+    await ctx.untilTurnEnd();
+
+    const toolMessages = ctx.agent.context.history.filter((message) => message.role === 'tool');
+    const toolText = messageText(toolMessages[0]);
+    expect(toolText).toContain('advisory; the write still succeeded');
+    expect(toolText).toContain('canvas is blank');
+    expect(toolText).not.toContain('Visual review rejected by LMM Auditor');
+  });
+
+  it('skips the visual review when every captured frame is blank', async () => {
+    vi.spyOn(selfHealing, 'validateFileSyntaxWithScreenshots').mockResolvedValue({
+      error: null,
+      syntax: { status: 'passed' },
+      runtime: { status: 'passed' },
+      screenshots: ['ZmFrZS1wbmc='],
+      keyframeTimesMs: [0, 4000],
+      framesNearlyBlank: true,
+    });
+    const ctx = await validationAgent(false, true, undefined, { visual: true, source: false });
+
+    ctx.mockNextResponse(writeCall('call_write', 'page.html'));
+    ctx.mockNextResponse({ type: 'text', text: 'Created page.html.' });
+
+    await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Create page.html' }] });
+    await ctx.untilTurnEnd();
+
+    expect(
+      ctx.llmCalls.some((call) => call.systemPrompt.includes('visual quality inspector')),
+    ).toBe(false);
+    const toolText = messageText(
+      ctx.agent.context.history.find((message) => message.role === 'tool'),
+    );
+    expect(toolText).toContain('nearly uniform image');
+  });
 });
 
 async function validationAgent(
   enableSpecCritic = false,
   imageInput = false,
   maxPostWriteReviewsPerTurn?: number,
+  reviews: { readonly visual?: boolean; readonly source?: boolean } = {
+    visual: true,
+    source: true,
+  },
 ) {
   const jian = createCommandJian('');
   vi.spyOn(jian, 'readText').mockResolvedValue(
@@ -986,6 +1079,8 @@ async function validationAgent(
     initialConfig: {
       providers: {},
       enableSpecCritic,
+      enableVisualAudit: reviews.visual ?? false,
+      enableSourceCritic: reviews.source ?? false,
       loopControl:
         maxPostWriteReviewsPerTurn === undefined
           ? undefined
@@ -1006,6 +1101,8 @@ async function oauthValidationAgent(
 ) {
   const config = {
     defaultModel: 'lmcode',
+    enableSourceCritic: true,
+    enableVisualAudit: true,
     providers: {
       'managed:lmcode': {
         type: 'vertexai' as const,

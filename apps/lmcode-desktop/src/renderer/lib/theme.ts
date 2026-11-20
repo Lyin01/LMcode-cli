@@ -19,7 +19,7 @@ export function applyTheme(pref: ThemePref): void {
   }
 }
 
-/** Read the persisted preference (defaults to warm light, Claude-style). */
+/** Read the persisted preference, defaulting to light. */
 export function getStoredTheme(): ThemePref {
   try {
     const v = localStorage.getItem(STORAGE_KEY)
