@@ -163,7 +163,7 @@ function computeProjectBoost(memoProjectDir: string, currentProjectDir?: string)
 }
 
 function parentDir(path: string): string {
-  const trimmed = path.replace(/\/+$/, '');
+  const trimmed = path.replace(/[/\\]+$/, '');
   const lastSep = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
   return lastSep > 0 ? trimmed.slice(0, lastSep) : '';
 }
@@ -179,7 +179,7 @@ function computeTagOverlap(
   for (const tag of memoSet) {
     if (projectTagCloud.has(tag)) intersection++;
   }
-  const union = new Set([...memoSet, ...projectTagCloud]).size;
+  const union = memoSet.size + projectTagCloud.size - intersection;
   return union === 0 ? 0 : intersection / union;
 }
 
@@ -227,7 +227,10 @@ export function extractKeywords(text: string): string[] {
         const a = chars[i];
         const b = chars[i + 1];
         if (a !== undefined && b !== undefined) {
-          tokens.push(a + b);
+          const bigram = a + b;
+          if (!STOP_WORDS.has(bigram) && !STOP_WORDS.has(a) && !STOP_WORDS.has(b)) {
+            tokens.push(bigram);
+          }
         }
       }
     }
@@ -250,14 +253,18 @@ function computeKeywordSimilarity(
   if (memoWords.length === 0 || queryWords.length === 0) return 0;
 
   // Jaccard similarity: |intersection| / |union|
-  const intersection = memoWords.filter((w) => queryWords.includes(w)).length;
-  const union = new Set([...memoWords, ...queryWords]).size;
+  const querySet = new Set(queryWords);
+  let intersection = 0;
+  for (const word of memoWords) {
+    if (querySet.has(word)) intersection++;
+  }
+  const union = memoWords.length + querySet.size - intersection;
 
   return union === 0 ? 0 : intersection / union;
 }
 
 function computeRecency(recordedAt: number): number {
   const daysSince = (Date.now() - recordedAt) / (1000 * 60 * 60 * 24);
-  // Linear decay: 1.0 at day 0, 0 at day 90+
-  return Math.max(0, 1 - daysSince / 90);
+  // Linear decay: 1.0 at day 0, 0 at day 90+, clamped to [0, 1] against clock skew.
+  return Math.min(1, Math.max(0, 1 - daysSince / 90));
 }

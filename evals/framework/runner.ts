@@ -28,7 +28,7 @@ import { LmcodeHarness } from '@lmcode-cli/lmcode-sdk';
 import type { LmcodeConfigPatch, SessionUsage } from '@lmcode-cli/lmcode-sdk';
 
 import { abnormalTurnMessage, waitForSessionIdle } from './session-idle';
-import type { RunResult, RunTokens, Task } from './types';
+import type { RunResult, RunTelemetry, RunTokens, Task } from './types';
 
 const TEST_IDENTITY = {
   userAgentProduct: 'lmcode-cli',
@@ -75,7 +75,29 @@ function sumUsage(usage: SessionUsage | undefined): RunTokens | undefined {
   const total = usage?.total;
   if (total === undefined) return undefined;
   const input = total.inputOther + total.inputCacheRead + total.inputCacheCreation;
-  return { input, output: total.output, total: input + total.output };
+  return {
+    input,
+    output: total.output,
+    total: input + total.output,
+    inputOther: total.inputOther,
+    inputCacheRead: total.inputCacheRead,
+    inputCacheCreation: total.inputCacheCreation,
+  };
+}
+
+function outputContainsStormBreaker(output: unknown): boolean {
+  if (typeof output === 'string') return output.includes('Storm Breaker');
+  if (Array.isArray(output)) {
+    return output.some(
+      (part) =>
+        typeof part === 'object' &&
+        part !== null &&
+        'text' in part &&
+        typeof (part as { text?: unknown }).text === 'string' &&
+        (part as { text: string }).text.includes('Storm Breaker'),
+    );
+  }
+  return false;
 }
 
 async function makeTempDir(prefix: string): Promise<string> {
@@ -116,6 +138,20 @@ export async function runTask(options: RunTaskOptions): Promise<RunResult> {
   const workDir = await makeTempDir('lmcode-eval-work-');
 
   let harness: LmcodeHarness | undefined;
+  let steps = 0;
+  let toolCalls = 0;
+  let toolErrors = 0;
+  let retries = 0;
+  let stormBreakerBlocks = 0;
+  const toolCounts: Record<string, number> = {};
+  const snapshotTelemetry = (): RunTelemetry => ({
+    steps,
+    toolCalls,
+    toolErrors,
+    retries,
+    stormBreakerBlocks,
+    toolCounts: { ...toolCounts },
+  });
   try {
     await task.setup(workDir);
 
@@ -143,6 +179,22 @@ export async function runTask(options: RunTaskOptions): Promise<RunResult> {
     });
     await session.setActiveTools(EVAL_TOOLS);
 
+    const stopTelemetry = session.onEvent((event) => {
+      if (event.type === 'turn.step.started') {
+        steps += 1;
+      } else if (event.type === 'turn.step.retrying') {
+        retries += 1;
+      } else if (event.type === 'tool.call.started') {
+        toolCalls += 1;
+        toolCounts[event.name] = (toolCounts[event.name] ?? 0) + 1;
+      } else if (event.type === 'tool.result' && event.isError === true) {
+        toolErrors += 1;
+        if (outputContainsStormBreaker(event.output)) {
+          stormBreakerBlocks += 1;
+        }
+      }
+    });
+
     const abort = new AbortController();
     const idle = waitForSessionIdle(session, timeoutMs, abort.signal);
     let endEvent;
@@ -153,6 +205,8 @@ export async function runTask(options: RunTaskOptions): Promise<RunResult> {
       abort.abort();
       await idle.catch(() => undefined);
       throw error;
+    } finally {
+      stopTelemetry();
     }
 
     const abnormal = abnormalTurnMessage(endEvent);
@@ -177,6 +231,7 @@ export async function runTask(options: RunTaskOptions): Promise<RunResult> {
       details: score.details,
       durationMs,
       tokens,
+      telemetry: snapshotTelemetry(),
     };
   } catch (error) {
     return {
@@ -185,6 +240,7 @@ export async function runTask(options: RunTaskOptions): Promise<RunResult> {
       score: 0,
       details: 'run failed before scoring',
       durationMs: Date.now() - started,
+      telemetry: snapshotTelemetry(),
       error: error instanceof Error ? error.message : String(error),
     };
   } finally {

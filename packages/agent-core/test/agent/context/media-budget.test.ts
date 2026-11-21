@@ -159,7 +159,32 @@ describe('applyMediaBudget tool-result image limit', () => {
     expect(budgeted[1]).toBe(messages[1]);
   });
 
+  it('never keeps a stale smaller screenshot when a newer read of the same path was dropped by byte budget', () => {
+    const readMediaMsg = (path: string, payload: string): Message =>
+      message(
+        'tool',
+        textPart('<system>Read image file.</system>'),
+        textPart(`<image path="${path}">`),
+        imagePart(payload),
+        textPart('</image>'),
+      );
+
+    // Budget fits newest mobile.png (~200 chars) + would fit old desktop.png (~50 chars),
+    // but drops newer desktop.png (~300 chars). Old desktop.png must be marked superseded,
+    // never resurrected over the newer read.
+    const oldDesktop = readMediaMsg('shots/desktop.png', 'a'.repeat(20));
+    const newDesktop = readMediaMsg('shots/desktop.png', 'b'.repeat(300));
+    const latestMobile = readMediaMsg('shots/mobile.png', 'c'.repeat(200));
+    const budgeted = applyMediaBudget([oldDesktop, newDesktop, latestMobile], 280, 3);
+
+    expect(budgeted[2]).toBe(latestMobile);
+    expect(budgeted[1]!.content[2]!.type).toBe('text');
+    expect(budgeted[0]!.content[2]!.type).toBe('text');
+    expect((budgeted[0]!.content[2] as { text: string }).text).toContain('Superseded');
+  });
+
   it('applies the default keep-newest limit when no explicit limit is given', () => {
+    expect(DEFAULT_MEDIA_TOOL_RESULT_IMAGE_LIMIT).toBe(3);
     const messages = Array.from({ length: DEFAULT_MEDIA_TOOL_RESULT_IMAGE_LIMIT + 3 }, () =>
       message('tool', imagePart('x')),
     );
@@ -173,6 +198,36 @@ describe('applyMediaBudget tool-result image limit', () => {
     for (let index = 3; index < budgeted.length; index += 1) {
       expect(budgeted[index]!.content[0]!.type).toBe('image_url');
     }
+  });
+
+  it('evicts superseded older tool-result images for the same path without spending image slots', () => {
+    const readMediaMsg = (path: string, payload: string): Message =>
+      message(
+        'tool',
+        textPart('<system>Read image file.</system>'),
+        textPart(`<image path="${path}">`),
+        imagePart(payload),
+        textPart('</image>'),
+      );
+
+    const messages = [
+      readMediaMsg('E:/shots/mobile.png', 'old-mobile'),
+      readMediaMsg('E:\\shots\\desktop.png', 'old-desktop'),
+      readMediaMsg('E:/shots/dusk.png', 'dusk'),
+      readMediaMsg('e:/shots/desktop.png', 'new-desktop'),
+    ];
+
+    const budgeted = applyMediaBudget(messages, DEFAULT_MEDIA_BUDGET_BYTES, 3);
+
+    // The superseded old desktop screenshot is replaced with a superseded marker,
+    // leaving all three unique newest screenshots (mobile, dusk, new-desktop) inline.
+    expect(budgeted[1]!.content[2]).toEqual({
+      type: 'text',
+      text: expect.stringContaining('Superseded by a newer read'),
+    });
+    expect(budgeted[0]!.content[2]!.type).toBe('image_url');
+    expect(budgeted[2]!.content[2]!.type).toBe('image_url');
+    expect(budgeted[3]!.content[2]!.type).toBe('image_url');
   });
 });
 

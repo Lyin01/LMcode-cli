@@ -1,11 +1,13 @@
 import { createReadStream } from 'node:fs';
 import { mkdir, readdir, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 import { dirname, join } from 'pathe';
 
 import type { MemoryMemo, MemoryMemoKind, MemoryMemoListResult } from './models.js';
 import { normalizeMemoKind, toSummary } from './models.js';
 import { buildEmbeddingText, type EmbeddingEngine } from './embeddings.js';
+import { STOP_WORDS } from './scoring.js';
 
 const FILE_NAME = 'entries.jsonl';
 const MIGRATION_MARKER = '.migrated';
@@ -186,23 +188,34 @@ export class MemoryMemoStore {
     if (ftsQuery === undefined) return [];
     const limit = options?.candidateLimit ?? SEARCH_CANDIDATE_LIMIT;
     const projectDir = options?.projectDir;
-    const stmt =
-      projectDir === undefined
-        ? this.db.prepare(
-            `SELECT m.* FROM memos m
-         JOIN memos_fts f ON m.rowid = f.rowid
-         WHERE f.memos_fts MATCH ?
-         ORDER BY m.recorded_at DESC LIMIT ?`,
-          )
-        : this.db.prepare(
-            `SELECT m.* FROM memos m
-         JOIN memos_fts f ON m.rowid = f.rowid
-         WHERE f.memos_fts MATCH ? AND (m.project_dir = ? OR m.project_dir = '')
-         ORDER BY m.recorded_at DESC LIMIT ?`,
-          );
-    const rows = (
-      projectDir === undefined ? stmt.all(ftsQuery, limit) : stmt.all(ftsQuery, projectDir, limit)
-    ) as Array<Record<string, unknown>>;
+    const runFts = (expr: string, orderByRank: boolean): Array<Record<string, unknown>> => {
+      const orderClause = orderByRank ? 'ORDER BY f.rank, m.recorded_at DESC' : 'ORDER BY m.recorded_at DESC';
+      const stmt =
+        projectDir === undefined
+          ? this.db!.prepare(
+              `SELECT m.* FROM memos m
+           JOIN memos_fts f ON m.rowid = f.rowid
+           WHERE f.memos_fts MATCH ?
+           ${orderClause} LIMIT ?`,
+            )
+          : this.db!.prepare(
+              `SELECT m.* FROM memos m
+           JOIN memos_fts f ON m.rowid = f.rowid
+           WHERE f.memos_fts MATCH ? AND (m.project_dir = ? OR m.project_dir = '')
+           ${orderClause} LIMIT ?`,
+            );
+      return (
+        projectDir === undefined ? stmt.all(expr, limit) : stmt.all(expr, projectDir, limit)
+      ) as Array<Record<string, unknown>>;
+    };
+
+    let rows = runFts(ftsQuery, false);
+    if (rows.length === 0 && !options?.prefix) {
+      const relaxedQuery = buildRelaxedFtsQuery(query);
+      if (relaxedQuery !== undefined) {
+        rows = runFts(relaxedQuery, true);
+      }
+    }
     return rows.map(rowToMemo);
   }
 
@@ -251,15 +264,27 @@ export class MemoryMemoStore {
       );
       // The FTS candidate pool is capped (SEARCH_CANDIDATE_LIMIT), so its size
       // is a lower bound, not the true total. When the cap was hit, count
-      // exactly with a full scan; the full-scan fallback is already exact.
+      // exactly with a full scan (and collect the requested page slice if
+      // pagination reaches past the FTS candidate cap).
       let total = filtered.length;
+      let page = filtered.slice(offset, offset + limit);
       if (!scannedAll && candidates.length >= SEARCH_CANDIDATE_LIMIT) {
+        const needsScannedPage = offset + limit > filtered.length;
+        const scannedPage: MemoryMemo[] = [];
         total = 0;
         for await (const memo of this.read({ projectDir })) {
-          if (memoMatchesSearch(memo, search) && matchesKindFilter(memo, kinds)) total += 1;
+          if (memoMatchesSearch(memo, search) && matchesKindFilter(memo, kinds)) {
+            if (needsScannedPage && total >= offset && scannedPage.length < limit) {
+              scannedPage.push(memo);
+            }
+            total += 1;
+          }
+        }
+        if (needsScannedPage) {
+          page = scannedPage;
         }
       }
-      return { memos: filtered.slice(offset, offset + limit).map(toSummary), total };
+      return { memos: page.map(toSummary), total };
     }
 
     const { rows, total } = this.listAll(limit, offset, projectDir, kinds);
@@ -329,21 +354,8 @@ export class MemoryMemoStore {
 
       // Delete sources only after every readable file has been fully persisted.
       for (const legacyPath of legacyPaths) {
-        await unlink(legacyPath).catch((error: unknown) => {
-          if (!isFileNotFound(error)) throw error;
-        });
-        await rmdir(dirname(legacyPath)).catch(async (error: unknown) => {
-          if (isFileNotFound(error) || isDirectoryNotEmpty(error)) return;
-          // Windows reports EPERM/EACCES while a concurrent migration (or a
-          // virus scanner) is still deleting the same directory. Removing it is
-          // best-effort — the sources are unlinked and the entries migrated —
-          // so accept the failure only when nothing is left there; a real
-          // permission problem on a non-empty directory still aborts.
-          if (isPermissionDenied(error) && (await isDirectoryEmptyOrMissing(dirname(legacyPath)))) {
-            return;
-          }
-          throw error;
-        });
+        await unlinkWithRetry(legacyPath);
+        await rmdirWithRetry(dirname(legacyPath));
       }
 
       await writeFile(markerPath, `${migratedCount}\n`, 'utf8');
@@ -497,7 +509,7 @@ export class MemoryMemoStore {
       `INSERT INTO memos_fts(rowid, user_need, approach, what_failed, what_worked, source_session_title)
        VALUES (?, ?, ?, ?, ?, ?)`,
     );
-    this.db.exec('BEGIN TRANSACTION');
+    this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const memo of memos) {
         const row = insert.get(
@@ -527,7 +539,7 @@ export class MemoryMemoStore {
       }
       this.db.exec('COMMIT');
     } catch (err) {
-      this.db.exec('ROLLBACK');
+      safeRollback(this.db);
       throw new Error(`Failed to migrate memos to SQLite: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
@@ -546,7 +558,7 @@ export class MemoryMemoStore {
       `INSERT INTO memos_fts(rowid, user_need, approach, what_failed, what_worked, source_session_title)
        VALUES (?, ?, ?, ?, ?, ?)`,
     );
-    this.db.exec('BEGIN TRANSACTION');
+    this.db.exec('BEGIN IMMEDIATE');
     try {
       const row = insert.get(
         entry.id,
@@ -574,7 +586,7 @@ export class MemoryMemoStore {
       this.db.exec('COMMIT');
       this.scheduleEmbedding(entry);
     } catch (cause) {
-      this.db.exec('ROLLBACK');
+      safeRollback(this.db);
       throw new Error('Failed to append memo', { cause });
     }
   }
@@ -592,11 +604,7 @@ export class MemoryMemoStore {
     await this.init();
     if (this.db === undefined) return false;
 
-    const existing = await this.getInternal(id);
-    if (existing === undefined) return false;
-
-    const updated: MemoryMemo = { ...existing, ...patch };
-    const selectRow = this.db.prepare('SELECT rowid FROM memos WHERE id = ?');
+    const selectRow = this.db.prepare('SELECT rowid AS _rowid, * FROM memos WHERE id = ?');
     const update = this.db.prepare(
       `UPDATE memos SET
         rowid = (SELECT COALESCE(MAX(rowid), 0) + 1 FROM memos),
@@ -619,13 +627,18 @@ export class MemoryMemoStore {
       `INSERT INTO memos_fts(rowid, user_need, approach, what_failed, what_worked, source_session_title)
        VALUES (?, ?, ?, ?, ?, ?)`,
     );
-    this.db.exec('BEGIN TRANSACTION');
+    this.db.exec('BEGIN IMMEDIATE');
     try {
-      const oldRow = selectRow.get(id) as { rowid: number } | undefined;
-      if (oldRow === undefined) {
-        this.db.exec('ROLLBACK');
+      // Read the current row inside BEGIN IMMEDIATE so the contentless FTS5
+      // delete always carries the exact committed text even under cross-process writers.
+      const existingRow = selectRow.get(id) as Record<string, unknown> | undefined;
+      if (existingRow === undefined) {
+        safeRollback(this.db);
         return false;
       }
+      const oldRowid = Number(existingRow['_rowid']);
+      const existing = rowToMemo(existingRow);
+      const updated: MemoryMemo = { ...existing, ...patch };
       const row = update.get(
         updated.sourceSessionId,
         updated.sourceSessionTitle ?? null,
@@ -642,10 +655,10 @@ export class MemoryMemoStore {
         id,
       ) as { rowid: number } | undefined;
       if (row === undefined) {
-        this.db.exec('ROLLBACK');
+        safeRollback(this.db);
         return false;
       }
-      this.deleteFtsEntry(oldRow.rowid, existing);
+      this.deleteFtsEntry(oldRowid, existing);
       updateFts.run(
         row.rowid,
         toFtsText(updated.userNeed),
@@ -659,7 +672,7 @@ export class MemoryMemoStore {
       this.scheduleEmbedding(updated);
       return true;
     } catch (cause) {
-      this.db.exec('ROLLBACK');
+      safeRollback(this.db);
       throw new Error('Failed to update memo', { cause });
     }
   }
@@ -667,21 +680,24 @@ export class MemoryMemoStore {
   private async deleteInternal(id: string): Promise<boolean> {
     await this.init();
     if (this.db === undefined) return false;
-    const existing = await this.getInternal(id);
-    if (existing === undefined) return true;
-    const selectRow = this.db.prepare('SELECT rowid FROM memos WHERE id = ?');
-    const row = selectRow.get(id) as { rowid: number } | undefined;
-    if (row === undefined) return true;
+    const selectRow = this.db.prepare('SELECT rowid AS _rowid, * FROM memos WHERE id = ?');
     const deleteMemo = this.db.prepare('DELETE FROM memos WHERE id = ?');
-    this.db.exec('BEGIN TRANSACTION');
+    this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.deleteFtsEntry(row.rowid, existing);
+      const existingRow = selectRow.get(id) as Record<string, unknown> | undefined;
+      if (existingRow === undefined) {
+        safeRollback(this.db);
+        return true;
+      }
+      const oldRowid = Number(existingRow['_rowid']);
+      const existing = rowToMemo(existingRow);
+      this.deleteFtsEntry(oldRowid, existing);
       deleteMemo.run(id);
       this.db.exec('COMMIT');
       this.embeddingJobs.delete(id);
       return true;
     } catch (cause) {
-      this.db.exec('ROLLBACK');
+      safeRollback(this.db);
       throw new Error('Failed to delete memo', { cause });
     }
   }
@@ -744,6 +760,25 @@ export class MemoryMemoStore {
       | { count: number }
       | undefined;
     return (row?.count ?? 0) > 0;
+  }
+
+  /**
+   * Return the subset of `ids` that already have a stored vector for the active
+   * embedding model. Callers can distinguish memos that scored <= 0 cosine
+   * similarity from memos that have not been embedded yet.
+   */
+  getEmbeddedMemoIds(ids: readonly string[]): Set<string> {
+    this.assertReadable();
+    if (this.db === undefined || ids.length === 0) return new Set();
+    const placeholders = ids.map(() => '?').join(', ');
+    const engineModel = this.embeddingEngine?.model;
+    const sql =
+      engineModel !== undefined
+        ? `SELECT memory_id FROM memory_embeddings WHERE memory_id IN (${placeholders}) AND model = ?`
+        : `SELECT memory_id FROM memory_embeddings WHERE memory_id IN (${placeholders})`;
+    const params = engineModel !== undefined ? [...ids, engineModel] : [...ids];
+    const rows = this.db.prepare(sql).all(...params) as Array<{ memory_id: string }>;
+    return new Set(rows.map((r) => r.memory_id));
   }
 
   /** Access the embedding engine (may be undefined if not configured). */
@@ -1130,12 +1165,11 @@ export class MemoryMemoStore {
     let closeError: unknown;
     if (this.db !== undefined) {
       try {
-        // Checkpoint and switch to DELETE mode before closing so the WAL and
-        // SHM files are cleaned up immediately rather than left on disk. On
-        // Windows these auxiliary files lock the parent directory and cause
-        // EBUSY errors during teardown.
-        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-        this.db.exec('PRAGMA journal_mode = DELETE;');
+        // Non-blocking passive checkpoint before closing: lets SQLite itself
+        // clean up WAL/SHM when the last connection closes, without kicking
+        // active sibling connections (subagents, TUI) out of WAL mode or
+        // stalling for the busy timeout.
+        this.db.exec('PRAGMA wal_checkpoint(PASSIVE);');
       } catch {
         // Best-effort — the close below still releases the connection.
       }
@@ -1342,10 +1376,109 @@ function toFtsText(text: string): string {
   return tokens.join(' ');
 }
 
+function safeRollback(db: DatabaseSync): void {
+  try {
+    db.exec('ROLLBACK');
+  } catch {
+    // SQLite may have already rolled back the transaction automatically.
+  }
+}
+
+function isTransientFsLockError(error: unknown): boolean {
+  return isPermissionDenied(error) || hasErrorCode(error, 'EBUSY');
+}
+
+async function unlinkWithRetry(filePath: string): Promise<void> {
+  const maxAttempts = 6;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      await unlink(filePath);
+      return;
+    } catch (error) {
+      if (isFileNotFound(error)) return;
+      if (isTransientFsLockError(error)) {
+        if (attempt + 1 < maxAttempts) {
+          await delay(10 * (1 << attempt));
+          continue;
+        }
+        // Windows reports EPERM/EBUSY while a concurrent migration is finishing
+        // an unlink on the same file (NTFS DELETE_PENDING). If the file is now
+        // gone, treat cleanup as complete; a real permission error still throws.
+        try {
+          await stat(filePath);
+        } catch (statError) {
+          if (isFileNotFound(statError)) return;
+        }
+      }
+      throw error;
+    }
+  }
+}
+
+async function rmdirWithRetry(dirPath: string): Promise<void> {
+  const maxAttempts = 5;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      await rmdir(dirPath);
+      return;
+    } catch (error) {
+      if (isFileNotFound(error) || isDirectoryNotEmpty(error)) return;
+      if (isTransientFsLockError(error)) {
+        if (attempt + 1 < maxAttempts) {
+          await delay(10 * (1 << attempt));
+          continue;
+        }
+        // Windows reports EPERM/EACCES/EBUSY while a concurrent migration (or a
+        // virus scanner) is still deleting the same directory. Accept only when
+        // nothing is left there; a real permission problem on a non-empty dir throws.
+        if (await isDirectoryEmptyOrMissing(dirPath)) return;
+      }
+      throw error;
+    }
+  }
+}
+
 function buildFtsQuery(search: string, options?: { prefix?: boolean }): string | undefined {
   const ftsText = toFtsText(search);
   const tokens = ftsText.split(/\s+/).filter((t) => t.length > 0);
   if (tokens.length === 0) return undefined;
   const suffix = options?.prefix ? '*' : '';
   return tokens.map((t) => `"${t.replaceAll('"', '""')}"${suffix}`).join(' AND ');
+}
+
+/**
+ * Fallback OR-based FTS5 query for multi-term natural-language searches when
+ * strict AND returns zero rows. Uses non-stopword ASCII tokens (>= 2 chars)
+ * and CJK adjacent-character phrase bigrams (`"a b"`) so single incidental
+ * CJK characters never cause false-positive recall.
+ */
+function buildRelaxedFtsQuery(search: string): string | undefined {
+  const lower = search.toLowerCase();
+  const withBoundaries = lower
+    .replaceAll(/([一-鿿㐀-䶿])([a-z0-9])/g, '$1 $2')
+    .replaceAll(/([a-z0-9])([一-鿿㐀-䶿])/g, '$1 $2');
+  const parts = withBoundaries.split(/[^a-z0-9一-鿿㐀-䶿]+/);
+  const terms = new Set<string>();
+  for (const part of parts) {
+    if (part.length === 0) continue;
+    if (/^[a-z0-9]+$/.test(part)) {
+      if (part.length >= 2 && !STOP_WORDS.has(part)) {
+        terms.add(`"${part.replaceAll('"', '""')}"`);
+      }
+    } else {
+      const chars = Array.from(part);
+      for (let i = 0; i + 1 < chars.length; i += 1) {
+        const a = chars[i];
+        const b = chars[i + 1];
+        if (a !== undefined && b !== undefined) {
+          const bigram = a + b;
+          if (!STOP_WORDS.has(bigram) && !STOP_WORDS.has(a) && !STOP_WORDS.has(b)) {
+            terms.add(`"${a} ${b}"`);
+          }
+        }
+      }
+    }
+  }
+  if (terms.size < 2) return undefined;
+  return [...terms].join(' OR ');
 }

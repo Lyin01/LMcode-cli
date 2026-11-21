@@ -1927,10 +1927,70 @@ describe('AnthropicChatProvider', () => {
       const parts = await collectParts(result);
 
       expect(parts).toEqual([
-        { type: 'think', think: '', encrypted: 'enc_data_123' },
+        { type: 'think', think: '', encrypted: 'enc_data_123', redacted: true },
         { type: 'text', text: '' },
         { type: 'text', text: 'Done.' },
       ]);
+    });
+
+    it('replays redacted_thinking blocks back as type redacted_thinking and ignores server_tool_use input_json_delta', async () => {
+      const provider = createProvider();
+      const body = await captureRequestBody(provider, '', [], [
+        { role: 'user', content: [{ type: 'text', text: 'Hi' }], toolCalls: [] },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'think', think: '', encrypted: 'opaque_redacted_blob', redacted: true },
+            { type: 'text', text: 'Answer' },
+          ],
+          toolCalls: [
+            { type: 'function', id: 'tc_bad', name: 'Read', arguments: '{"path": "unterminated' },
+          ],
+        },
+        { role: 'tool', toolCallId: 'tc_bad', content: [{ type: 'text', text: 'truncated JSON' }], toolCalls: [] },
+      ]);
+      const messages = body['messages'] as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+      expect(messages[1]?.content[0]).toEqual({
+        type: 'redacted_thinking',
+        data: 'opaque_redacted_blob',
+      });
+      // Malformed historical tool call arguments degrade into an object wrapper instead of bricking the session.
+      expect(messages[1]?.content[2]).toMatchObject({
+        type: 'tool_use',
+        id: 'tc_bad',
+        name: 'Read',
+        input: { __raw_invalid_arguments: '{"path": "unterminated' },
+      });
+
+      // Stream with server_tool_use delta must not corrupt an active tool_use block,
+      // and chunked signature_delta must coalesce into one ThinkPart signature.
+      const streamProvider = new AnthropicChatProvider({
+        model: 'k25',
+        apiKey: 'test-key',
+        defaultMaxTokens: 1024,
+      });
+      const stream = mockStream([
+        { type: 'message_start', message: { id: 'msg_sig', usage: { input_tokens: 10 } } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'hmm' } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig_part1_' } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig_part2' } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'tu_1', name: 'Read', input: {} } },
+        { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"path":"a.ts"}' } },
+        { type: 'content_block_start', index: 2, content_block: { type: 'server_tool_use', id: 'stu_1', name: 'web_search', input: {} } },
+        { type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '{"query":"leak"}' } },
+        { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } },
+        { type: 'message_stop' },
+      ]);
+      (streamProvider as any)._client.messages.create = vi.fn().mockResolvedValue(stream) as never;
+      const streamed = await streamProvider.generate('', [], [
+        { role: 'user', content: [{ type: 'text', text: 'Go' }], toolCalls: [] },
+      ]);
+      const streamedParts = await collectParts(streamed);
+      expect(streamedParts).toContainEqual({ type: 'think', think: '', encrypted: 'sig_part1_sig_part2' });
+      const toolDeltas = streamedParts.filter((p) => p.type === 'tool_call_part');
+      expect(toolDeltas).toEqual([{ type: 'tool_call_part', argumentsPart: '{"path":"a.ts"}', index: 1 }]);
     });
   });
 

@@ -73,6 +73,12 @@ export interface ExecutableToolSuccessResult {
    */
   readonly message?: string | undefined;
   /**
+   * Optional metadata appended as `<system>...</system>` when the loop
+   * normalizes the result for the model, keeping raw `output` clean for direct
+   * callers while still surfacing pagination/count summaries to the LLM.
+   */
+  readonly modelFooter?: string | undefined;
+  /**
    * Internal loop-control hint. Tool result events strip this field before
    * persistence; it only tells the current turn whether another model step is
    * allowed after this tool batch.
@@ -85,6 +91,12 @@ export interface ExecutableToolErrorResult {
   readonly isError: true;
   /** See {@link ExecutableToolSuccessResult.message}. */
   readonly message?: string | undefined;
+  /**
+   * Optional metadata appended as `<system>...</system>` when the loop
+   * normalizes the result for the model, keeping raw `output` clean for direct
+   * callers while still surfacing pagination/count summaries to the LLM.
+   */
+  readonly modelFooter?: string | undefined;
   /**
    * Internal loop-control hint. Tool result events strip this field before
    * persistence; it only tells the current turn whether another model step is

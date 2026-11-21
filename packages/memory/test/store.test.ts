@@ -873,4 +873,40 @@ describe('SQLite schema indexes and single-query vector search', () => {
       await removeTempDir(dir);
     }
   });
+
+  it('recalls partial multi-term queries via relaxed FTS5 OR fallback and paginates list() past 200 matches', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'lmcode-memory-fts-page-test-'));
+    const store = new MemoryMemoStore(dir);
+    try {
+      await store.append(
+        makeMemo({
+          userNeed: 'OAuth 401 token refresh failure',
+          approach: 'Add single-flight mutex around token refresh',
+        }),
+      );
+      // Multi-term natural-language query with an extra word ("timeout") that
+      // does not appear in the memo still recalls via relaxed OR fallback.
+      const recalled = await store.search('fix OAuth 401 timeout');
+      expect(recalled).toHaveLength(1);
+      expect(recalled[0]!.userNeed).toContain('OAuth 401');
+
+      // Seed > 200 memos matching "paginate-target" to exceed SEARCH_CANDIDATE_LIMIT.
+      const baseTime = Date.now() - 10_000;
+      for (let i = 0; i < 205; i += 1) {
+        await store.append(
+          makeMemo({
+            userNeed: `paginate-target item ${i}`,
+            recordedAt: baseTime + i,
+          }),
+        );
+      }
+
+      const pagePastCap = await store.list({ search: 'paginate-target', offset: 200, limit: 10 });
+      expect(pagePastCap.total).toBe(205);
+      expect(pagePastCap.memos).toHaveLength(5);
+    } finally {
+      await store.close().catch(() => {});
+      await removeTempDir(dir);
+    }
+  });
 });

@@ -374,7 +374,12 @@ export class GrepTool implements BuiltinTool<GrepInput> {
 
     const builder = new ToolResultBuilder();
     builder.write(combined);
-    return builder.ok(sideChannelMessages.join('\n'));
+    const sideChannel = sideChannelMessages.join('\n');
+    const result = builder.ok(sideChannel);
+    if (sideChannel.length > 0 && !result.truncated && combined.length > 0) {
+      return { ...result, modelFooter: sideChannel };
+    }
+    return result;
   }
 
 }

@@ -272,8 +272,11 @@ function buildWindowsHostShellGuidelines(): string {
 }
 
 function buildSelfProtectionPreamble(isWindows: boolean): string {
-  // 无限制模式：不注入自我保护的 shell shim（允许操作本进程）。
-  if (isUnrestrictedMode()) return '';
+  // 无限制模式：不注入自我保护的 shell shim（允许操作本进程），
+  // 但 Windows 上仍必须保留 python3 兼容 shim 以绕过 Microsoft Store 假别名。
+  if (isUnrestrictedMode()) {
+    return isWindows ? buildWindowsPythonShimPreamble() : '';
+  }
   if (isWindows) {
     // Windows Git Bash: shadow taskkill, tskill, kill, pkill
     return (
@@ -680,8 +683,12 @@ async function readStreamIntoBuilder(
       return;
     }
     if (pending.length >= STREAM_LINE_BUFFER_SOFT_CAP_BYTES) {
-      // Keep a tiny trailing window in case a multi-byte sequence spans chunks.
-      const cut = pending.length - 4;
+      // Back up to a valid UTF-8 character boundary so we never split a
+      // multi-byte UTF-8 sequence (which would trigger a false GB18030 fallback).
+      let cut = pending.length - 4;
+      while (cut > 0 && (pending[cut]! & 0xc0) === 0x80) {
+        cut -= 1;
+      }
       if (cut > 0) {
         builder.write(decodeLineBytes(pending.subarray(0, cut), true));
         pending = Buffer.from(pending.subarray(cut));

@@ -179,6 +179,28 @@ function sniffFtypBrand(header: Buffer): string | null {
   return raw.replaceAll(/[\s\u0000]+$/g, '').trim();
 }
 
+const VALID_BMP_DIB_SIZES = new Set([12, 40, 52, 56, 108, 124]);
+
+/**
+ * Validate a real BMP header beyond the 2-byte ASCII "BM" prefix so plain
+ * UTF-8 text files starting with "BM25", "BMI", "BMP", etc. are never
+ * misclassified as images.
+ */
+function isBmpHeader(header: Buffer): boolean {
+  if (header.length < 18 || !startsWith(header, Buffer.from('BM'))) return false;
+  // Bytes 6..9 are reserved and must be 0 in valid BMP headers.
+  if (header[6] !== 0 || header[7] !== 0 || header[8] !== 0 || header[9] !== 0) return false;
+  // Offset 14 holds the little-endian DIB header size (12, 40, 52, 56, 108, or 124).
+  const dibSize = header.readUInt32LE(14);
+  return VALID_BMP_DIB_SIZES.has(dibSize);
+}
+
+/** Validate a real FLV header ("FLV" + version 0x01 + data offset 9). */
+function isFlvHeader(header: Buffer): boolean {
+  if (header.length < 9 || !startsWith(header, Buffer.from('FLV'))) return false;
+  return header[3] === 0x01 && header.readUInt32BE(5) === 9;
+}
+
 export function sniffMediaFromMagic(data: Buffer | Uint8Array): FileType | null {
   const buf = toBuffer(data);
   const header = buf.length > MEDIA_SNIFF_BYTES ? buf.subarray(0, MEDIA_SNIFF_BYTES) : buf;
@@ -192,7 +214,7 @@ export function sniffMediaFromMagic(data: Buffer | Uint8Array): FileType | null 
   if (startsWith(header, Buffer.from('GIF87a')) || startsWith(header, Buffer.from('GIF89a'))) {
     return { kind: 'image', mimeType: 'image/gif' };
   }
-  if (startsWith(header, Buffer.from('BM'))) {
+  if (isBmpHeader(header)) {
     return { kind: 'image', mimeType: 'image/bmp' };
   }
   if (
@@ -209,7 +231,7 @@ export function sniffMediaFromMagic(data: Buffer | Uint8Array): FileType | null 
     if (chunk === 'WEBP') return { kind: 'image', mimeType: 'image/webp' };
     if (chunk === 'AVI ') return { kind: 'video', mimeType: 'video/x-msvideo' };
   }
-  if (startsWith(header, Buffer.from('FLV'))) {
+  if (isFlvHeader(header)) {
     return { kind: 'video', mimeType: 'video/x-flv' };
   }
   if (startsWith(header, ASF_HEADER)) {

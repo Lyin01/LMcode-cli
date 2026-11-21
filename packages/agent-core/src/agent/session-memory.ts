@@ -33,6 +33,7 @@ export class SessionMemory {
   private events: SessionEvent[] = [];
   private nextSequence = 0;
   private lastInjectedSequence = -1;
+  private postCompactionPending = false;
 
   /** Record a tool execution (success or failure). */
   recordToolExecution(
@@ -71,6 +72,34 @@ export class SessionMemory {
     }
   }
 
+  /**
+   * Called after context compaction so the next step receives a fresh summary
+   * of recent activity even if those events were already injected before
+   * compaction stripped the detailed conversation history.
+   */
+  markCompacted(): void {
+    if (this.events.length > 0) {
+      this.postCompactionPending = true;
+    }
+  }
+
+  /**
+   * Consume a pending post-compaction summary (returns empty string if no
+   * compaction occurred since the last summary).
+   */
+  consumePostCompactionSummary(): string {
+    if (!this.postCompactionPending) return '';
+    this.postCompactionPending = false;
+    this.lastInjectedSequence =
+      this.events[this.events.length - 1]?.sequence ?? this.lastInjectedSequence;
+    return this.formatEvents(this.events);
+  }
+
+  /** Non-mutating recap of recent session activity (used on session close). */
+  getFullRecap(): string {
+    return this.formatEvents(this.events);
+  }
+
   /** Build a markdown summary of recent activity since the last injection. */
   getSessionSummary(): string {
     const newEvents = this.events.filter(
@@ -78,13 +107,18 @@ export class SessionMemory {
     );
     if (newEvents.length === 0) return '';
 
+    this.postCompactionPending = false;
     this.lastInjectedSequence =
       this.events[this.events.length - 1]?.sequence ?? this.lastInjectedSequence;
 
-    const recent = newEvents.slice(-15);
+    return this.formatEvents(newEvents);
+  }
 
-    const toolExecs = recent.filter((e) => e.type === 'tool_execution');
-    const errors = recent.filter((e) => e.type === 'error');
+  private formatEvents(source: readonly SessionEvent[]): string {
+    const errors = source.filter((e): e is ErrorEvent => e.type === 'error').slice(-5);
+    const toolExecs = source
+      .filter((e): e is ToolExecutionEvent => e.type === 'tool_execution')
+      .slice(-10);
 
     if (toolExecs.length === 0 && errors.length === 0) return '';
 
@@ -100,8 +134,7 @@ export class SessionMemory {
 
     if (toolExecs.length > 0) {
       lines.push('### 最近操作', '');
-      // Group consecutive same-tool calls
-      for (const e of toolExecs.slice(-10)) {
+      for (const e of toolExecs) {
         const status = e.isError ? '❌ 失败' : '✅';
         const file = e.argsSummary ? ` — ${e.argsSummary}` : '';
         lines.push(`- ${status} ${e.toolName}${file}`);
@@ -120,5 +153,6 @@ export class SessionMemory {
     this.events.length = 0;
     this.nextSequence = 0;
     this.lastInjectedSequence = -1;
+    this.postCompactionPending = false;
   }
 }

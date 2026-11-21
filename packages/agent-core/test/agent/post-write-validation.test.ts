@@ -97,6 +97,7 @@ describe('post-write validation evidence', () => {
     const finalStepText = ctx.llmCalls.at(-1)?.history.map(messageText).join('\n') ?? '';
     expect(finalStepText).toContain('non-blocking improvement notes');
     expect(finalStepText).toContain('extract the shared markup into a constant to avoid drift');
+    expect(finalStepText).toContain('Do not start another edit or verification loop');
     const toolResults = ctx.allEvents.filter(
       (event) => event.type === '[rpc]' && event.event === 'tool.result',
     );
@@ -181,6 +182,7 @@ describe('post-write validation evidence', () => {
     const finalStepText = ctx.llmCalls.at(-1)?.history.map(messageText).join('\n') ?? '';
     expect(finalStepText).toContain('non-blocking polish notes');
     expect(finalStepText).toContain('enlarge the call-to-action button for touch targets');
+    expect(finalStepText).toContain('Do not start another edit or verification loop');
   });
 
   it('caps complete post-write reviews and keeps later writes successful', async () => {

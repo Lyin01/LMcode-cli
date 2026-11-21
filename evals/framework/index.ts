@@ -1,4 +1,4 @@
-export type { Task, TaskKind, ScoreResult, RunResult, RunTokens } from './types';
+export type { Task, TaskKind, ScoreResult, RunResult, RunTokens, RunTelemetry } from './types';
 export { runTask, skippedResult, type ProviderSetup, type RunTaskOptions } from './runner';
 export {
   waitForSessionIdle,

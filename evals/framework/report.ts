@@ -45,22 +45,46 @@ function tokensCell(result: RunResult): string {
   return String(result.tokens.total);
 }
 
+function stepsCell(result: RunResult): string {
+  if (result.skipped) return '-';
+  if (!result.telemetry) return 'n/a';
+  return String(result.telemetry.steps);
+}
+
+function toolsCell(result: RunResult): string {
+  if (result.skipped) return '-';
+  if (!result.telemetry) return 'n/a';
+  const { toolCalls, toolErrors } = result.telemetry;
+  return toolErrors > 0 ? `${String(toolCalls)} (${String(toolErrors)}err)` : String(toolCalls);
+}
+
+function cacheCell(result: RunResult): string {
+  if (result.skipped) return '-';
+  const t = result.tokens;
+  if (!t || t.input <= 0 || t.inputCacheRead === undefined) return 'n/a';
+  const pct = Math.round((t.inputCacheRead / t.input) * 100);
+  return `${String(pct)}%`;
+}
+
 function pad(value: string, width: number): string {
   return value.length >= width ? value : value + ' '.repeat(width - value.length);
 }
 
 /**
  * Format a results table as a plain-text string. Columns: task id, status,
- * score, duration, tokens.
+ * score, duration, steps, tools, tokens, cache hit %.
  */
 export function formatTable(results: readonly RunResult[]): string {
-  const header = ['TASK', 'STATUS', 'SCORE', 'DURATION', 'TOKENS'];
+  const header = ['TASK', 'STATUS', 'SCORE', 'DURATION', 'STEPS', 'TOOLS', 'TOKENS', 'CACHE'];
   const rows = results.map((r) => [
     r.taskId,
     statusCell(r),
     r.skipped ? '-' : r.score.toFixed(2),
     r.skipped ? '-' : `${(r.durationMs / 1000).toFixed(2)}s`,
+    stepsCell(r),
+    toolsCell(r),
     tokensCell(r),
+    cacheCell(r),
   ]);
 
   const widths = header.map((h, col) =>

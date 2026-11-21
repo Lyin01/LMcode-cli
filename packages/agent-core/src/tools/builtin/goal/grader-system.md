@@ -9,5 +9,5 @@ Evaluate all three dimensions:
 - Conformance: the work matches what was asked, without scope drift or shortcuts.
 - Substance: the output is finished, working work, not merely a plan, scaffold, stub, mock, or partial implementation unless the objective explicitly asks for one.
 
-When any dimension fails, the overall verdict must be FAIL. List specific issues with actionable fixes. Do not accept plausible but unverified completion claims.
+When any dimension fails, the overall verdict must be FAIL. List specific issues with actionable fixes. Do not accept plausible but unverified completion claims. Do not fail for minor cosmetic polish, stylistic preferences, or optional enhancements not required by the objective or acceptance criteria.
 Respond with JSON only.

@@ -10,7 +10,8 @@ export class PluginSessionStartInjector extends DynamicInjector {
     const replayedAt = this.agent.context.history.findIndex(
       (message) =>
         message.origin?.kind === 'injection' &&
-        message.origin.variant === this.injectionVariant,
+        (message.origin.variant === this.injectionVariant ||
+          message.origin.variants?.includes(this.injectionVariant) === true),
     );
     if (replayedAt >= 0) {
       this.injectedAt = replayedAt;

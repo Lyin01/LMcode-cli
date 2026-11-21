@@ -1,7 +1,7 @@
 import type { MemoryMemo, MemoryMemoSummary } from './models.js';
 import { createMemoryMemo, normalizeMemoKind, toSummary } from './models.js';
 import type { MemoryMemoStore } from './store.js';
-import { STOP_WORDS, computeRelevanceScore } from './scoring.js';
+import { STOP_WORDS, extractKeywords } from './scoring.js';
 import { normalizeTags } from './tags.js';
 
 export interface DuplicateGroup {
@@ -121,26 +121,40 @@ export async function applyConsolidation(
     else skipped++;
   }
 
-  // Handle duplicates: append merged first, then delete originals
+  // Handle duplicates: verify live originals BEFORE appending merged memo so
+  // hallucinated or stale plan groups never create phantom merged records.
   for (const group of plan.duplicateGroups) {
-    const newest = group.memos.reduce((a, b) =>
+    const verifiedOriginals: MemoryMemo[] = [];
+    for (const memo of group.memos) {
+      const existing = await store.get(memo.id);
+      if (existing !== undefined && existing.recordedAt === memo.recordedAt) {
+        verifiedOriginals.push(existing);
+      }
+    }
+    const minRequired = Math.min(2, group.memos.length);
+    if (verifiedOriginals.length === 0 || verifiedOriginals.length < minRequired) {
+      skipped += group.memos.length;
+      continue;
+    }
+
+    const newest = verifiedOriginals.reduce((a, b) =>
       a.recordedAt > b.recordedAt ? a : b,
     );
     const mergedTags = normalizeTags(
-      group.memos.flatMap((m) => m.tags ?? []),
+      verifiedOriginals.flatMap((m) => m.tags ?? []),
     );
-    // Inherit the project scope only when every original shares it — a
+    // Inherit the project scope only when every live original shares it — a
     // mixed group stays global rather than being misfiled into one project.
-    const firstProjectDir = group.memos[0]?.projectDir ?? '';
-    const sharedProjectDir = group.memos.every(
+    const firstProjectDir = verifiedOriginals[0]?.projectDir ?? '';
+    const sharedProjectDir = verifiedOriginals.every(
       (memo) => memo.projectDir === firstProjectDir,
     )
       ? firstProjectDir
       : '';
     // Same inheritance rule for the memo kind: a group that mixes task
     // experience with user preferences stays a task memo.
-    const firstKind = normalizeMemoKind(group.memos[0]?.kind);
-    const sharedKind = group.memos.every(
+    const firstKind = normalizeMemoKind(verifiedOriginals[0]?.kind);
+    const sharedKind = verifiedOriginals.every(
       (memo) => normalizeMemoKind(memo.kind) === firstKind,
     )
       ? firstKind
@@ -164,8 +178,10 @@ export async function applyConsolidation(
     await store.append(merged);
     created++;
 
-    // Delete all originals
-    for (const memo of group.memos) {
+    // Count originals that were already missing/modified as skipped, and delete
+    // each verified original.
+    skipped += group.memos.length - verifiedOriginals.length;
+    for (const memo of verifiedOriginals) {
       if (await deleteVerified(store, memo)) deleted++;
       else skipped++;
     }
@@ -190,9 +206,24 @@ async function deleteVerified(
   return store.delete(memo.id);
 }
 
+function jaccardSimilarity(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let intersection = 0;
+  const [smaller, larger] = a.size <= b.size ? [a, b] : [b, a];
+  for (const token of smaller) {
+    if (larger.has(token)) intersection++;
+  }
+  const union = a.size + b.size - intersection;
+  return union === 0 ? 0 : intersection / union;
+}
+
 function findDuplicateGroups(memos: MemoryMemoSummary[]): DuplicateGroup[] {
   const groups: DuplicateGroup[] = [];
   const used = new Set<string>();
+  const keywordSets = new Map<string, ReadonlySet<string>>();
+  for (const memo of memos) {
+    keywordSets.set(memo.id, new Set(extractKeywords(`${memo.userNeed} ${memo.approach}`)));
+  }
 
   for (let i = 0; i < memos.length; i++) {
     const first = memos[i];
@@ -203,14 +234,17 @@ function findDuplicateGroups(memos: MemoryMemoSummary[]): DuplicateGroup[] {
     for (let j = i + 1; j < memos.length; j++) {
       const candidate = memos[j];
       if (!candidate || used.has(candidate.id)) continue;
+      const candidateKeywords = keywordSets.get(candidate.id);
+      if (!candidateKeywords || candidateKeywords.size === 0) continue;
 
-      // Check similarity against all memos already in the cluster
+      // Pure symmetric Jaccard similarity (zero recency bias so fresh unrelated
+      // memos are not falsely merged and old duplicates are not missed).
       const isSimilar = cluster.some((m) => {
-        const score = computeRelevanceScore(
-          candidate,
-          `${m.userNeed} ${m.approach}`,
+        const memberKeywords = keywordSets.get(m.id);
+        return (
+          memberKeywords !== undefined &&
+          jaccardSimilarity(candidateKeywords, memberKeywords) >= SIMILARITY_THRESHOLD
         );
-        return score >= SIMILARITY_THRESHOLD;
       });
 
       if (isSimilar) {
@@ -277,17 +311,25 @@ function buildDuplicateGroup(cluster: MemoryMemoSummary[]): DuplicateGroup {
   const sorted = [...cluster].toSorted((a, b) => b.recordedAt - a.recordedAt);
   const newest = sorted[0]!;
 
-  // Split into newer/older halves by median time. When claims contradict
-  // across time periods, newer stance wins (newer experience overrides older).
+  // Split into newer/older halves by median time. Newer memos keep their own
+  // claims intact (avoiding self-cancellation when the same memo mentions both
+  // what failed and what worked); older claims are pruned when contradicted by
+  // the newer half.
   const mid = Math.ceil(sorted.length / 2);
   const newer = sorted.slice(0, mid);
+  const older = sorted.slice(mid);
   const newerFailedClaims = new Set(newer.flatMap((m) => splitClaims(m.whatFailed)));
   const newerWorkedClaims = new Set(newer.flatMap((m) => splitClaims(m.whatWorked)));
 
   const failures = new Set<string>();
   const successes = new Set<string>();
 
-  for (const memo of cluster) {
+  for (const memo of newer) {
+    for (const claim of splitClaims(memo.whatFailed)) failures.add(claim);
+    for (const claim of splitClaims(memo.whatWorked)) successes.add(claim);
+  }
+
+  for (const memo of older) {
     for (const claim of splitClaims(memo.whatFailed)) {
       // Drop if a newer memo says this problem was solved
       if (!claimsOverlap(claim, newerWorkedClaims)) {
@@ -426,6 +468,7 @@ const INCOMPLETE_OUTCOME_MARKERS = [
   '未做完',
   '部分完成',
   '未成功',
+  '没成功',
   '失败',
   '取消',
   'blocked',
@@ -436,6 +479,8 @@ const INCOMPLETE_OUTCOME_MARKERS = [
   'not done',
   'partial',
   'failed',
+  'abandoned',
+  'unsuccessful',
   'cancelled',
   'canceled',
 ];
@@ -447,10 +492,10 @@ function isOutcomeCompleted(outcome: string): boolean {
   }
   return (
     lower.includes('完成') ||
-    lower.includes('done') ||
-    lower.includes('completed') ||
     lower.includes('成功') ||
-    lower.includes('success')
+    /\bdone\b/.test(lower) ||
+    /\bcompleted\b/.test(lower) ||
+    /\bsuccess(?:ful)?\b/.test(lower)
   );
 }
 

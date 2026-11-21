@@ -44,6 +44,14 @@ interface ActiveCompaction {
   readonly abortController: AbortController;
   promise: Promise<void>;
   blockedByTurn: boolean;
+  completed: boolean;
+}
+
+const MEMORY_MEMO_FENCE_RE = /\n?```memory-memo[\t ]*\r?\n[\s\S]*?```\n?/g;
+
+function stripMemoryMemoBlocks(summary: string): string {
+  const stripped = summary.replace(MEMORY_MEMO_FENCE_RE, '\n').trim();
+  return stripped.length > 0 ? stripped : summary;
 }
 
 export const MAX_COMPACTION_RETRY_ATTEMPTS = 5;
@@ -148,10 +156,11 @@ export class FullCompaction {
       trigger: data.source,
       instruction: data.instruction,
     });
-    const active = {
+    const active: ActiveCompaction = {
       abortController,
       promise: Promise.resolve(),
       blockedByTurn: false,
+      completed: false,
     };
     this.compacting = active;
     active.promise = this.compactionWorker(active, data, compactedCount);
@@ -205,6 +214,7 @@ export class FullCompaction {
     compactedHistory: CompactedHistory,
   ): boolean {
     if (this.compacting !== expected) return false;
+    expected.completed = true;
     this.agent.usage.recordCompaction();
     this.compacting = null;
     this._compactedHistory.push(compactedHistory);
@@ -240,9 +250,15 @@ export class FullCompaction {
 
   async handleOverflowError(signal: AbortSignal, error: unknown) {
     const didStartCompaction = this.beginAutoCompaction();
-    if (!didStartCompaction && !this.compacting) throw error;
+    const active = this.compacting;
+    if ((!didStartCompaction && !active) || active === null) throw error;
     // Always block on overflow errors
     await this.block(signal);
+    // If compaction was canceled or timed out before applying, do not silently
+    // retry the exact same uncompacted overflowing request.
+    if (!active.completed) {
+      throw error;
+    }
   }
 
   async beforeStep(signal: AbortSignal): Promise<void> {
@@ -299,11 +315,13 @@ export class FullCompaction {
     return 16384; // unknown context window
   }
 
-  /** Token count adjusted for micro compaction savings. */
+  /** Token count adjusted only for *unrealized* micro-compaction savings
+   *  not yet reflected in the provider's last reported usage snapshot. */
   private get effectiveTokenCount(): number {
     const raw = this.tokenCountWithPending;
-    const savings = this.agent.microCompaction.estimateSavings(
+    const savings = this.agent.microCompaction.estimateIncrementalSavings(
       this.agent.context.history,
+      this.agent.context.coveredMessageCount,
     );
     return Math.max(0, raw - savings);
   }
@@ -422,12 +440,14 @@ export class FullCompaction {
       const utility = this.agent.config.utility;
 
       const delays = retryBackoffDelays(MAX_COMPACTION_RETRY_ATTEMPTS);
+      let rawSummary: string;
       let summary: string;
       while (true) {
         if (this.cancelForGoalBudget(active, goalId)) return;
         const messagesToCompact = originalHistory.slice(0, compactedCount);
+        const microCompacted = this.agent.microCompaction.compact(messagesToCompact);
         const messages = [
-          ...project(messagesToCompact),
+          ...project(microCompacted),
           {
             role: 'user',
             content: [
@@ -462,12 +482,16 @@ export class FullCompaction {
           if (response.finishReason === 'truncated') {
             throw new TruncatedError();
           }
-          summary = extractCompactionSummary(response);
-          summary = this.postProcessSummary(summary);
+          rawSummary = extractCompactionSummary(response);
+          summary = this.postProcessSummary(stripMemoryMemoBlocks(rawSummary));
           break;
         } catch (error) {
           if (error instanceof APIContextOverflowError || error instanceof TruncatedError) {
-            compactedCount = this.strategy.reduceCompactOnOverflow(messagesToCompact);
+            const nextCount = this.strategy.reduceCompactOnOverflow(messagesToCompact);
+            if (nextCount >= compactedCount) {
+              throw error;
+            }
+            compactedCount = nextCount;
           }
           else if (!isRetryableGenerateError(error)) {
             throw error;
@@ -518,7 +542,7 @@ export class FullCompaction {
       // catch below (its `this.compacting === active` guard no longer
       // matches) and vanish without even a log line.
       try {
-        await this.extractAndStoreMemos(summary);
+        await this.extractAndStoreMemos(rawSummary);
       } catch (error) {
         this.agent.log.warn('Failed to extract memory memos from compaction', { error });
       }

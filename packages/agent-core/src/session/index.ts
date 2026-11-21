@@ -185,7 +185,10 @@ export class Session {
       const cwd = agent.config.cwd;
       let prepared = contextByCwd.get(cwd);
       if (prepared === undefined) {
-        prepared = prepareSystemPromptContext(agent.jian.withCwd(cwd));
+        prepared = prepareSystemPromptContext(
+          agent.jian.withCwd(cwd),
+          this.options.lmcodeHomeDir,
+        );
         contextByCwd.set(cwd, prepared);
       }
       return prepared;
@@ -256,7 +259,7 @@ export class Session {
 
       const main = this.agents.get('main');
       if (main !== undefined) {
-        const recap = main.sessionMemory.getSessionSummary();
+        const recap = main.sessionMemory.getFullRecap();
         if (recap.length > 0) {
           this.metadata.custom = { ...this.metadata.custom, recap };
           this.writeMetadata().catch((error: unknown) => {
@@ -380,7 +383,11 @@ export class Session {
     preparedContext?: PreparedSystemPromptContext,
   ): Promise<void> {
     const context =
-      preparedContext ?? await prepareSystemPromptContext(agent.jian.withCwd(agent.config.cwd));
+      preparedContext ??
+      (await prepareSystemPromptContext(
+        agent.jian.withCwd(agent.config.cwd),
+        this.options.lmcodeHomeDir,
+      ));
     const additionalSystemPrompt = agent.type === 'main' ? this.options.additionalSystemPrompt : undefined;
     agent.useProfile(profile, context, additionalSystemPrompt);
   }
@@ -400,7 +407,10 @@ export class Session {
       });
       await handle.completion;
 
-      const { content: agentsMdContent } = await loadAgentsMd(mainAgent.jian);
+      const { content: agentsMdContent } = await loadAgentsMd(
+        mainAgent.jian,
+        this.options.lmcodeHomeDir,
+      );
       mainAgent.context.appendSystemReminder(initCompletionReminder(agentsMdContent), {
         kind: 'injection',
         variant: 'init',

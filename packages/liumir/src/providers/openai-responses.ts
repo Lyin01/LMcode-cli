@@ -1,5 +1,11 @@
 import type { ModelCapability } from '#/capability';
-import { APIContextOverflowError, ChatProviderError, isContextOverflowErrorCode } from '#/errors';
+import {
+  APIContextOverflowError,
+  ChatProviderError,
+  isContextOverflowErrorCode,
+  isContextOverflowStatusError,
+  normalizeAPIStatusError,
+} from '#/errors';
 import type { ContentPart, Message, StreamedMessagePart, ToolCall } from '#/message';
 import { extractText } from '#/message';
 import {
@@ -236,8 +242,23 @@ function errorFromOpenAIResponsesEvent(
 ): ChatProviderError {
   const formatted = formatResponsesErrorEvent(code, message, param);
   const fullMessage = `${prefix}: ${formatted}`;
-  if (isContextOverflowErrorCode(code)) {
+  if (isContextOverflowErrorCode(code) || isContextOverflowStatusError(400, fullMessage)) {
     return new APIContextOverflowError(400, fullMessage);
+  }
+  const lowered = code?.toLowerCase();
+  if (lowered === 'rate_limit_exceeded' || lowered === 'rate_limit_error') {
+    return normalizeAPIStatusError(429, fullMessage);
+  }
+  if (lowered === 'server_error' || lowered === 'internal_error' || lowered === 'model_error') {
+    return normalizeAPIStatusError(500, fullMessage);
+  }
+  if (
+    lowered === 'service_unavailable' ||
+    lowered === 'overloaded' ||
+    lowered === 'overloaded_error' ||
+    lowered === 'slow_down'
+  ) {
+    return normalizeAPIStatusError(503, fullMessage);
   }
   return new ChatProviderError(fullMessage);
 }
@@ -436,17 +457,15 @@ function convertMessage(
     const flushPendingParts = (): void => {
       if (pendingParts.length === 0) return;
       if (role === 'assistant') {
-        result.push({
-          content: contentPartsToOutputItems(pendingParts),
-          role,
-          type: 'message',
-        });
+        const content = contentPartsToOutputItems(pendingParts);
+        if (content.length > 0) {
+          result.push({ content, role, type: 'message' });
+        }
       } else {
-        result.push({
-          content: contentPartsToInputItems(pendingParts),
-          role,
-          type: 'message',
-        });
+        const content = contentPartsToInputItems(pendingParts);
+        if (content.length > 0) {
+          result.push({ content, role, type: 'message' });
+        }
       }
       pendingParts.length = 0;
     };
@@ -461,6 +480,8 @@ function convertMessage(
         flushPendingParts();
         // Aggregate consecutive ThinkParts with the same `encrypted` value
         const encryptedValue = part.encrypted;
+        const foreignProvider =
+          part.provider !== undefined && part.provider !== 'openai-responses';
         const summaries: unknown[] = [{ type: 'summary_text', text: part.think || '' }];
         i += 1;
         while (i < n) {
@@ -471,11 +492,15 @@ function convertMessage(
           summaries.push({ type: 'summary_text', text: nextPart.think || '' });
           i += 1;
         }
-        result.push({
-          summary: summaries,
-          type: 'reasoning',
-          encrypted_content: encryptedValue,
-        });
+        // With `store: false`, OpenAI Responses rejects unencrypted reasoning
+        // items, Anthropic redacted_thinking blocks, and foreign-provider signatures.
+        if (encryptedValue !== undefined && part.redacted !== true && !foreignProvider) {
+          result.push({
+            summary: summaries,
+            type: 'reasoning',
+            encrypted_content: encryptedValue,
+          });
+        }
       } else {
         pendingParts.push(part);
         i += 1;
@@ -558,7 +583,7 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
     const details = readObjectField(usage, 'input_tokens_details');
     const cached = details ? (readNumberField(details, 'cached_tokens') ?? 0) : 0;
     this._usage = {
-      inputOther: inputTokens - cached,
+      inputOther: Math.max(0, inputTokens - cached),
       output: outputTokens,
       inputCacheRead: cached,
       inputCacheCreation: 0,
@@ -598,9 +623,11 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
           arguments: outputItem.arguments ?? null,
         } satisfies ToolCall;
       } else if (outputItem.type === 'reasoning') {
+        let emittedSummary = false;
         for (const summary of outputItem.summary) {
           const text = readStringField(summary, 'text');
           if (text === undefined) continue;
+          emittedSummary = true;
           const thinkPart: StreamedMessagePart = {
             type: 'think',
             think: text,
@@ -609,6 +636,13 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
             (thinkPart as { encrypted: string }).encrypted = outputItem.encryptedContent;
           }
           yield thinkPart;
+        }
+        if (!emittedSummary && outputItem.encryptedContent !== undefined) {
+          yield {
+            type: 'think',
+            think: '',
+            encrypted: outputItem.encryptedContent,
+          };
         }
       }
     }

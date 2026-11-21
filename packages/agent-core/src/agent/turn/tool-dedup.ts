@@ -589,6 +589,16 @@ export class ToolCallDeduplicator {
     if (original.stormCall !== undefined) {
       original.stormCall.failed = result.isError === true;
     }
+    // A successful file mutation changes workspace state, so re-running a
+    // verification command like `npm test` / `pnpm test` / `cargo test` in the
+    // same turn is legitimate TDD verification rather than a Bash storm.
+    if (FILE_MUTATING_TOOLS.has(toolName) && result.isError !== true) {
+      for (let i = this.stepStormWindow.length - 1; i >= 0; i -= 1) {
+        if (this.stepStormWindow[i]?.exactKey.startsWith('Bash ')) {
+          this.stepStormWindow.splice(i, 1);
+        }
+      }
+    }
     if (original.result !== undefined) return result;
     const streak = original.streak;
 

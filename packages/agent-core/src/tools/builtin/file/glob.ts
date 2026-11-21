@@ -138,7 +138,9 @@ export class GlobTool implements BuiltinTool<GlobInput> {
     // extensions/subtrees (e.g. `*.{ts,tsx}`) instead of forcing the model
     // into a separate call per alternative. The safety rails below are then
     // applied to each concrete alternative.
-    const expandedPatterns = expandBraces(args.pattern);
+    const normalizedInputPattern =
+      this.jian.pathClass() === 'win32' ? args.pattern.replaceAll('\\', '/') : args.pattern;
+    const expandedPatterns = expandBraces(normalizedInputPattern, MAX_BRACE_PATTERNS + 1);
     const braceExpansionTruncated = expandedPatterns.length > MAX_BRACE_PATTERNS;
     const patterns = expandedPatterns.slice(0, MAX_BRACE_PATTERNS);
 
@@ -274,7 +276,7 @@ export class GlobTool implements BuiltinTool<GlobInput> {
       // never searched — warn instead of letting partial results
       // look like a complete answer.
       const braceWarning = braceExpansionTruncated
-        ? `[Brace expansion produced ${String(expandedPatterns.length)} patterns; only the first ${String(MAX_BRACE_PATTERNS)} were searched — use a more specific pattern]`
+        ? `[Brace expansion exceeded ${String(MAX_BRACE_PATTERNS)} patterns; only the first ${String(MAX_BRACE_PATTERNS)} were searched — use a more specific pattern]`
         : undefined;
       if (entries.length === 0 && truncated === false) {
         return {
@@ -365,24 +367,27 @@ function isPureWildcard(pattern: string): boolean {
  * untouched. Returns `[pattern]` when there is nothing to expand. Results are
  * de-duplicated while preserving first-seen order.
  */
-export function expandBraces(pattern: string): string[] {
-  const group = findFirstBraceGroup(pattern);
-  if (group === undefined) return [pattern];
-  const prefix = pattern.slice(0, group.start);
-  const suffix = pattern.slice(group.end + 1);
+export function expandBraces(pattern: string, maxPatterns?: number): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const alt of group.alternatives) {
-    // Recurse on the spliced string so further groups (in this alternative
-    // or the suffix) expand too; each recursion removes one comma-group, so
-    // this terminates.
-    for (const expanded of expandBraces(prefix + alt + suffix)) {
-      if (!seen.has(expanded)) {
-        seen.add(expanded);
-        out.push(expanded);
+  const collect = (current: string): void => {
+    if (maxPatterns !== undefined && out.length >= maxPatterns) return;
+    const group = findFirstBraceGroup(current);
+    if (group === undefined) {
+      if (!seen.has(current)) {
+        seen.add(current);
+        out.push(current);
       }
+      return;
     }
-  }
+    const prefix = current.slice(0, group.start);
+    const suffix = current.slice(group.end + 1);
+    for (const alt of group.alternatives) {
+      if (maxPatterns !== undefined && out.length >= maxPatterns) return;
+      collect(prefix + alt + suffix);
+    }
+  };
+  collect(pattern);
   return out;
 }
 

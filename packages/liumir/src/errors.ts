@@ -113,7 +113,7 @@ export function isRetryableGenerateError(error: unknown): boolean {
   if (error instanceof APIEmptyResponseError) {
     return true;
   }
-  return error instanceof APIStatusError && [429, 500, 502, 503, 504].includes(error.statusCode);
+  return error instanceof APIStatusError && [429, 500, 502, 503, 504, 529].includes(error.statusCode);
 }
 
 const CONTEXT_OVERFLOW_MESSAGE_PATTERNS = [
@@ -175,15 +175,66 @@ const REQUEST_TOO_LARGE_MESSAGE_PATTERNS = [
   /request entity too large/,
   /entity too large/,
   /payload too large/,
+  /payload size exceeds/,
+  /request (?:size )?(?:is )?too large/,
+  /request size exceeds/,
   /request body(?: is)? too large/,
   /body (?:is )?too large/,
   /content too large/,
 ] as const;
 
 export function isRequestTooLargeStatusError(statusCode: number, message: string): boolean {
-  if (statusCode !== 400 && statusCode !== 413) return false;
+  if (statusCode === 413) return true;
+  if (statusCode !== 400) return false;
   const lowerMessage = message.toLowerCase();
   return REQUEST_TOO_LARGE_MESSAGE_PATTERNS.some((pattern) => pattern.test(lowerMessage));
+}
+
+const TRANSPORT_TIMEOUT_RE =
+  /timed?\s*out|timeout|deadline|etimedout|und_err_body_timeout|und_err_headers_timeout|und_err_connect_timeout/i;
+const TRANSPORT_CONNECTION_RE =
+  /network|connection|connect|disconnect|terminated|fetch failed|econnreset|econnrefused|epipe|enotfound|eai_again|socket hang up|other side closed|premature close|err_stream_premature_close|und_err_socket|und_err_closed/i;
+
+function collectErrorSignals(error: unknown): string {
+  const parts: string[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current !== null && current !== undefined; depth += 1) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    if (current instanceof Error) {
+      if (current.name) parts.push(current.name);
+      if (current.message) parts.push(current.message);
+      const code = (current as { code?: unknown }).code;
+      if (typeof code === 'string' && code.length > 0) parts.push(code);
+      current = (current as { cause?: unknown }).cause;
+    } else if (typeof current === 'object') {
+      const rec = current as Record<string, unknown>;
+      if (typeof rec['code'] === 'string') parts.push(rec['code']);
+      if (typeof rec['message'] === 'string') parts.push(rec['message']);
+      current = rec['cause'];
+    } else {
+      break;
+    }
+  }
+  return parts.join(' ');
+}
+
+/**
+ * Classify a raw Node/undici/fetch transport error (inspecting `message`,
+ * `code`, and nested `cause` chain) into `APITimeoutError` or
+ * `APIConnectionError`, returning `undefined` when the error is not a
+ * recognized transport failure.
+ */
+export function classifyTransportError(error: Error): APITimeoutError | APIConnectionError | undefined {
+  const signals = collectErrorSignals(error);
+  if (TRANSPORT_TIMEOUT_RE.test(signals)) {
+    return new APITimeoutError(error.message);
+  }
+  if (TRANSPORT_CONNECTION_RE.test(signals) || (error instanceof TypeError && error.message.includes('fetch'))) {
+    return new APIConnectionError(error.message);
+  }
+  return undefined;
 }
 
 export function isProviderRateLimitError(error: unknown): boolean {

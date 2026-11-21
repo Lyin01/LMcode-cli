@@ -152,6 +152,22 @@ export class MemoryLookupTool implements BuiltinTool<MemoryLookupInput> {
                   candidatesById.set(memo.id, memo);
                 }
               }
+              // Assign score 0 to FTS candidates that already have a stored
+              // vector under the active model yet scored <= 0 cosine similarity,
+              // so anti-correlated embedded memos cannot dodge the 60/40 blend
+              // and outrank positively correlated vector hits. Un-embedded memos
+              // stay absent from vectorScores so pure keyword fallback holds.
+              if (typeof store.getEmbeddedMemoIds === 'function' && candidatesById.size > 0) {
+                const embeddedIds = store.getEmbeddedMemoIds([...candidatesById.keys()]);
+                for (const id of embeddedIds) {
+                  if (vectorScores === undefined) {
+                    vectorScores = new Map();
+                  }
+                  if (!vectorScores.has(id)) {
+                    vectorScores.set(id, 0);
+                  }
+                }
+              }
             }
           } catch {
             // Vector search is best-effort — gracefully fall back to keyword only.

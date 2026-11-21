@@ -119,6 +119,25 @@ describe('sniffMediaFromMagic', () => {
     });
   });
 
+  it('does not misclassify plain UTF-8 text starting with BM or FLV as media, while still recognizing valid BMP/FLV headers', () => {
+    expect(sniffMediaFromMagic(Buffer.from('BM25_K1=1.5\nBM25_B=0.75\nMIN_SCORE=0.1\n'))).toBeNull();
+    expect(sniffMediaFromMagic(Buffer.from('FLV_CONFIG=true\n'))).toBeNull();
+
+    const validBmp = Buffer.alloc(26);
+    validBmp.write('BM', 0, 'ascii');
+    validBmp.writeUInt32LE(40, 14);
+    expect(sniffMediaFromMagic(validBmp)).toEqual<FileType>({
+      kind: 'image',
+      mimeType: 'image/bmp',
+    });
+
+    const validFlv = Buffer.from([0x46, 0x4c, 0x56, 0x01, 0x05, 0x00, 0x00, 0x00, 0x09]);
+    expect(sniffMediaFromMagic(validFlv)).toEqual<FileType>({
+      kind: 'video',
+      mimeType: 'video/x-flv',
+    });
+  });
+
   it('returns null for unrecognised magic bytes', () => {
     expect(sniffMediaFromMagic(Buffer.from('plain text content'))).toBeNull();
   });

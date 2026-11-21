@@ -226,7 +226,9 @@ export async function generate(
           }
           continue;
         }
-        // Unknown index — fall through to the sequential logic as a safety net.
+        // Unknown index (e.g. server_tool_use delta whose block was ignored):
+        // drop instead of falling through and corrupting an unrelated ToolCall.
+        continue;
       }
 
       if (pendingPart === null) {
@@ -259,7 +261,10 @@ export async function generate(
   if (pendingPart !== null) {
     flushPart(message, pendingPart, toolCallIndexMap);
   }
-  if (message.content.length === 0 && message.toolCalls.length === 0) {
+  const hasMeaningfulContent = message.content.some(
+    (part) => part.type !== 'text' || part.text.length > 0,
+  );
+  if (!hasMeaningfulContent && message.toolCalls.length === 0) {
     throw new APIEmptyResponseError(
       `The API returned an empty response (no content, no tool calls). Provider: ${provider.name}, model: ${provider.modelName}`,
     );

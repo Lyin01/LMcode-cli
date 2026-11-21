@@ -360,6 +360,7 @@ export class OpenAILegacyChatProvider implements ChatProvider {
   private _defaultHeaders: Record<string, string> | undefined;
   private _reasoningKey: string | undefined;
   private _reasoningEffort: string | undefined;
+  private _thinkingDisabled = false;
   private _generationKwargs: OpenAILegacyGenerationKwargs;
   private _toolMessageConversion: ToolMessageConversion;
   private _client: OpenAI | undefined;
@@ -454,13 +455,18 @@ export class OpenAILegacyChatProvider implements ChatProvider {
     // Determine reasoning_effort
     let reasoningEffort: string | undefined = this._reasoningEffort;
 
-    // Auto-enable reasoning_effort when the history contains ThinkPart but reasoning
-    // was not explicitly configured. This prevents server validation errors from APIs
-    // (e.g. One API) that require reasoning_effort when messages contain reasoning_content.
-    // Skip when the caller already pinned reasoning_effort via withGenerationKwargs —
-    // their value would otherwise be silently overwritten below.
+    // Auto-enable reasoning_effort when the history contains ThinkPart and reasoning
+    // was not explicitly configured or explicitly turned off via withThinking('off').
+    // Skip known non-reasoning OpenAI models (gpt-4o, gpt-4.1, gpt-3.5) which reject
+    // `reasoning_effort` with HTTP 400.
     // See: https://github.com/Lyin01/LMcode-cli/issues/1616
-    if (reasoningEffort === undefined && kwargs['reasoning_effort'] === undefined) {
+    const isExplicitNonReasoningOpenAIModel = /^(?:gpt-4o|gpt-4\.1|gpt-3\.5)/i.test(this._model);
+    if (
+      !this._thinkingDisabled &&
+      reasoningEffort === undefined &&
+      kwargs['reasoning_effort'] === undefined &&
+      !isExplicitNonReasoningOpenAIModel
+    ) {
       const hasThinkPart = history.some((message) =>
         message.content.some((part) => part.type === 'think'),
       );
@@ -471,7 +477,8 @@ export class OpenAILegacyChatProvider implements ChatProvider {
 
     // GLM-5.3 / FLASH default to reasoning_effort=max when the field is
     // omitted, which dumps the whole completion budget into thinking and
-    // returns no text or tool calls. Always send an explicit effort.
+    // returns no text or tool calls. Always send an explicit effort (even when
+    // thinking is off, `low` is strictly less thinking than the server default).
     if (
       reasoningEffort === undefined &&
       kwargs['reasoning_effort'] === undefined &&
@@ -535,10 +542,23 @@ export class OpenAILegacyChatProvider implements ChatProvider {
     const reasoningEffort = gatewayAwareReasoningEffort(effort, this._model, this._baseUrl);
     const clone = this._clone();
     clone._reasoningEffort = reasoningEffort;
+    clone._thinkingDisabled = effort === 'off';
     return clone;
   }
 
   withMaxCompletionTokens(maxCompletionTokens: number): OpenAILegacyChatProvider {
+    const usesMaxCompletionTokens = /^(?:o[134](?:$|-)|gpt-5(?:$|-))/i.test(this._model);
+    if (usesMaxCompletionTokens) {
+      const currentMax =
+        (this._generationKwargs['max_completion_tokens'] as number | undefined) ??
+        this._generationKwargs.max_tokens;
+      const clamped =
+        currentMax !== undefined ? Math.min(maxCompletionTokens, currentMax) : maxCompletionTokens;
+      return this.withGenerationKwargs({
+        max_tokens: undefined,
+        max_completion_tokens: clamped,
+      });
+    }
     const currentMax = this._generationKwargs.max_tokens;
     const clamped = currentMax !== undefined
       ? Math.min(maxCompletionTokens, currentMax)

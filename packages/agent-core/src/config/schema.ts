@@ -120,10 +120,10 @@ export const LoopControlSchema = z.object({
    *  or gateway size limits. Defaults to 20 MiB; 0 drops all inline media. */
   mediaBudgetBytes: z.number().int().min(0).optional(),
   /** Newest-first cap on inline image parts kept from tool results in the
-   *  outgoing request (computer-use screenshots accumulate fastest). Older
-   *  tool images are replaced by a text placeholder; user-authored media is
-   *  only subject to the byte budget. Defaults to 6; 0 drops all
-   *  tool-result images. */
+   *  outgoing request (computer-use and verification screenshots accumulate
+   *  fastest). Older tool images are replaced by a text placeholder;
+   *  user-authored media is only subject to the byte budget. Defaults to 3;
+   *  0 drops all tool-result images. */
   mediaToolResultImageLimit: z.number().int().min(0).optional(),
   /** Absolute working-set cap for free micro-compaction, in estimated
    *  tokens. The effective trigger is min(window x 0.5, this cap), so

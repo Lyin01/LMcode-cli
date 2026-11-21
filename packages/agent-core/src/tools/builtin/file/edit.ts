@@ -19,7 +19,11 @@ import { toInputJsonSchema } from '../../support/input-schema';
 import { literalRulePattern, matchesPathRuleSubject } from '../../support/rule-match';
 import type { WorkspaceConfig } from '../../support/workspace';
 import { resolveFileMutation } from './file-mutation';
-import { replaceExact } from './replace-exact';
+import {
+  diagnoseOldStringMismatch,
+  findOccurrenceLineNumbers,
+  replaceExact,
+} from './replace-exact';
 import { materializeModelText, toModelTextView, computeAnchor } from './line-endings';
 import EDIT_DESCRIPTION from './edit.md';
 
@@ -114,18 +118,37 @@ export class EditTool implements BuiltinTool<EditInput> {
         }
       }
 
-      const { text, count } = replaceExact(content, args.old_string, args.new_string, replaceAll);
-      if (count === 0) {
+      const oldStr =
+        modelView.lineEndingStyle === 'crlf'
+          ? args.old_string.replaceAll('\r\n', '\n')
+          : args.old_string;
+      const newStr =
+        modelView.lineEndingStyle === 'crlf'
+          ? args.new_string.replaceAll('\r\n', '\n')
+          : args.new_string;
+      if (oldStr === newStr) {
         return {
           isError: true,
-          output: `old_string not found in ${args.path}. The file contents may be out of date. Please use the Read Tool to reload the content.`,
+          output: 'No changes to make: old_string and new_string are exactly the same.',
+        };
+      }
+
+      const { text, count } = replaceExact(content, oldStr, newStr, replaceAll);
+      if (count === 0) {
+        const hint = diagnoseOldStringMismatch(content, oldStr);
+        return {
+          isError: true,
+          output: `old_string not found in ${args.path}. The file contents may be out of date. Please use the Read Tool to reload the content.${hint}`,
         };
       }
       if (!replaceAll && count > 1) {
+        const lineNumbers = findOccurrenceLineNumbers(content, oldStr, 10);
+        const lineInfo =
+          lineNumbers.length > 0 ? ` at lines ${lineNumbers.join(', ')}` : '';
         return {
           isError: true,
           output:
-            `old_string is not unique in ${args.path} (found ${String(count)} occurrences). ` +
+            `old_string is not unique in ${args.path} (found ${String(count)} occurrences${lineInfo}). ` +
             'To replace every occurrence, set replace_all=true. To replace only one occurrence, include more surrounding context in old_string.',
         };
       }
@@ -136,7 +159,8 @@ export class EditTool implements BuiltinTool<EditInput> {
         materializeModelText(text, modelView.lineEndingStyle),
       );
       const unit = replaceAll ? 'occurrences' : 'occurrence';
-      return { output: `Replaced ${String(count)} ${unit} in ${args.path}` };
+      const newAnchor = computeAnchor(text);
+      return { output: `Replaced ${String(count)} ${unit} in ${args.path} (Anchor: ${newAnchor})` };
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
       if (code === 'EISDIR') {

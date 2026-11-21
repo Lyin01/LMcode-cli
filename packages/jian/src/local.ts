@@ -264,7 +264,8 @@ export class LocalJian implements Jian {
   ): AsyncGenerator<string> {
     const resolved = this._resolvePath(path);
     const caseSensitive = options?.caseSensitive ?? this.pathClass() !== 'win32';
-    const patternParts = pattern.split('/');
+    const normalizedPattern = this.pathClass() === 'win32' ? pattern.replaceAll('\\', '/') : pattern;
+    const patternParts = normalizedPattern.split('/');
     yield* this._globWalk(resolved, patternParts, caseSensitive);
   }
 
@@ -314,6 +315,14 @@ export class LocalJian implements Jian {
       }
 
       for (const entry of entries) {
+        // Skip heavy VCS/dependency trees during `**` traversal unless the
+        // remaining pattern explicitly targets them.
+        if (
+          (entry === '.git' || entry === 'node_modules') &&
+          !remainingParts.some((p) => p === entry || p.includes(entry))
+        ) {
+          continue;
+        }
         // Use join to avoid "//entry" when basePath is a filesystem root.
         const fullPath = join(basePath, entry);
         let entryStat;

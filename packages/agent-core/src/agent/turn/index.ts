@@ -37,6 +37,7 @@ import type { UsageRecordScope } from '../usage';
 import { renderUserPromptHookBlockResult, renderUserPromptHookResult } from '../../session/hooks';
 import { isBlobContentHash } from '../records/blobref';
 import { ToolCallDeduplicator } from './tool-dedup';
+import { PolishConvergenceGuard } from './polish-guard';
 import { PostWriteReview } from './post-write-review';
 import { escapeXmlText, withReviewDeadline } from './review-deadline';
 import SPEC_CRITIC_CONTINUATION_PROMPT from './spec-critic-continuation.md';
@@ -80,8 +81,9 @@ const GOAL_CONTINUATION_PROMPT = [
   'do not run another goal turn. Explain briefly if useful, then call UpdateGoal with `complete`',
   'or `blocked` in the same turn. Otherwise, weigh the objective and any completion criteria',
   'against the work done so far. Goal mode is iterative: do one coherent slice of work, then',
-  'reassess. Call UpdateGoal with `complete` only when all required work is done, any stated',
-  'validation has passed, and there is no useful next action. Do not mark complete after only',
+  'reassess. Call UpdateGoal with `complete` as soon as all required work is done, any stated',
+  'validation has passed, and no concrete blocking defect remains — do not run extra turns for',
+  'minor cosmetic polish or diminishing-returns tweaks. Do not mark complete after only',
   'producing a plan, summary, first pass, or partial result. If an external condition or required',
   'user input prevents progress, or the objective cannot be completed as stated, call UpdateGoal',
   'with `blocked`. Otherwise keep going — use the existing conversation context and your tools,',
@@ -112,7 +114,9 @@ const DIRECT_ANSWER_OBSERVABLE_OR_CONTROL_PATTERN =
 const DIRECT_ANSWER_GUARANTEE_PATTERN =
   /(?:\u6700\u5c11|\u6700\u591a|\u4fdd\u8bc1|\u5fc5\u7136|\u4e00\u5b9a|\u65e0\u8bba|\u81f3\u5c11|\u81f3\u591a)/u;
 const DIRECT_ANSWER_DRAWING_OR_SAMPLING_PATTERN =
-  /(?:\u6478\u51fa|\u53d6\u51fa|\u62bd\u53d6|\u62ff\u51fa|\u7cd6\u679c|\u888b\u5b50|draw|pick|sample)/iu;
+  /(?:\u6478\u51fa|\u53d6\u51fa|\u62bd\u53d6|\u62ff\u51fa|\u7cd6\u679c|\u888b\u5b50|\b(?:pick|sample)\b|\bdraw\s+(?:from|out|a|an|\d+|balls|candies|cards|marbles)\b)/iu;
+const DIRECT_ANSWER_CODING_TASK_PATTERN =
+  /(?:\b(?:canvas|html|css|svg|webgl|api|fps|react|vue|typescript|javascript|python|rust|vitest|jest|npm|pnpm|cargo)\b|\.[a-z]{1,4}\b|代码|函数|组件|接口|脚本|仓库|重构|单测|单元测试|页面|前端|动画|渲染)/iu;
 const DIRECT_ANSWER_ATTRIBUTE_DECISION_PATTERN =
   /(?:\br\b[\s\S]*\bs\b|\bs\b[\s\S]*\br\b|\u5706\u5f62[\s\S]*\u4e94\u89d2\u661f|\u4e94\u89d2\u661f[\s\S]*\u5706\u5f62|\u6309\u5f62\u72b6|\u5206\u522b\u53d6)/iu;
 const ACTION_MODEL_NAME = '\u884c\u52a8\u6a21\u578b';
@@ -830,10 +834,16 @@ export class TurnFlow {
     // cannot loop the turn forever.
     let specCriticUsed = false;
     let directAnswerFidelityContinuationCount = 0;
+    let turnToolCallsExecuted = 0;
     const postWriteReview = new PostWriteReview(this.agent, turnId, (model, goalId, usage, scope) =>
       this.recordTurnUtilityUsage(model, goalId, usage, scope),
     );
     const deduper = new ToolCallDeduplicator(
+      this.agent.config.cwd,
+      this.agent.jian.pathClass(),
+      this.agent.jian.gethome(),
+    );
+    const polishGuard = new PolishConvergenceGuard(
       this.agent.config.cwd,
       this.agent.jian.pathClass(),
       this.agent.jian.gethome(),
@@ -940,19 +950,30 @@ export class TurnFlow {
               if (await stopForInTurnBudget()) return { endTurn: true };
               refreshDedupContext();
 
-              // Only inject on the first step of each turn to preserve
-              // the prefix-cache across steps within the same turn.
-              // Session-memory, dream-suggestions, and injection-manager
-              // content is turn-scoped and rarely changes mid-turn.
+              // Always inject post-compaction session memory on the very next step
+              // (even mid-turn when stepNumber > 1) so compacted context retains
+              // recent tool/error bearings. On turn start without compaction, emit
+              // incremental activity as before.
+              const postCompactionSummary =
+                this.agent.sessionMemory.consumePostCompactionSummary();
+              if (postCompactionSummary.length > 0) {
+                this.agent.context.appendSystemReminder(postCompactionSummary, {
+                  kind: 'injection',
+                  variant: 'session_memory',
+                });
+              }
+
+              // Only inject turn-scoped reminders on the first step of each turn to
+              // preserve the prefix-cache across steps within the same turn.
               if (stepNumber === 1) {
-                // Inject session memory summary so the model retains context
-                // after compaction strips detailed tool-call history.
-                const sessionSummary = this.agent.sessionMemory.getSessionSummary();
-                if (sessionSummary.length > 0) {
-                  this.agent.context.appendSystemReminder(sessionSummary, {
-                    kind: 'injection',
-                    variant: 'session_memory',
-                  });
+                if (postCompactionSummary.length === 0) {
+                  const sessionSummary = this.agent.sessionMemory.getSessionSummary();
+                  if (sessionSummary.length > 0) {
+                    this.agent.context.appendSystemReminder(sessionSummary, {
+                      kind: 'injection',
+                      variant: 'session_memory',
+                    });
+                  }
                 }
 
                 // Suggest /dream on the first step when conditions are met.
@@ -977,6 +998,7 @@ export class TurnFlow {
               stepGoalTransitionSignal = this.agent.goal.transitionSignal;
               stepGoalCaptured = true;
               deduper.beginStep();
+              polishGuard.beginStep(stepNumber);
               return;
             },
             recordStepUsage: async ({ usage }) => {
@@ -1003,7 +1025,10 @@ export class TurnFlow {
               const flushedSteer = this.flushSteerBuffer();
               if (await stopForInTurnBudget()) return { continue: false };
               if (!stepGoalStillActive()) return { continue: false };
-              if (flushedSteer) return { continue: true };
+              if (flushedSteer) {
+                polishGuard.resetRevisionCycles();
+                return { continue: true };
+              }
               signal.throwIfAborted();
 
               // Stop hooks get one continuation; otherwise a hook that always blocks would loop forever.
@@ -1017,6 +1042,7 @@ export class TurnFlow {
                 if (!stepGoalStillActive()) return { continue: false };
                 if (stopBlock !== undefined) {
                   stopHookContinuationUsed = true;
+                  polishGuard.resetRevisionCycles();
                   this.agent.context.appendUserMessage(
                     [{ type: 'text', text: stopBlock.reason }],
                     {
@@ -1054,7 +1080,9 @@ export class TurnFlow {
                   DIRECT_ANSWER_FIDELITY_MAX_CONTINUATIONS &&
                 stopReason === 'end_turn' &&
                 origin.kind === 'user' &&
-                this.agent.type === 'main'
+                this.agent.type === 'main' &&
+                postWriteReview.mutatedPaths.size === 0 &&
+                turnToolCallsExecuted === 0
                   ? directAnswerRequirementFidelityGap(
                       input,
                       lastAssistantText(this.agent.context.history),
@@ -1089,6 +1117,7 @@ export class TurnFlow {
                 if (await stopForInTurnBudget()) return { continue: false };
                 if (!stepGoalStillActive()) return { continue: false };
                 if (missing !== undefined) {
+                  polishGuard.resetRevisionCycles();
                   this.agent.context.appendSystemReminder(
                     SPEC_CRITIC_CONTINUATION_PROMPT.replace(
                       '__MISSING_REQUIREMENTS__',
@@ -1112,6 +1141,7 @@ export class TurnFlow {
                 ctx.args,
               );
               if (cached !== null) return { syntheticResult: cached };
+              turnToolCallsExecuted += 1;
               return undefined;
             },
             authorizeToolExecution: async (ctx) => {
@@ -1162,6 +1192,7 @@ export class TurnFlow {
                 ctx.signal.throwIfAborted();
               } else {
                 finalResult = await postWriteReview.observe(ctx, finalResult);
+                finalResult = polishGuard.observe(ctx.toolCall.name, ctx.args, finalResult);
               }
 
               if (detectInTurnBudgetReached()) {
@@ -1237,7 +1268,14 @@ export class TurnFlow {
 
   private recordWorkingSetPaths(toolName: string, args: unknown, turnId: number): void {
     const workingSet = this.agent.workingSet;
-    if (toolName === 'Read' || toolName === 'Edit' || toolName === 'Grep' || toolName === 'Write' || toolName === 'ReadMediaFile') {
+    if (
+      toolName === 'Read' ||
+      toolName === 'Edit' ||
+      toolName === 'MultiEdit' ||
+      toolName === 'Grep' ||
+      toolName === 'Write' ||
+      toolName === 'ReadMediaFile'
+    ) {
       const record = (args as { path?: string }).path;
       if (record !== undefined) workingSet.touch(record, turnId);
     }
@@ -1475,6 +1513,7 @@ function directAnswerRequirementFidelityGap(
 
 function hasDirectAnswerRequirementFidelityTrigger(text: string): boolean {
   if (text.length < DIRECT_ANSWER_REVIEW_MIN_LENGTH) return false;
+  if (DIRECT_ANSWER_CODING_TASK_PATTERN.test(text)) return false;
   return (
     DIRECT_ANSWER_OBSERVABLE_OR_CONTROL_PATTERN.test(text) &&
     DIRECT_ANSWER_GUARANTEE_PATTERN.test(text)

@@ -111,12 +111,24 @@ export class PostWriteReview {
           return { content, validation };
         },
       );
-      this.clear(path, 'overall');
+      this.clear(this.pathKey(path), 'overall');
       this.clear(run.key, 'overall');
       error = this.localEvidence(run, validation);
       if (error === undefined) {
         await this.visualReview(run, validation, visualAuditEnabled);
         await this.sourceReview(run, content);
+      }
+      // Do not consume a turn review slot for non-validated files (e.g. README.md,
+      // CSS, JSON) when neither local syntax/runtime validation nor opt-in source
+      // review actually ran.
+      const sourceCriticEnabled = this.agent.lmcodeConfig?.enableSourceCritic === true;
+      if (
+        error === undefined &&
+        validation.syntax === undefined &&
+        validation.runtime === undefined &&
+        !sourceCriticEnabled
+      ) {
+        this.used = Math.max(0, this.used - 1);
       }
     } catch (failure) {
       run.signal.throwIfAborted();
@@ -205,8 +217,8 @@ export class PostWriteReview {
         this.recordLimitation(
           run,
           'visual',
-          'Visual review is disabled (enableVisualAudit is not true). ' +
-            'Do not claim that visual compliance was verified.',
+          'Automatic visual review is disabled (enableVisualAudit is not true). ' +
+            'Do not describe automatic visual review as passed unless a separate observable browser or screenshot check succeeded.',
         );
       }
       return;
@@ -323,7 +335,7 @@ export class PostWriteReview {
       const label = kind === 'visual' ? 'polish' : 'improvement';
       run.notices.push(
         `File ${JSON.stringify(run.path)}: Automatic ${kind} review passed with non-blocking ${label} notes: ${verdict.notes}. ` +
-          'Treat them as optional. Mention worthwhile notes briefly and apply only small, clearly correct changes.',
+          'Treat them as informational only. Do not start another edit or verification loop for these non-blocking notes; only mention worthwhile ones briefly in your final reply.',
       );
     }
   }

@@ -452,4 +452,111 @@ describe('resolved/stale scoping', () => {
     expect(plan.duplicateGroups.length).toBe(1);
     expect(plan.duplicateGroups[0]?.merged.outcome).toBe('部分完成：回滚未验证');
   });
+
+  it('skips hallucinated or stale duplicate groups without creating phantom merged memos', async () => {
+    const live = makeMemo('live-1', {
+      userNeed: 'Fix login token refresh',
+      approach: 'Add axios interceptor',
+    });
+    await store.append(live);
+
+    const stalePlan = {
+      duplicateGroups: [
+        {
+          memos: [
+            { ...live, id: 'ghost-1' },
+            { ...live, id: 'ghost-2' },
+          ],
+          merged: {
+            userNeed: 'Phantom merge',
+            approach: 'Should never be stored',
+            outcome: '完成',
+            whatFailed: 'none',
+            whatWorked: 'none',
+          },
+          reason: 'hallucinated ids',
+        },
+      ],
+      relatedGroups: [],
+      resolved: [],
+      stale: [],
+      summary: {
+        totalMemos: 2,
+        duplicatesFound: 1,
+        relatedGroupsFound: 0,
+        resolvedFound: 0,
+        staleFound: 0,
+        memosAfterConsolidation: 1,
+      },
+    };
+
+    const result = await applyConsolidation(store, stalePlan);
+    expect(result).toEqual({ deleted: 0, created: 0, skipped: 2 });
+
+    const remaining: MemoryMemo[] = [];
+    for await (const memo of store.read()) remaining.push(memo);
+    expect(remaining.map((m) => m.id)).toEqual(['live-1']);
+  });
+
+  it('clusters old duplicates without recency bias and preserves newest memo claims against self-cancellation', async () => {
+    await store.append(
+      makeMemo('old-1', {
+        userNeed: 'Fix OAuth token refresh retry loop',
+        approach: 'Add interceptor retry guard',
+        whatFailed: 'infinite retry without cap',
+        whatWorked: 'exponential backoff',
+        recordedAt: ageDays(120),
+      }),
+    );
+    await store.append(
+      makeMemo('old-2', {
+        userNeed: 'Fix OAuth token refresh retry loop bug',
+        approach: 'Add interceptor retry guard with limit',
+        whatFailed: 'OAuth refresh loop failed without mutex lock',
+        whatWorked: 'OAuth refresh loop succeeded with mutex lock',
+        recordedAt: ageDays(100),
+      }),
+    );
+
+    const plan = await buildConsolidationPlan(store);
+    expect(plan.duplicateGroups).toHaveLength(1);
+    const merged = plan.duplicateGroups[0]!.merged;
+    // Newest memo's own whatFailed/whatWorked both mention "OAuth refresh loop"
+    // and "mutex lock" — neither should self-cancel the other into "none".
+    expect(merged.whatFailed).toContain('OAuth refresh loop failed without mutex lock');
+    expect(merged.whatWorked).toContain('OAuth refresh loop succeeded with mutex lock');
+  });
+
+  it('does not treat abandoned, unsuccessful, or 没成功 pending outcomes as resolved', async () => {
+    await store.append(
+      makeMemo('neg-1', {
+        kind: 'pending',
+        userNeed: 'alpha task migration',
+        approach: 'scripted rollout',
+        outcome: 'abandoned after review',
+        recordedAt: ageDays(10),
+      }),
+    );
+    await store.append(
+      makeMemo('neg-2', {
+        kind: 'pending',
+        userNeed: 'beta cache tuning',
+        approach: 'redis cluster',
+        outcome: 'unsuccessful rollout',
+        recordedAt: ageDays(10),
+      }),
+    );
+    await store.append(
+      makeMemo('neg-3', {
+        kind: 'pending',
+        userNeed: 'gamma 构建脚本',
+        approach: '升级打包器',
+        outcome: '没成功，等待修复',
+        recordedAt: ageDays(10),
+      }),
+    );
+
+    const plan = await buildConsolidationPlan(store);
+    expect(plan.resolved).toEqual([]);
+  });
 });

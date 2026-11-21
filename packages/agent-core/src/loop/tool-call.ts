@@ -216,7 +216,12 @@ function normalizeBuiltinToolArgs(toolName: string, rawArgs: unknown): unknown {
     return changed ? out : rawArgs;
   }
 
-  if (toolName === 'Write' || toolName === 'Edit' || toolName === 'MultiEdit') {
+  if (
+    toolName === 'Write' ||
+    toolName === 'Edit' ||
+    toolName === 'MultiEdit' ||
+    toolName === 'ReadMediaFile'
+  ) {
     if (rawArgs['path'] === undefined && typeof rawArgs['file_path'] === 'string') {
       const out: Record<string, unknown> = { ...rawArgs, path: rawArgs['file_path'] };
       delete out['file_path'];
@@ -260,7 +265,13 @@ function normalizeBuiltinToolArgs(toolName: string, rawArgs: unknown): unknown {
           ? BASH_BACKGROUND_MAX_TIMEOUT_S
           : BASH_FOREGROUND_MAX_TIMEOUT_S;
       out['timeout'] = Math.max(1, Math.min(maxS, Math.round(msCandidate / 1000)));
+      changed = true;
+    }
+    if ('timeout_ms' in out) {
       delete out['timeout_ms'];
+      changed = true;
+    }
+    if ('duration_ms' in out) {
       delete out['duration_ms'];
       changed = true;
     }
@@ -281,6 +292,12 @@ function normalizeBuiltinToolArgs(toolName: string, rawArgs: unknown): unknown {
       if (next['status'] === 'completed') {
         next['status'] = 'done';
         itemChanged = true;
+      }
+      for (const extraKey of ['id', 'priority', 'activeForm']) {
+        if (extraKey in next) {
+          delete next[extraKey];
+          itemChanged = true;
+        }
       }
       if (itemChanged) changed = true;
       return itemChanged ? next : item;
@@ -362,9 +379,8 @@ function parseToolCallArguments(
 function repairTruncatedJson(raw: string): string {
   let repaired = raw.trimEnd();
 
-  // Track state
-  let braceOpen = 0;
-  let bracketOpen = 0;
+  // Track open containers in LIFO order so nested `{...[{...` closes as `}]}`.
+  const stack: Array<'{' | '['> = [];
   let inString = false;
   let stringHasEscape = false;
   let lastNonWhitespace = '';
@@ -378,44 +394,53 @@ function repairTruncatedJson(raw: string): string {
     if (ch === '"' && !stringHasEscape) {
       inString = !inString;
       stringHasEscape = false;
-      if (!/\s/.test(ch)) lastNonWhitespace = ch;
+      lastNonWhitespace = ch;
       continue;
     }
     stringHasEscape = false;
 
     if (inString) continue;
 
-    if (ch === '{') braceOpen++;
-    if (ch === '}') braceOpen--;
-    if (ch === '[') bracketOpen++;
-    if (ch === ']') bracketOpen--;
+    if (ch === '{' || ch === '[') {
+      stack.push(ch);
+    } else if (ch === '}' && stack.at(-1) === '{') {
+      stack.pop();
+    } else if (ch === ']' && stack.at(-1) === '[') {
+      stack.pop();
+    }
 
     if (!/\s/.test(ch)) lastNonWhitespace = ch;
   }
 
-  // Close string first
+  // Close unterminated string first (strip dangling escape backslash).
   if (inString) {
+    if (stringHasEscape) repaired = repaired.slice(0, -1);
     repaired += '"';
+    lastNonWhitespace = '"';
   }
 
-  // Fill trailing comma with null
-  if (lastNonWhitespace === ',') {
+  // Fill trailing colon with null (e.g. `{"path":`) or trailing comma (remove
+  // inside object, fill null inside array).
+  if (lastNonWhitespace === ':') {
     repaired += 'null';
+  } else if (lastNonWhitespace === ',') {
+    if (stack.at(-1) === '{') {
+      repaired = repaired.replace(/,\s*$/, '');
+    } else {
+      repaired += 'null';
+    }
+  } else if (
+    lastNonWhitespace === '"' &&
+    stack.at(-1) === '{' &&
+    /(?:[{,]\s*"(?:\\.|[^"\\])*")\s*$/.test(repaired)
+  ) {
+    // Truncated right after an object property key (`{"a":1,"b"`).
+    repaired += ':null';
   }
 
-  // Close containers in correct order (LIFO)
-  const closers: string[] = [];
-  while (bracketOpen > 0) {
-    closers.push(']');
-    bracketOpen--;
-  }
-  while (braceOpen > 0) {
-    closers.push('}');
-    braceOpen--;
-  }
-
-  if (closers.length > 0) {
-    repaired += closers.join('');
+  // Close containers in true LIFO order.
+  for (let i = stack.length - 1; i >= 0; i--) {
+    repaired += stack[i] === '{' ? '}' : ']';
   }
 
   return repaired;
@@ -858,6 +883,15 @@ function normalizeToolResult(r: ExecutableToolResult): ExecutableToolResult {
         .map((c) => c.text)
         .join('');
       output = textJoined.length > 0 ? textJoined : TOOL_OUTPUT_EMPTY;
+    }
+  }
+  const footer = r.isError !== true ? r.modelFooter : undefined;
+  if (footer !== undefined && footer.length > 0) {
+    const suffix = `\n<system>${footer}</system>`;
+    if (typeof output === 'string') {
+      output = `${output}${suffix}`;
+    } else {
+      output = [...output, { type: 'text', text: suffix }];
     }
   }
   return r.isError === true ? { output, isError: true } : { output };

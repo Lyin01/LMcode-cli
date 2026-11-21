@@ -23,6 +23,8 @@ export interface SkillActivationOrigin {
 export interface InjectionOrigin {
   readonly kind: 'injection';
   readonly variant: string;
+  /** Constituent injector variants when `variant === 'composite'`. */
+  readonly variants?: readonly string[] | undefined;
 }
 
 export interface CompactionSummaryOrigin {

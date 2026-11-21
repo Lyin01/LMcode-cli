@@ -114,6 +114,53 @@ describe('convertAnthropicError', () => {
     }
   });
 
+  it('prefers exhausted ratelimit buckets over unexhausted 0ms buckets', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-06-20T00:00:00.000Z'));
+    try {
+      const err = new AnthropicRateLimitError(
+        429,
+        { type: 'error', error: { type: 'rate_limit_error', message: 'rate limited' } },
+        'rate limited',
+        new Headers({
+          'anthropic-ratelimit-requests-remaining': '50',
+          'anthropic-ratelimit-requests-reset': '2026-06-20T00:00:00.000Z',
+          'anthropic-ratelimit-tokens-remaining': '0',
+          'anthropic-ratelimit-tokens-reset': '2026-06-20T00:00:45.000Z',
+        }),
+      );
+      const result = convertAnthropicError(err);
+      expect((result as APIStatusError).retryAfterMs).toBe(45_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('maps status-less mid-stream SSE overloaded_error and rate_limit_error to retryable status errors', () => {
+    const overloaded = new AnthropicAPIError(
+      undefined,
+      { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } },
+      'Overloaded',
+      new Headers(),
+    );
+    const overloadedResult = convertAnthropicError(overloaded);
+    expect(overloadedResult).toBeInstanceOf(APIStatusError);
+    expect((overloadedResult as APIStatusError).statusCode).toBe(529);
+    expect(isRetryableGenerateError(overloadedResult)).toBe(true);
+
+    const rateLimited = new AnthropicAPIError(
+      undefined,
+      { type: 'error', error: { type: 'rate_limit_error', message: 'Slow down' } },
+      'Slow down',
+      new Headers({ 'retry-after': '12' }),
+    );
+    const rateLimitedResult = convertAnthropicError(rateLimited);
+    expect(rateLimitedResult).toBeInstanceOf(APIStatusError);
+    expect((rateLimitedResult as APIStatusError).statusCode).toBe(429);
+    expect((rateLimitedResult as APIStatusError).retryAfterMs).toBe(12_000);
+    expect(isRetryableGenerateError(rateLimitedResult)).toBe(true);
+  });
+
   it('generic AnthropicError -> ChatProviderError', () => {
     const err = new AnthropicError('something went wrong');
     const result = convertAnthropicError(err);

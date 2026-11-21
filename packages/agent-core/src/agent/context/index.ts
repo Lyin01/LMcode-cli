@@ -224,6 +224,7 @@ export class ContextMemory {
     // length; keeping it would truncate the tool results this compaction
     // deliberately preserved.
     this.agent.microCompaction.reset();
+    this.agent.sessionMemory.markCompacted();
     this.agent.goal.onContextCompacted(summary.compactedCount);
     this.agent.injection.onContextCompacted(summary.compactedCount);
     this._revision += 1;
@@ -239,6 +240,10 @@ export class ContextMemory {
 
   get tokenCount(): number {
     return this._tokenCount;
+  }
+
+  get coveredMessageCount(): number {
+    return this.tokenCountCoveredMessageCount;
   }
 
   get tokenCountWithPending(): number {
@@ -294,6 +299,7 @@ export class ContextMemory {
             event.usage.output;
           this.tokenCountCoveredMessageCount =
             openStepIndex === -1 ? this._history.length : openStepIndex + 1;
+          this.agent.microCompaction.markUsageMeasured();
         }
         this.flushDeferredMessagesIfToolExchangeClosed();
         this._revision += 1;
@@ -429,28 +435,63 @@ function toolResultOutputForModel(result: ExecutableToolResult): string | Conten
   return truncateContentParts(output);
 }
 
-/** Truncate a plain-text tool output that exceeds MAX_TOOL_RESULT_TOKENS. */
+/** Return the prefix slice of `text` that fits within `budget` estimated tokens. */
+function slicePrefixByTokens(text: string, budget: number): string {
+  if (budget <= 0) return '';
+  let tokens = 0;
+  let i = 0;
+  while (i < text.length) {
+    const cp = text.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const chTokens = cp <= 127 ? 0.25 : 1;
+    if (tokens + chTokens > budget) break;
+    tokens += chTokens;
+    i += step;
+  }
+  return text.slice(0, i);
+}
+
+/** Return the suffix slice of `text` that fits within `budget` estimated tokens. */
+function sliceSuffixByTokens(text: string, budget: number): string {
+  if (budget <= 0) return '';
+  let tokens = 0;
+  let i = text.length;
+  while (i > 0) {
+    let start = i - 1;
+    const code = text.charCodeAt(start);
+    // Step back onto the high surrogate if this is a valid surrogate pair.
+    if (code >= 0xdc00 && code <= 0xdfff && start > 0) {
+      const prev = text.charCodeAt(start - 1);
+      if (prev >= 0xd800 && prev <= 0xdbff) start -= 1;
+    }
+    const cp = text.codePointAt(start)!;
+    const chTokens = cp <= 127 ? 0.25 : 1;
+    if (tokens + chTokens > budget) break;
+    tokens += chTokens;
+    i = start;
+  }
+  return text.slice(i);
+}
+
+/** Truncate a plain-text tool output that exceeds MAX_TOOL_RESULT_TOKENS.
+ *  Uses head+tail truncation (70% head / 30% tail) so trailing exit codes,
+ *  test failure summaries, and `<system>` footers (e.g. Read Anchor) survive. */
 function truncateToolOutput(text: string): string {
   if (estimateTokens(text) <= MAX_TOOL_RESULT_TOKENS) return text;
-  // Walk backwards to find a safe cut point within budget, reserving room
-  // for the truncation notice.
   const noticeTokens = estimateTokens(TOOL_TRUNCATION_NOTICE);
   const budget = MAX_TOOL_RESULT_TOKENS - noticeTokens;
   if (budget <= 0) return TOOL_TRUNCATION_NOTICE.trim();
 
-  // Character-level truncation: preserve the first ~budget tokens' worth of text.
-  let kept = '';
-  let tokens = 0;
-  for (const ch of text) {
-    const chTokens = ch.codePointAt(0)! <= 127 ? 1 / 4 : 1;
-    if (tokens + chTokens > budget) break;
-    kept += ch;
-    tokens += chTokens;
-  }
-  return kept + TOOL_TRUNCATION_NOTICE;
+  const headBudget = Math.floor(budget * 0.7);
+  const tailBudget = budget - headBudget;
+  const head = slicePrefixByTokens(text, headBudget);
+  const tail = sliceSuffixByTokens(text, tailBudget);
+  if (head.length + tail.length >= text.length) return text;
+  return `${head}${TOOL_TRUNCATION_NOTICE}\n${tail}`;
 }
 
-/** Truncate oversized text parts in a ContentPart array. */
+/** Truncate oversized text parts in a ContentPart array while preserving all
+ *  non-text media parts (even those appearing after an oversized text block). */
 function truncateContentParts(parts: readonly ContentPart[]): ContentPart[] {
   let totalTokens = 0;
   for (const p of parts) {
@@ -460,35 +501,36 @@ function truncateContentParts(parts: readonly ContentPart[]): ContentPart[] {
 
   const noticeTokens = estimateTokens(TOOL_TRUNCATION_NOTICE);
   const budget = MAX_TOOL_RESULT_TOKENS - noticeTokens;
-  if (budget <= 0) return [{ type: 'text', text: TOOL_TRUNCATION_NOTICE.trim() }];
+  if (budget <= 0) {
+    return [
+      { type: 'text', text: TOOL_TRUNCATION_NOTICE.trim() },
+      ...parts.filter((p) => p.type !== 'text'),
+    ];
+  }
 
   const result: ContentPart[] = [];
   let used = 0;
+  let textExhausted = false;
   for (const p of parts) {
     if (p.type !== 'text') {
       result.push(p);
       continue;
     }
+    if (textExhausted) continue;
     const partTokens = estimateTokens(p.text);
     if (used + partTokens <= budget) {
       result.push(p);
       used += partTokens;
     } else {
-      // Partial truncation of this text part.
-      const remaining = budget - used;
-      let kept = '';
-      let t = 0;
-      for (const ch of p.text) {
-        const chTokens = ch.codePointAt(0)! <= 127 ? 1 / 4 : 1;
-        if (t + chTokens > remaining) break;
-        kept += ch;
-        t += chTokens;
-      }
+      const kept = slicePrefixByTokens(p.text, budget - used);
       if (kept.length > 0) result.push({ type: 'text', text: kept });
-      break;
+      result.push({ type: 'text', text: TOOL_TRUNCATION_NOTICE });
+      textExhausted = true;
     }
   }
-  result.push({ type: 'text', text: TOOL_TRUNCATION_NOTICE });
+  if (!textExhausted) {
+    result.push({ type: 'text', text: TOOL_TRUNCATION_NOTICE });
+  }
   return result;
 }
 

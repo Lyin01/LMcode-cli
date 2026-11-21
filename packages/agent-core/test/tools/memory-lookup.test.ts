@@ -480,6 +480,66 @@ describe('MemoryLookupTool', () => {
     expect(result.output).toContain('Project B task');
   });
 
+  it('blends embedded zero/negative-cosine FTS candidates at 0 so they do not outrank positive vector hits', async () => {
+    const now = Date.now();
+    const positiveHit = {
+      ...makeMemo({
+        id: 'vec-positive',
+        sourceSessionId: 's1',
+        userNeed: 'Fix redis cache eviction',
+        approach: 'Use LRU policy',
+        outcome: '完成 (positive-vec)',
+        whatFailed: 'none',
+        whatWorked: 'none',
+        extractionSource: 'compaction',
+      }),
+      recordedAt: now,
+    };
+    const antiCorrelated = {
+      ...makeMemo({
+        id: 'vec-negative',
+        sourceSessionId: 's2',
+        userNeed: 'Fix redis cache eviction',
+        approach: 'Use LRU policy',
+        outcome: '完成 (negative-vec)',
+        whatFailed: 'none',
+        whatWorked: 'none',
+        extractionSource: 'compaction',
+      }),
+      recordedAt: now,
+    };
+    const store = {
+      search: async () => [antiCorrelated, positiveHit],
+      read: async function* () {
+        yield antiCorrelated;
+        yield positiveHit;
+      },
+      getEmbeddingEngine: () => ({
+        available: true,
+        embedBatch: async () => [new Float32Array([1, 0])],
+      }),
+      hasEmbeddings: () => true,
+      searchByVector: async () => [{ memo: positiveHit, score: 0.3 }],
+      getEmbeddedMemoIds: (ids: readonly string[]) => new Set(ids),
+    } as unknown as NonNullable<Agent['memoStore']>;
+    const agent = {
+      memoStore: store,
+      config: { cwd: '/workspace/project' },
+    } as unknown as Agent;
+
+    const result = await executeTool(new MemoryLookupTool(agent), {
+      turnId: 't1',
+      toolCallId: 'call_blend',
+      args: { query: 'redis cache eviction', limit: 1, min_score: 0.1 },
+      signal,
+    });
+
+    expect(result.isError).toBeFalsy();
+    // positiveHit (0.6*kw + 0.4*0.3) must outrank antiCorrelated (0.6*kw + 0.4*0).
+    expect(result.output).toContain('positive-vec');
+    expect(result.output).not.toContain('negative-vec');
+  });
+
   it('resolveExecution description is stable', () => {
     const { agent } = makeAgent([]);
     const execution = new MemoryLookupTool(agent).resolveExecution({ query: 'x' });

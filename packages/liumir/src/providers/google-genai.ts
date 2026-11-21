@@ -1,8 +1,7 @@
 import type { ModelCapability } from '#/capability';
 import {
-  APIConnectionError,
-  APITimeoutError,
   ChatProviderError,
+  classifyTransportError,
   normalizeAPIStatusError,
 } from '#/errors';
 import type { Message, StreamedMessagePart, ToolCall } from '#/message';
@@ -195,22 +194,29 @@ function createAbortError(): DOMException {
   return new DOMException('The operation was aborted.', 'AbortError');
 }
 
-async function abortPromise(signal: AbortSignal | undefined): Promise<never> {
-  if (signal === undefined) {
-    return new Promise(() => {
-      // Intentionally never settles when no signal is provided.
-    });
-  }
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (signal === undefined) return promise;
   if (signal.aborted) {
-    throw createAbortError();
+    void promise.catch(() => {});
+    return Promise.reject(createAbortError());
   }
-  return new Promise((_, reject) => {
-    signal.addEventListener(
-      'abort',
-      () => {
-        reject(createAbortError());
+  // Prevent UnhandledPromiseRejection if abort settles first and the underlying
+  // SDK call rejects later.
+  void promise.catch(() => {});
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(createAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
       },
-      { once: true },
+      (err: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
     );
   });
 }
@@ -663,9 +669,6 @@ export class GoogleGenAIStreamedMessage implements StreamedMessage {
     }
   }
 }
-const NETWORK_RE = /network|connection|connect|disconnect|fetch failed/i;
-const TIMEOUT_RE = /timed?\s*out|timeout|deadline/i;
-
 /**
  * Convert a Google GenAI SDK error (or raw Error) to a liumir `ChatProviderError`.
  */
@@ -675,21 +678,14 @@ export function convertGoogleGenAIError(error: unknown): ChatProviderError {
     return normalizeAPIStatusError(error.status, error.message);
   }
   if (error instanceof Error) {
-    const msg = error.message;
-    // Timeout takes priority over network (a timeout is also a connection issue)
-    if (TIMEOUT_RE.test(msg)) {
-      return new APITimeoutError(msg);
-    }
-    // Network / fetch errors (e.g. TypeError: fetch failed)
-    if (NETWORK_RE.test(msg) || (error instanceof TypeError && msg.includes('fetch'))) {
-      return new APIConnectionError(msg);
-    }
+    const transport = classifyTransportError(error);
+    if (transport !== undefined) return transport;
     // Try to extract status code from unknown error shapes
     const statusCode = (error as { code?: number }).code;
     if (typeof statusCode === 'number') {
-      return normalizeAPIStatusError(statusCode, msg);
+      return normalizeAPIStatusError(statusCode, error.message);
     }
-    return new ChatProviderError(`GoogleGenAI error: ${msg}`);
+    return new ChatProviderError(`GoogleGenAI error: ${error.message}`);
   }
   return new ChatProviderError(`GoogleGenAI error: ${String(error)}`);
 }
@@ -811,10 +807,10 @@ export class GoogleGenAIChatProvider implements ChatProvider {
       // custom client implementations cannot delay cancellation while creating
       // the response/stream. The wrapper also checks at each chunk boundary.
       if (this._stream) {
-        const stream = await Promise.race([
+        const stream = await raceWithAbort(
           client.models.generateContentStream(params),
-          abortPromise(options?.signal),
-        ]);
+          options?.signal,
+        );
         return new GoogleGenAIStreamedMessage(
           stream as AsyncIterable<Record<string, unknown>>,
           true,
@@ -822,10 +818,10 @@ export class GoogleGenAIChatProvider implements ChatProvider {
         );
       }
 
-      const response = await Promise.race([
+      const response = await raceWithAbort(
         client.models.generateContent(params),
-        abortPromise(options?.signal),
-      ]);
+        options?.signal,
+      );
       return new GoogleGenAIStreamedMessage(
         response as unknown as Record<string, unknown>,
         false,

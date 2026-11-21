@@ -125,8 +125,9 @@ function buildGoalReminder(goal: GoalSnapshot): string {
       'then call UpdateGoal with `complete` or `blocked` in the same turn. Otherwise, self-audit ' +
       'against the objective and any completion criteria above, then do one coherent slice of work ' +
       'toward the objective. Use multiple turns when the task naturally has multiple phases. Call ' +
-      'UpdateGoal with `complete` only when all required work is done, any stated validation has ' +
-      'passed, and there is no useful next action. Do not mark complete after only producing a plan, ' +
+      'UpdateGoal with `complete` as soon as all required work is done, any stated validation has ' +
+      'passed, and no concrete blocking defect remains — do not run extra turns for minor ' +
+      'cosmetic polish or diminishing-returns tweaks. Do not mark complete after only producing a plan, ' +
       'summary, first pass, or partial result. If an external condition or required user input ' +
       'prevents progress, or the objective cannot be completed as stated, call UpdateGoal with ' +
       '`blocked`. Otherwise keep working — after your turn ends you will be prompted to continue. ' +

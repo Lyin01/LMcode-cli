@@ -146,4 +146,17 @@ describe('prepareSystemPromptContext', () => {
     expect(result.agentsMd).toBe('');
     expect(result.agentsMdPaths).toEqual([]);
   });
+
+  it('isolates user-level AGENTS.md to explicit lmcodeHomeDir without leaking host ~/.lmcode', async () => {
+    await mkdir(join(homeDir, '.lmcode'), { recursive: true });
+    await writeFile(join(homeDir, '.lmcode', 'AGENTS.md'), 'host user secret instructions', 'utf-8');
+    const isolatedHome = join(workDir, '.isolated-home');
+    await mkdir(isolatedHome, { recursive: true });
+    await writeFile(join(isolatedHome, 'AGENTS.md'), 'isolated home instructions', 'utf-8');
+
+    const result = await prepareSystemPromptContext(testJian, isolatedHome);
+
+    expect(result.agentsMd).toContain('isolated home instructions');
+    expect(result.agentsMd).not.toContain('host user secret instructions');
+  });
 });

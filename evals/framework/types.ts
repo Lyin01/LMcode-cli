@@ -64,6 +64,19 @@ export interface RunTokens {
   readonly input: number;
   readonly output: number;
   readonly total: number;
+  readonly inputOther?: number | undefined;
+  readonly inputCacheRead?: number | undefined;
+  readonly inputCacheCreation?: number | undefined;
+}
+
+/** Execution telemetry captured from SDK session events during a run. */
+export interface RunTelemetry {
+  readonly steps: number;
+  readonly toolCalls: number;
+  readonly toolErrors: number;
+  readonly retries: number;
+  readonly stormBreakerBlocks: number;
+  readonly toolCounts: Readonly<Record<string, number>>;
 }
 
 /** One row in the results table. */
@@ -82,6 +95,8 @@ export interface RunResult {
   readonly durationMs: number;
   /** Token usage if the session reported any; `undefined` otherwise. */
   readonly tokens?: RunTokens | undefined;
+  /** Step/tool/retry telemetry if captured from session events. */
+  readonly telemetry?: RunTelemetry | undefined;
   /** Set when the run threw before scoring (harness/agent error). */
   readonly error?: string | undefined;
 }

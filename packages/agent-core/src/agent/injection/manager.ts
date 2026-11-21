@@ -72,6 +72,7 @@ export class InjectionManager {
     this.agent.context.appendSystemReminder(merged, {
       kind: 'injection',
       variant: 'composite',
+      variants: parts.map((p) => p.variant),
     });
 
     for (const part of parts) {

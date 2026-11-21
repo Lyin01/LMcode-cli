@@ -283,7 +283,10 @@ export class SessionSubagentHost {
       thinkingLevel: parent.config.thinkingLevel,
     });
 
-    const context = await prepareSystemPromptContext(child.jian);
+    const context = await prepareSystemPromptContext(
+      child.jian,
+      this.session.options?.lmcodeHomeDir,
+    );
     child.useProfile(profile, context);
   }
 

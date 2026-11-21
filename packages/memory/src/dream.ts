@@ -53,21 +53,24 @@ export class DreamTracker {
 
   private async initInternal(): Promise<void> {
     if (this.initialized) return;
-    this.initialized = true;
-    if (this.lockPath === undefined) return;
-
     try {
-      const raw = await readFile(this.lockPath, 'utf8');
-      const parsed = JSON.parse(raw) as DreamLockFile;
-      if (parsed.version === 1 && parsed.state) {
-        this.state = parsed.state;
-        return;
-      }
-    } catch {
-      // File doesn't exist or is corrupt — try legacy migration
-    }
+      if (this.lockPath === undefined) return;
 
-    await this.migrateLegacyLockFiles();
+      try {
+        const raw = await readFile(this.lockPath, 'utf8');
+        const parsed = JSON.parse(raw) as DreamLockFile;
+        if (parsed.version === 1 && parsed.state) {
+          this.state = parsed.state;
+          return;
+        }
+      } catch {
+        // File doesn't exist or is corrupt — try legacy migration
+      }
+
+      await this.migrateLegacyLockFiles();
+    } finally {
+      this.initialized = true;
+    }
   }
 
   /** Record that a dream completed successfully. */

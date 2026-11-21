@@ -12,14 +12,15 @@ export const DEFAULT_MEDIA_BUDGET_BYTES = 20 * 1024 * 1024;
 /**
  * Newest-first cap on inline image parts kept from `tool` messages.
  *
- * Tool results are the volume driver in computer-use sessions — every
- * snapshot is a fresh screenshot, and stale ones can be re-captured. A
- * session that keeps every screenshot inflates each request body and its
- * vision-token count, so only the newest few tool images stay inline.
- * `0` drops all tool-result images. User-authored media is not capped by
- * count (it is only subject to the byte budget).
+ * Tool results are the volume driver in computer-use and visual-verification
+ * sessions — every snapshot is a fresh screenshot, and stale ones can be
+ * re-captured. Keeping too many full-resolution PNGs inline inflates every
+ * subsequent request body and multiplies time-to-first-token latency, so only
+ * the newest few unique tool images stay inline. `0` drops all tool-result
+ * images. User-authored media is not capped by count (it is only subject to
+ * the byte budget).
  */
-export const DEFAULT_MEDIA_TOOL_RESULT_IMAGE_LIMIT = 6;
+export const DEFAULT_MEDIA_TOOL_RESULT_IMAGE_LIMIT = 3;
 
 /**
  * Heal budget used to retry after a provider reports the request body is too
@@ -35,8 +36,33 @@ export const REQUEST_TOO_LARGE_HEAL_BUDGET_BYTES = 4 * 1024 * 1024;
 const MEDIA_OMITTED_PLACEHOLDER =
   '[Media omitted to keep the request under the provider size limit; re-read the original file if it is needed.]';
 
+/**
+ * Text that replaces an older tool-result image when a newer tool result
+ * already read the same file path (e.g. a re-captured verification screenshot).
+ */
+const MEDIA_SUPERSEDED_PLACEHOLDER =
+  '[Superseded by a newer read of the same image; refer to the latest version below.]';
+
+const IMAGE_TAG_RE = /^<image path="([^"]+)">$/u;
+
 function omittedPlaceholder(): ContentPart {
   return { type: 'text', text: MEDIA_OMITTED_PLACEHOLDER };
+}
+
+function supersededPlaceholder(): ContentPart {
+  return { type: 'text', text: MEDIA_SUPERSEDED_PLACEHOLDER };
+}
+
+function extractPrecedingImagePathKey(
+  content: readonly ContentPart[],
+  partIndex: number,
+): string | undefined {
+  const prev = content[partIndex - 1];
+  if (prev === undefined || prev.type !== 'text') return undefined;
+  const match = IMAGE_TAG_RE.exec(prev.text.trim());
+  if (match === null) return undefined;
+  const raw = match[1]!.replaceAll('\\', '/');
+  return /^[a-zA-Z]:\//.test(raw) ? raw.toLowerCase() : raw;
 }
 
 function mediaUrlOf(part: ContentPart): string | undefined {
@@ -75,11 +101,14 @@ interface MediaSlot {
   readonly bytes: number;
   readonly isImage: boolean;
   readonly fromTool: boolean;
+  readonly imagePathKey: string | undefined;
 }
 
 /**
  * Trim inline media so the payload fits `budgetBytes`, keeping at most
- * `toolResultImageLimit` inline images from tool results (newest first).
+ * `toolResultImageLimit` inline images from tool results (newest first), and
+ * evicting older tool-result copies of the same `<image path="...">` once a
+ * newer read is kept.
  *
  * Walks newest first: the most recent media part is always kept (it is the
  * visual context the model is most likely to need right now), and older
@@ -105,34 +134,57 @@ export function applyMediaBudget(
       const part = content[partIndex]!;
       const url = mediaUrlOf(part);
       if (url === undefined || !url.startsWith('data:')) continue;
+      const isImage = part.type === 'image_url';
+      const fromTool = message.role === 'tool';
       slots.push({
         messageIndex,
         partIndex,
         bytes: url.length,
-        isImage: part.type === 'image_url',
-        fromTool: message.role === 'tool',
+        isImage,
+        fromTool,
+        imagePathKey:
+          fromTool && isImage ? extractPrecedingImagePathKey(content, partIndex) : undefined,
       });
     }
   }
   if (slots.length === 0) return messages;
 
-  const dropped = new Map<number, Set<number>>();
+  const dropped = new Map<number, Map<number, ContentPart>>();
+  const seenToolImagePaths = new Set<string>();
   let remaining = budgetBytes;
   let keptToolImages = 0;
-  for (const [index, slot] of slots.entries()) {
-    // The newest inline media is exempt from the budget so the model keeps
-    // sight of the most recent visual state; every older part must fit.
-    let keep = budgetBytes > 0 && (index === 0 || slot.bytes <= remaining);
-    if (keep && slot.fromTool && slot.isImage && keptToolImages >= toolResultImageLimit) {
-      keep = false;
+  let keptAny = false;
+  for (const slot of slots) {
+    const superseded =
+      slot.fromTool &&
+      slot.isImage &&
+      slot.imagePathKey !== undefined &&
+      seenToolImagePaths.has(slot.imagePathKey);
+    // Record the path as seen for any newer tool image (even if byte-dropped)
+    // so an older, smaller screenshot of the same file can never survive when
+    // a fresher read was already dropped.
+    if (slot.fromTool && slot.isImage && slot.imagePathKey !== undefined) {
+      seenToolImagePaths.add(slot.imagePathKey);
     }
+    const eligibleForToolSlot =
+      !slot.fromTool || !slot.isImage || keptToolImages < toolResultImageLimit;
+    // The newest eligible inline media is exempt from the byte budget so the
+    // model keeps sight of the most recent visual state; older parts must fit.
+    const keep =
+      !superseded &&
+      eligibleForToolSlot &&
+      budgetBytes > 0 &&
+      (!keptAny || slot.bytes <= remaining);
     if (keep) {
-      if (slot.fromTool && slot.isImage) keptToolImages += 1;
+      keptAny = true;
+      if (slot.fromTool && slot.isImage) {
+        keptToolImages += 1;
+      }
       remaining = Math.max(0, remaining - slot.bytes);
       continue;
     }
-    const parts = dropped.get(slot.messageIndex) ?? new Set<number>();
-    parts.add(slot.partIndex);
+    const parts = dropped.get(slot.messageIndex) ?? new Map<number, ContentPart>();
+    parts.set(slot.partIndex, superseded ? supersededPlaceholder() : omittedPlaceholder());
     dropped.set(slot.messageIndex, parts);
   }
   if (dropped.size === 0) return messages;
@@ -142,9 +194,7 @@ export function applyMediaBudget(
     if (parts === undefined) return message;
     return {
       ...message,
-      content: message.content.map((part, partIndex) =>
-        parts.has(partIndex) ? omittedPlaceholder() : part,
-      ),
+      content: message.content.map((part, partIndex) => parts.get(partIndex) ?? part),
     };
   });
 }

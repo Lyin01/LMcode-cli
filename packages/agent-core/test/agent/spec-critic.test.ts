@@ -433,6 +433,33 @@ describe('Spec-consistency critic', () => {
       }),
     );
   });
+
+  it('does not inject or trigger direct-answer candy-riddle fidelity loops on Chinese coding prompts', async () => {
+    const ctx = testAgent({
+      jian: createCommandJian(''),
+      initialConfig: { providers: {}, enableSpecCritic: false, enableSelfHealing: false },
+    });
+    ctx.configure({ tools: ['Write'] });
+    await ctx.rpc.setPermission({ mode: 'yolo' });
+
+    ctx.mockNextResponse(writeCall('call_canvas', 'canvas.html'));
+    ctx.mockNextResponse({ type: 'text', text: '已完成 Canvas 动画，支持配色选择并保持 60fps。' });
+
+    await ctx.rpc.prompt({
+      input: [
+        {
+          type: 'text',
+          text: '写一个 Canvas 动画，用户可选择配色并用 draw 函数渲染，保证至少 60fps。',
+        },
+      ],
+    });
+    await ctx.untilTurnEnd();
+
+    expect(ctx.llmCalls).toHaveLength(2);
+    const allTexts = ctx.agent.context.history.map(messageText);
+    expect(allTexts.some((t) => t.includes('Requirement-fidelity'))).toBe(false);
+    expect(allTexts.some((t) => t.includes('blind-pool'))).toBe(false);
+  });
 });
 
 function writeCall(id: string, path: string): ToolCall {

@@ -84,6 +84,38 @@ describe('formatTable', () => {
     const table = formatTable([result({ tokens: undefined })]);
     expect(table).toContain('n/a');
   });
+
+  it('renders steps, tool calls/errors, and cache hit percentage when telemetry is present', () => {
+    const table = formatTable([
+      result({
+        taskId: 'bench',
+        passed: true,
+        score: 1,
+        durationMs: 12000,
+        tokens: {
+          input: 10000,
+          output: 500,
+          total: 10500,
+          inputOther: 2000,
+          inputCacheRead: 8000,
+          inputCacheCreation: 0,
+        },
+        telemetry: {
+          steps: 4,
+          toolCalls: 6,
+          toolErrors: 1,
+          retries: 0,
+          stormBreakerBlocks: 0,
+          toolCounts: { Read: 2, Edit: 2, Bash: 2 },
+        },
+      }),
+    ]);
+    expect(table).toContain('STEPS');
+    expect(table).toContain('TOOLS');
+    expect(table).toContain('CACHE');
+    expect(table).toContain('6 (1err)');
+    expect(table).toContain('80%');
+  });
 });
 
 describe('formatSummary', () => {

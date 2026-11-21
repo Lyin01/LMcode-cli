@@ -3,6 +3,7 @@ import {
   APIConnectionError,
   APITimeoutError,
   ChatProviderError,
+  classifyTransportError,
   normalizeAPIStatusError,
   parseRetryAfterMs,
 } from '#/errors';
@@ -485,23 +486,22 @@ function convertMessage(message: Message): MessageParam {
   const blocks: ContentBlockParam[] = [];
   for (const part of message.content) {
     if (part.type === 'text') {
-      blocks.push({ type: 'text', text: part.text } satisfies TextBlockParam);
+      if (part.text.length > 0) {
+        blocks.push({ type: 'text', text: part.text } satisfies TextBlockParam);
+      }
     } else if (part.type === 'image_url') {
       blocks.push(imageUrlPartToAnthropic(part.imageUrl.url) as unknown as ContentBlockParam);
     } else if (part.type === 'think') {
-      // ThinkPart -> ThinkingBlockParam.
-      //
-      // Signed: emit the block with its signature. api.anthropic.com requires a
-      // valid signature and always supplies one, so Anthropic-sourced history
-      // always takes this branch.
-      //
-      // Unsigned: still PRESERVE the thinking, emitted *without* a `signature`
-      // field. Anthropic-compatible backends (e.g. LMcode) stream thinking with
-      // no signature_delta, yet reject a tool-call turn whose thinking is gone
-      // ("thinking is enabled but reasoning_content is missing"). Dropping it
-      // here is what broke multi-step tool use on those backends. An unsigned
-      // part with no text carries nothing, so it is skipped.
-      if (part.encrypted !== undefined) {
+      // Ignore encrypted signatures/payloads minted by foreign providers (e.g.
+      // OpenAI Responses `encrypted_content`) when replaying onto Anthropic.
+      const foreignEncrypted =
+        part.provider !== undefined && part.provider !== 'anthropic';
+      if (part.redacted === true && part.encrypted !== undefined && !foreignEncrypted) {
+        blocks.push({
+          type: 'redacted_thinking',
+          data: part.encrypted,
+        } as unknown as ContentBlockParam);
+      } else if (part.encrypted !== undefined && !foreignEncrypted) {
         blocks.push({
           type: 'thinking',
           thinking: part.think,
@@ -524,11 +524,13 @@ function convertMessage(message: Message): MessageParam {
           if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
             toolInput = parsed as Record<string, unknown>;
           } else {
-            throw new ChatProviderError('Tool call arguments must be a JSON object.');
+            // Preserve malformed historical tool calls in a valid object wrapper
+            // so a truncated/non-object tool call does not permanently brick
+            // subsequent turns in the session.
+            toolInput = { __raw_invalid_arguments: tc.arguments };
           }
-        } catch (error) {
-          if (error instanceof ChatProviderError) throw error;
-          throw new ChatProviderError('Tool call arguments must be valid JSON.');
+        } catch {
+          toolInput = { __raw_invalid_arguments: tc.arguments };
         }
       }
       blocks.push({
@@ -542,6 +544,39 @@ function convertMessage(message: Message): MessageParam {
 
   return { role: role, content: blocks };
 }
+function anthropicStreamErrorStatus(error: AnthropicAPIError): number | undefined {
+  const errObj = error.error as { error?: { type?: unknown }; type?: unknown } | undefined;
+  const rawType =
+    typeof (error as unknown as { type?: unknown }).type === 'string'
+      ? (error as unknown as { type: string }).type
+      : typeof errObj?.error?.type === 'string'
+        ? errObj.error.type
+        : typeof errObj?.type === 'string'
+          ? errObj.type
+          : undefined;
+  if (rawType === undefined) return undefined;
+  switch (rawType) {
+    case 'overloaded_error':
+      return 529;
+    case 'rate_limit_error':
+      return 429;
+    case 'api_error':
+      return 500;
+    case 'invalid_request_error':
+      return 400;
+    case 'authentication_error':
+      return 401;
+    case 'permission_error':
+      return 403;
+    case 'not_found_error':
+      return 404;
+    case 'request_too_large':
+      return 413;
+    default:
+      return undefined;
+  }
+}
+
 export function convertAnthropicError(error: unknown): ChatProviderError {
   // Check timeout before connection (APIConnectionTimeoutError extends APIConnectionError)
   if (error instanceof AnthropicTimeoutError) {
@@ -556,17 +591,24 @@ export function convertAnthropicError(error: unknown): ChatProviderError {
     const retryAfterMs = parseAnthropicRetryAfterMs(error.headers);
     return normalizeAPIStatusError(error.status, error.message, reqId, { retryAfterMs });
   }
+  // Mid-stream SSE `event: error` frames throw AnthropicAPIError with
+  // `status === undefined` and an error `type` (e.g. `overloaded_error`,
+  // `rate_limit_error`, `api_error`). Map them so retries & rate-limit
+  // backoff still engage.
+  if (error instanceof AnthropicAPIError) {
+    const streamStatus = anthropicStreamErrorStatus(error);
+    if (streamStatus !== undefined) {
+      const reqId = error.requestID ?? null;
+      const retryAfterMs = parseAnthropicRetryAfterMs(error.headers);
+      return normalizeAPIStatusError(streamStatus, error.message, reqId, { retryAfterMs });
+    }
+  }
   if (error instanceof AnthropicError) {
     return new ChatProviderError(`Anthropic error: ${error.message}`);
   }
   if (error instanceof Error) {
-    // undici can raise a raw `TypeError: terminated` while an Anthropic SSE
-    // body is being consumed. The SDK does not wrap stream-iteration errors,
-    // so classify this transport failure here or the loop treats it as fatal
-    // and skips its configured retries.
-    if (/network|connection|connect|disconnect|terminated/i.test(error.message)) {
-      return new APIConnectionError(error.message);
-    }
+    const transport = classifyTransportError(error);
+    if (transport !== undefined) return transport;
     return new ChatProviderError(`Error: ${error.message}`);
   }
   return new ChatProviderError(`Error: ${String(error)}`);
@@ -574,14 +616,16 @@ export function convertAnthropicError(error: unknown): ChatProviderError {
 
 /**
  * Anthropic primarily uses standard `Retry-After` / `retry-after-ms` headers,
- * but also exposes `anthropic-ratelimit-*-reset` RFC3339 timestamps. Prefer the
- * standard headers, falling back to the soonest rate-limit reset timestamp.
+ * but also exposes `anthropic-ratelimit-*-reset` RFC3339 timestamps paired
+ * with `anthropic-ratelimit-*-remaining`. Prefer exhausted buckets
+ * (`remaining === '0'`) taking the maximum delay among them so an unexhausted
+ * bucket reporting `0ms` never triggers an immediate retry burst.
  */
-const ANTHROPIC_RATELIMIT_RESET_HEADERS = [
-  'anthropic-ratelimit-requests-reset',
-  'anthropic-ratelimit-tokens-reset',
-  'anthropic-ratelimit-input-tokens-reset',
-  'anthropic-ratelimit-output-tokens-reset',
+const ANTHROPIC_RATELIMIT_BUCKETS = [
+  ['anthropic-ratelimit-requests-reset', 'anthropic-ratelimit-requests-remaining'],
+  ['anthropic-ratelimit-tokens-reset', 'anthropic-ratelimit-tokens-remaining'],
+  ['anthropic-ratelimit-input-tokens-reset', 'anthropic-ratelimit-input-tokens-remaining'],
+  ['anthropic-ratelimit-output-tokens-reset', 'anthropic-ratelimit-output-tokens-remaining'],
 ] as const;
 
 export function parseAnthropicRetryAfterMs(
@@ -592,16 +636,21 @@ export function parseAnthropicRetryAfterMs(
 
   if (!headers || typeof headers.get !== 'function') return undefined;
 
-  let soonest: number | undefined;
-  for (const name of ANTHROPIC_RATELIMIT_RESET_HEADERS) {
-    const value = headers.get(name);
+  let exhaustedMax: number | undefined;
+  let fallbackMax: number | undefined;
+  for (const [resetName, remainingName] of ANTHROPIC_RATELIMIT_BUCKETS) {
+    const value = headers.get(resetName);
     if (value === null) continue;
     const target = Date.parse(value);
     if (Number.isNaN(target)) continue;
     const delta = Math.max(0, target - Date.now());
-    if (soonest === undefined || delta < soonest) soonest = delta;
+    const remaining = headers.get(remainingName);
+    if (remaining !== null && remaining.trim() === '0') {
+      if (exhaustedMax === undefined || delta > exhaustedMax) exhaustedMax = delta;
+    }
+    if (fallbackMax === undefined || delta > fallbackMax) fallbackMax = delta;
   }
-  return soonest;
+  return exhaustedMax ?? fallbackMax;
 }
 class AnthropicStreamedMessage implements StreamedMessage {
   private _id: string | null = null;
@@ -717,13 +766,22 @@ class AnthropicStreamedMessage implements StreamedMessage {
           break;
         case 'thinking':
           yield block.signature !== undefined
-            ? { type: 'think' as const, think: block.thinking ?? '', encrypted: block.signature }
+            ? {
+                type: 'think' as const,
+                think: block.thinking ?? '',
+                encrypted: block.signature,
+              }
             : { type: 'think' as const, think: block.thinking ?? '' };
           break;
         case 'redacted_thinking':
           yield block.data !== undefined
-            ? { type: 'think' as const, think: '', encrypted: block.data }
-            : { type: 'think' as const, think: '' };
+            ? {
+                type: 'think' as const,
+                think: '',
+                encrypted: block.data,
+                redacted: true,
+              }
+            : { type: 'think' as const, think: '', redacted: true };
           break;
         case 'tool_use':
           yield {
@@ -741,11 +799,38 @@ class AnthropicStreamedMessage implements StreamedMessage {
     response: AsyncIterable<MessageStreamEvent>,
   ): AsyncGenerator<StreamedMessagePart> {
     const toolUseBlockIndexes = new Set<number>();
+    const signatureBuffers = new Map<number, string>();
+
+    const flushSignatureBuffer = function* (targetIndex?: number): Generator<StreamedMessagePart> {
+      if (targetIndex !== undefined) {
+        const sig = signatureBuffers.get(targetIndex);
+        if (sig !== undefined) {
+          signatureBuffers.delete(targetIndex);
+          yield { type: 'think', think: '', encrypted: sig };
+        }
+        return;
+      }
+      for (const sig of signatureBuffers.values()) {
+        yield { type: 'think', think: '', encrypted: sig };
+      }
+      signatureBuffers.clear();
+    };
 
     try {
       for await (const event of response) {
         const evt = event as unknown as Record<string, unknown>;
         const eventType = evt['type'] as string;
+
+        const isSignatureDelta =
+          eventType === 'content_block_delta' &&
+          (evt as unknown as RawContentBlockDeltaEvent).delta.type === 'signature_delta';
+        if (!isSignatureDelta && signatureBuffers.size > 0) {
+          yield* flushSignatureBuffer(
+            eventType === 'content_block_stop' && typeof evt['index'] === 'number'
+              ? (evt['index'] as number)
+              : undefined,
+          );
+        }
 
         if (eventType === 'message_start') {
           const startEvt = evt as unknown as RawMessageStartEvent;
@@ -775,6 +860,7 @@ class AnthropicStreamedMessage implements StreamedMessage {
                 type: 'think',
                 think: '',
                 encrypted: (block as unknown as { data: string }).data,
+                redacted: true,
               };
               break;
             case 'tool_use':
@@ -804,6 +890,9 @@ class AnthropicStreamedMessage implements StreamedMessage {
               yield { type: 'think', think: delta.thinking };
               break;
             case 'input_json_delta':
+              // Ignore input_json_delta for non-tool_use blocks (e.g. server_tool_use)
+              // so their arguments never contaminate a real ToolCall.
+              if (!toolUseBlockIndexes.has(blockIndex)) break;
               yield {
                 type: 'tool_call_part',
                 argumentsPart: delta.partial_json,
@@ -812,19 +901,17 @@ class AnthropicStreamedMessage implements StreamedMessage {
                 index: blockIndex,
               };
               break;
-            case 'signature_delta':
-              yield {
-                type: 'think',
-                think: '',
-                encrypted: delta.signature,
-              };
+            case 'signature_delta': {
+              // Buffer consecutive signature chunks per block index and flush on
+              // content_block_stop or before any non-signature event so chunked
+              // signatures merge into one valid signature without reordering.
+              const prev = signatureBuffers.get(blockIndex) ?? '';
+              signatureBuffers.set(blockIndex, prev + delta.signature);
               break;
+            }
           }
         } else if (eventType === 'content_block_stop') {
-          // No-op: the generate loop infers tool-call completion from the
-          // next non-merging part (typically the next content_block_start)
-          // or from stream end. Anthropic's block boundary is therefore
-          // absorbed inside the adapter rather than surfaced upstream.
+          // Signature buffers for this block were already flushed above.
         } else if (eventType === 'message_delta') {
           // Update usage from delta
           const deltaUsage = (evt as { usage?: Record<string, unknown> }).usage;
@@ -858,6 +945,8 @@ class AnthropicStreamedMessage implements StreamedMessage {
         }
         // message_stop: nothing to do
       }
+      // Flush any buffered signature deltas if the stream ended without content_block_stop.
+      yield* flushSignatureBuffer();
     } catch (error: unknown) {
       throw convertAnthropicError(error);
     }

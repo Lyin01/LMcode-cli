@@ -122,4 +122,26 @@ describe('DreamTracker', () => {
     await after.init();
     expect(after.shouldSuggest()).toBe(false);
   });
+
+  it('waits for in-flight init() load before recordNewSession() increments persisted count', async () => {
+    const lockPath = join(tmpDir, 'dream-lock.json');
+    const persisted = {
+      version: 1,
+      state: {
+        lastDreamAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString(),
+        sessionsSinceLastDream: 4,
+      },
+    };
+    await writeFile(lockPath, JSON.stringify(persisted), 'utf8');
+
+    const tracker = new DreamTracker(tmpDir);
+    // Start init() and immediately call recordNewSession() before init settles.
+    const initPromise = tracker.init();
+    const bumpPromise = tracker.recordNewSession();
+    await Promise.all([initPromise, bumpPromise]);
+
+    expect(tracker.shouldSuggest()).toBe(true);
+    const saved = JSON.parse(await readFile(lockPath, 'utf8'));
+    expect(saved.state.sessionsSinceLastDream).toBe(5);
+  });
 });

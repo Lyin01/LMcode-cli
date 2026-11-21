@@ -18,10 +18,11 @@ export type PreparedSystemPromptContext = Pick<SystemPromptContext, 'cwdListing'
 
 export async function prepareSystemPromptContext(
   jian: Jian,
+  lmcodeHomeDir?: string,
 ): Promise<PreparedSystemPromptContext> {
   const [cwdListing, agentsMdResult] = await Promise.all([
     listDirectory(jian),
-    loadAgentsMd(jian),
+    loadAgentsMd(jian, lmcodeHomeDir),
   ]);
   return {
     cwdListing,
@@ -30,7 +31,10 @@ export async function prepareSystemPromptContext(
   };
 }
 
-export async function loadAgentsMd(jian: Jian): Promise<{
+export async function loadAgentsMd(
+  jian: Jian,
+  lmcodeHomeDir?: string,
+): Promise<{
   content: string;
   paths: string[];
   dirPaths: string[];
@@ -52,16 +56,23 @@ export async function loadAgentsMd(jian: Jian): Promise<{
   };
 
   // User-level files come first so any project-level AGENTS.md overrides them.
+  // When a session specifies an isolated lmcodeHomeDir, read user-level
+  // AGENTS.md from that home instead of leaking the host user's ~/.lmcode/.
   const home = jian.gethome();
-  await collect(join(home, '.lmcode', 'AGENTS.md'));
+  const defaultLmcodeHome = join(home, '.lmcode');
+  const resolvedLmcodeHome = lmcodeHomeDir ?? defaultLmcodeHome;
+  await collect(join(resolvedLmcodeHome, 'AGENTS.md'));
 
-  // Generic user-level dir (.agents) matches skill discovery.
-  const genericDirs = [join(home, '.agents')];
-  const genericFiles = genericDirs.flatMap((dir) =>
-    ['AGENTS.md', 'agents.md'].map((name) => join(dir, name)),
-  );
-  for (const file of genericFiles) {
-    if (await collect(file)) break;
+  // Generic user-level dir (.agents) matches skill discovery when using the
+  // default host home. Isolated harnesses with a custom lmcodeHomeDir skip it.
+  if (jian.normpath(resolvedLmcodeHome) === jian.normpath(defaultLmcodeHome)) {
+    const genericDirs = [join(home, '.agents')];
+    const genericFiles = genericDirs.flatMap((dir) =>
+      ['AGENTS.md', 'agents.md'].map((name) => join(dir, name)),
+    );
+    for (const file of genericFiles) {
+      if (await collect(file)) break;
+    }
   }
 
   for (const dir of dirs) {

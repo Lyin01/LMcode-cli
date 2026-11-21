@@ -11,6 +11,7 @@ import {
   MemoryConsolidateApplyTool,
   MemoryConsolidatePlanTool,
 } from '../../src/tools/builtin/memory/memory-consolidate';
+import { compileToolArgsValidator, validateToolArgs } from '../../src/tools/args-validator';
 import { executeTool } from './fixtures/execute-tool';
 
 const signal = new AbortController().signal;
@@ -305,5 +306,27 @@ describe('MemoryConsolidateApplyTool', () => {
 
     expect(result.isError).toBe(true);
     expect(getOutputText(result)).toContain('not available');
+  });
+
+  it('accepts verbatim MemoryConsolidatePlan JSON (including kind) under AJV parameter validation', async () => {
+    const memos = [
+      makeMemo('m1', { userNeed: 'Fix login token refresh', outcome: '完成', kind: 'preference' }),
+      makeMemo('m2', { userNeed: 'Fix login token refresh bug', outcome: '完成', kind: 'preference' }),
+    ];
+    const { agent } = makeAgent(memos);
+    const planTool = new MemoryConsolidatePlanTool(agent);
+    const planResult = await executeTool(planTool, {
+      turnId: 't1',
+      toolCallId: 'call_plan',
+      args: {},
+      signal,
+    });
+
+    const plan = JSON.parse(getOutputText(planResult));
+    expect(plan.duplicateGroups[0]?.memos[0]?.kind).toBe('preference');
+
+    const applyTool = new MemoryConsolidateApplyTool(agent);
+    const validator = compileToolArgsValidator(applyTool.parameters);
+    expect(validateToolArgs(validator, plan)).toBeNull();
   });
 });

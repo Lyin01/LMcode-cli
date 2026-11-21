@@ -8,6 +8,8 @@
  * tasks (e.g. real-model tasks with no model configured) never fail the run.
  */
 
+import { writeFile } from 'node:fs/promises';
+
 import {
   aggregate,
   fakeProviderSetup,
@@ -25,8 +27,10 @@ import { csvMedianDebugTask } from './tasks/csv-median-debug';
 import { envParserTask } from './tasks/env-parser';
 import { exprEvalTask } from './tasks/expr-eval';
 import { fixFailingFnTask } from './tasks/fix-failing-fn';
+import { searchAndPatchTask } from './tasks/search-and-patch';
 import { smokePlumbingTask } from './tasks/smoke-plumbing';
 import { specDriftTask } from './tasks/spec-drift';
+import { tddMultiFixTask } from './tasks/tdd-multi-fix';
 
 const ALL_TASKS: readonly Task[] = [
   smokePlumbingTask,
@@ -35,10 +39,37 @@ const ALL_TASKS: readonly Task[] = [
   csvMedianDebugTask,
   exprEvalTask,
   specDriftTask,
+  tddMultiFixTask,
+  searchAndPatchTask,
 ];
 
-function selectTasks(argv: readonly string[]): Task[] {
-  const filters = argv.filter((a) => !a.startsWith('-'));
+interface ParsedArgs {
+  readonly filters: string[];
+  readonly jsonOut?: string | undefined;
+}
+
+function parseCliArgs(argv: readonly string[]): ParsedArgs {
+  const filters: string[] = [];
+  let jsonOut: string | undefined;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === '--json' && i + 1 < argv.length) {
+      jsonOut = argv[i + 1];
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--json=')) {
+      jsonOut = arg.slice('--json='.length);
+      continue;
+    }
+    if (!arg.startsWith('-')) {
+      filters.push(arg);
+    }
+  }
+  return { filters, jsonOut };
+}
+
+function selectTasks(filters: readonly string[]): Task[] {
   if (filters.length === 0) return [...ALL_TASKS];
 
   const byId = new Map(ALL_TASKS.map((t) => [t.id, t]));
@@ -72,7 +103,8 @@ async function runRealTask(task: Task): Promise<RunResult> {
 }
 
 async function main(): Promise<void> {
-  const tasks = selectTasks(process.argv.slice(2));
+  const parsed = parseCliArgs(process.argv.slice(2));
+  const tasks = selectTasks(parsed.filters);
   console.log(`Running ${tasks.length} eval task(s): ${tasks.map((t) => t.id).join(', ')}\n`);
 
   const results: RunResult[] = [];
@@ -89,6 +121,14 @@ async function main(): Promise<void> {
   const details = formatDetails(results);
   if (details) console.log(`${details}\n`);
   console.log(formatSummary(agg));
+
+  if (parsed.jsonOut !== undefined && parsed.jsonOut.length > 0) {
+    await writeFile(
+      parsed.jsonOut,
+      `${JSON.stringify({ timestamp: new Date().toISOString(), aggregate: agg, results }, null, 2)}\n`,
+      'utf-8',
+    );
+  }
 
   // Fail the process iff a non-skipped task failed. Prefer a natural drain
   // over process.exit(): hard-exiting while the harness's sockets are still

@@ -22,7 +22,11 @@ import { toInputJsonSchema } from '../../support/input-schema';
 import { literalRulePattern, matchesPathRuleSubject } from '../../support/rule-match';
 import type { WorkspaceConfig } from '../../support/workspace';
 import { resolveFileMutation } from './file-mutation';
-import { replaceExact } from './replace-exact';
+import {
+  diagnoseOldStringMismatch,
+  findOccurrenceLineNumbers,
+  replaceExact,
+} from './replace-exact';
 import { materializeModelText, toModelTextView, computeAnchor } from './line-endings';
 import MULTI_EDIT_DESCRIPTION from './multi-edit.md';
 
@@ -124,7 +128,16 @@ export class MultiEditTool implements BuiltinTool<MultiEditInput> {
         const edit = args.edits[i]!;
         const label = `edit #${String(i + 1)}`;
 
-        if (edit.old_string === edit.new_string) {
+        const oldStr =
+          modelView.lineEndingStyle === 'crlf'
+            ? edit.old_string.replaceAll('\r\n', '\n')
+            : edit.old_string;
+        const newStr =
+          modelView.lineEndingStyle === 'crlf'
+            ? edit.new_string.replaceAll('\r\n', '\n')
+            : edit.new_string;
+
+        if (oldStr === newStr) {
           return {
             isError: true,
             output: `${label}: old_string and new_string are identical; nothing to change. No edits were applied.`,
@@ -132,21 +145,25 @@ export class MultiEditTool implements BuiltinTool<MultiEditInput> {
         }
 
         const replaceAll = edit.replace_all ?? false;
-        const { text, count } = replaceExact(content, edit.old_string, edit.new_string, replaceAll);
+        const { text, count } = replaceExact(content, oldStr, newStr, replaceAll);
 
         if (count === 0) {
+          const hint = diagnoseOldStringMismatch(content, oldStr);
           return {
             isError: true,
             output:
               `${label}: old_string not found in ${args.path}. No edits were applied (the batch is atomic). ` +
-              'Re-read the file and verify the exact text and whitespace; remember each edit operates on the result of the previous one.',
+              `Re-read the file and verify the exact text and whitespace; remember each edit operates on the result of the previous one.${hint}`,
           };
         }
         if (!replaceAll && count > 1) {
+          const lineNumbers = findOccurrenceLineNumbers(content, oldStr, 10);
+          const lineInfo =
+            lineNumbers.length > 0 ? ` at lines ${lineNumbers.join(', ')}` : '';
           return {
             isError: true,
             output:
-              `${label}: old_string is not unique in ${args.path} (found ${String(count)} occurrences). ` +
+              `${label}: old_string is not unique in ${args.path} (found ${String(count)} occurrences${lineInfo}). ` +
               'Add more surrounding context to target one occurrence, or set replace_all=true. No edits were applied (the batch is atomic).',
           };
         }
@@ -159,10 +176,11 @@ export class MultiEditTool implements BuiltinTool<MultiEditInput> {
       await this.jian.writeText(safePath, materializeModelText(content, modelView.lineEndingStyle));
 
       const editCount = args.edits.length;
+      const newAnchor = computeAnchor(content);
       return {
         output: `Applied ${String(editCount)} edit${editCount === 1 ? '' : 's'} (${String(
           totalReplacements,
-        )} replacement${totalReplacements === 1 ? '' : 's'}) to ${args.path}`,
+        )} replacement${totalReplacements === 1 ? '' : 's'}) to ${args.path} (Anchor: ${newAnchor})`,
       };
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;

@@ -2,6 +2,8 @@ import {
   APIConnectionError,
   APITimeoutError,
   ChatProviderError,
+  classifyTransportError,
+  isContextOverflowErrorCode,
   normalizeAPIStatusError,
   parseRetryAfterMs,
 } from '#/errors';
@@ -140,9 +142,30 @@ function statusHintFromBody(body: unknown): number | undefined {
     const status = toStatusHint(record[key]);
     if (status !== undefined) return status;
   }
-  // Some gateways report the HTTP status as a numeric `code`; string codes
-  // such as `invalid_api_key` are ignored.
-  return toStatusHint(record['code']);
+  const numericCode = toStatusHint(record['code']);
+  if (numericCode !== undefined) return numericCode;
+  // Map explicit OpenAI/gateway string error `code` values emitted on
+  // mid-stream SSE errors (status === undefined), without inventing a status
+  // from generic `type: 'server_error'` bodies.
+  const nested =
+    typeof record['error'] === 'object' && record['error'] !== null
+      ? (record['error'] as Record<string, unknown>)
+      : record;
+  const rawCode = nested['code'];
+  if (typeof rawCode === 'string') {
+    const lowered = rawCode.toLowerCase();
+    if (lowered === 'rate_limit_exceeded' || lowered === 'rate_limit_error') return 429;
+    if (
+      lowered === 'service_unavailable' ||
+      lowered === 'overloaded' ||
+      lowered === 'overloaded_error' ||
+      lowered === 'slow_down'
+    ) {
+      return 503;
+    }
+    if (isContextOverflowErrorCode(lowered)) return 400;
+  }
+  return undefined;
 }
 
 function statusHintFromMessage(message: string): number | undefined {
@@ -173,9 +196,8 @@ export function convertOpenAIError(error: unknown): ChatProviderError {
   }
   // APIError without a numeric status but carrying an explicit status hint
   // => status error. SSE error events land here: the SDK wraps the error
-  // body (e.g. `Streaming response failed: [500] ...`) without a status, so
-  // transient upstream engine crashes would otherwise be non-retryable and
-  // fail the turn on the first attempt.
+  // body (e.g. `Streaming response failed: [500] ...` or `{ code: 'rate_limit_exceeded' }`)
+  // without a status, so transient upstream crashes would otherwise be non-retryable.
   if (error instanceof OpenAIAPIError) {
     const hintedStatus = statusHintFromBody(error.error) ?? statusHintFromMessage(error.message);
     if (hintedStatus !== undefined) {
@@ -192,18 +214,16 @@ export function convertOpenAIError(error: unknown): ChatProviderError {
     error.constructor === OpenAIAPIError &&
     error.error === undefined
   ) {
-    return classifyBaseApiError(error.message);
+    return classifyTransportError(error) ?? classifyBaseApiError(error.message);
   }
   if (error instanceof OpenAIError) {
     return new ChatProviderError(`Error: ${error.message}`);
   }
-  // Raw, non-SDK errors (e.g. undici's `TypeError: terminated` raised when a
-  // streaming response body is dropped mid-flight) never get wrapped by the
-  // OpenAI SDK during stream iteration. Route them through the same
-  // transport-layer heuristic so genuine connection failures become
-  // retryable instead of fatal generic errors.
+  // Raw, non-SDK errors (e.g. undici's `TypeError: terminated`, `ECONNRESET`,
+  // `BodyTimeoutError`, `TypeError: fetch failed` with `cause`) never get
+  // wrapped by the OpenAI SDK during stream iteration.
   if (error instanceof Error) {
-    return classifyBaseApiError(error.message);
+    return classifyTransportError(error) ?? classifyBaseApiError(error.message);
   }
   return new ChatProviderError(`Error: ${String(error)}`);
 }
@@ -345,8 +365,14 @@ export function extractUsage(usage: unknown): TokenUsage | null {
     return null;
   }
   const u = usage as Record<string, unknown>;
-  const promptTokens = typeof u['prompt_tokens'] === 'number' ? u['prompt_tokens'] : 0;
-  const completionTokens = typeof u['completion_tokens'] === 'number' ? u['completion_tokens'] : 0;
+  const hasPrompt = typeof u['prompt_tokens'] === 'number' && Number.isFinite(u['prompt_tokens']);
+  const hasCompletion =
+    typeof u['completion_tokens'] === 'number' && Number.isFinite(u['completion_tokens']);
+  if (!hasPrompt && !hasCompletion) {
+    return null;
+  }
+  const promptTokens = hasPrompt ? (u['prompt_tokens'] as number) : 0;
+  const completionTokens = hasCompletion ? (u['completion_tokens'] as number) : 0;
 
   let cached = 0;
   // LmcodeCli proprietary: top-level cached_tokens
@@ -363,7 +389,7 @@ export function extractUsage(usage: unknown): TokenUsage | null {
   }
 
   return {
-    inputOther: promptTokens - cached,
+    inputOther: Math.max(0, promptTokens - cached),
     output: completionTokens,
     inputCacheRead: cached,
     inputCacheCreation: 0,

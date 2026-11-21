@@ -2,6 +2,25 @@
 
 LMCODE 的 Electron 桌面客户端。它复用 `@lmcode-cli/lmcode-sdk` 运行 Agent，会话、目标、审批、MCP、记忆和后台任务与 CLI/TUI 使用同一套核心能力。
 
+## 0.9.24
+
+对 Agent Core、LLM 协议层（`liumir`）与长期记忆子系统（`memory`）完成系统性性能优化与稳健性加固，实测基准单步 Token 消耗下降约 30%–40% 且保持 100% 任务通过率。
+
+- **提示词瘦身与环境隔离**：精简默认系统提示词约 50%（移除过拟合示例、保留全部核心行为契约）；修复 `loadAgentsMd` 在隔离会话/子代理中错误读取宿主 `~/.lmcode/AGENTS.md` 的泄露问题。
+- **上下文压缩与 KV 缓存稳定**：修复压缩用量双减误差，为微压缩引入批处理滞回窗口避免每步击穿前缀缓存；溢出重试失败不再静默吞错；工具输出截断改用 70%/30% 首尾保留并保护尾部媒体附件，且纠正截断提示工具名；修复压缩后会话记忆摘要注入与组合注入（`composite`）冷却追踪。
+- **工具闭环与 0.9.23 守卫加固**：文件成功修改后重置 Storm Breaker 中的旧 `Bash` 窗口避免误拦正常 TDD 闭环；修复 `Read` 将 `"BM"` 开头纯文本误判为 BMP 图片、`Glob` 误遍历 `node_modules`/`.git`、Windows 无限制模式漏掉 `python3` shim、`Edit` CRLF 行尾与失配诊断、以及截断 JSON 修复栈；加固 `PolishConvergenceGuard`、`media-budget` 同路径淘汰与 `PostWriteReview` 预算回收。
+- **LLM 协议与流式重试（`liumir`）**：修复 Anthropic 历史非法工具参数与 `redacted_thinking` 回放破坏会话、HTTP 529 及 OpenAI/Anthropic 流中 SSE 错误漏重试、未知索引 `ToolCallPart` 串扰、跨供应商思考签名污染、`openai-legacy` 思考关闭与 `o1/o3/o4/gpt-5` `max_completion_tokens` 适配，以及 `GoogleGenAI` `AbortSignal` 监听器泄漏。
+- **长期记忆正确性与并发（`memory`）**：补齐 `MemoryConsolidateApply` 的 `kind` Schema 以打通 `/dream` 完整闭环；合并前预校验数据库活记录防止幻觉计划写入幽灵记忆；去重聚类改用无时间偏置的纯对称 Jaccard 并修复最新记忆自相矛盾清空问题；新增多词 FTS5 宽松召回、`list()` 超 200 条分页、向量融合零/负余弦防倒挂、`BEGIN IMMEDIATE` 原子事务以及 Windows 并发旧库迁移清理重试。
+
+## 0.9.23
+
+大幅优化交付收敛效率，解决「初版交付快，但后续陷入多轮细微打磨、单步等待越来越慢」的问题。
+
+- **交付收敛守卫（`PolishConvergenceGuard`）**：新增非阻塞的轮内收敛提醒，检测「验证通过后反复微调同一文件」与「写完交付物后多轮截图—修补循环」（兼容通过脚本打补丁的场景），并在连续单次 `Edit` / 串行 `ReadMediaFile` 时提示合批为 `MultiEdit` 与并发读图；遇到真实测试失败或纯读图分析时不误报。
+- **工具截图预算与同路径淘汰（`media-budget`）**：工具结果默认保留上限由 6 张收紧为 3 张，并按 `<image path="...">` 自动淘汰已被重读覆盖的旧截图（不占有效名额），避免多份全分辨率 PNG 持续推高 TTFT 与反复击穿前缀缓存。
+- **写后审核、轮末审查与目标验收去噪**：`PostWriteReview` 的非阻断建议明确改为仅在最终回复简述、不再诱发新一轮编辑/验证循环；收窄未启用 `enableVisualAudit` 时的限制表述以避免误伤模型自建的浏览器截图验证；同步约束 `SpecCritic` 与 `GoalGrader` 不为细微外观润色触发续跑或打回。
+- **系统提示词收敛纪律**：明确区分阻断性缺陷与边际润色，限制初版后集中修补在 1–2 轮内收口，鼓励同文件修改合批与轻量验证。
+
 ## 0.9.22
 
 合并完整恢复 **0.9.20 的全部桌面界面与稳定性改动**（0.9.21 因基于 0.9.19 分支构建而意外丢失），并完整保留 **0.9.21 的 Agent harness 与工具调度优化**。

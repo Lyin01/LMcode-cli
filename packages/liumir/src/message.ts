@@ -8,7 +8,11 @@ export interface TextPart {
 export interface ThinkPart {
   type: 'think';
   think: string;
-  encrypted?: string; // Provider-specific reasoning signature
+  encrypted?: string; // Provider-specific reasoning signature / encrypted content
+  /** True when the block is an opaque redacted thinking payload (e.g. Anthropic `redacted_thinking`). */
+  redacted?: boolean;
+  /** Origin provider tag for encrypted reasoning replay safety across provider switches. */
+  provider?: string;
 }
 
 export interface ImageURLPart {
@@ -147,18 +151,35 @@ export function mergeInPlace(target: StreamedMessagePart, source: StreamedMessag
 
   // ThinkPart + ThinkPart
   if (target.type === 'think' && source.type === 'think') {
-    if (target.encrypted !== undefined) {
+    if (
+      target.encrypted !== undefined ||
+      target.redacted === true ||
+      source.redacted === true ||
+      (target.provider !== undefined &&
+        source.provider !== undefined &&
+        target.provider !== source.provider)
+    ) {
       return false;
     }
     target.think += source.think;
     if (source.encrypted !== undefined) {
       target.encrypted = source.encrypted;
     }
+    if (source.provider !== undefined) {
+      target.provider = source.provider;
+    }
     return true;
   }
 
   // ToolCall + ToolCallPart
   if (target.type === 'function' && source.type === 'tool_call_part') {
+    if (
+      target._streamIndex !== undefined &&
+      source.index !== undefined &&
+      target._streamIndex !== source.index
+    ) {
+      return false;
+    }
     if (source.argumentsPart !== null) {
       target.arguments =
         target.arguments === null

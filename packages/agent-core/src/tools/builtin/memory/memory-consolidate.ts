@@ -23,6 +23,7 @@ const MemoryMemoSummarySchema = z.object({
   recordedAt: z.number(),
   projectDir: z.string(),
   tags: z.array(z.string()).optional(),
+  kind: z.enum(['task', 'preference', 'pending']).optional(),
 });
 
 const DuplicateGroupSchema = z.object({

@@ -953,6 +953,36 @@ describe('ToolCallDeduplicator', () => {
         ),
       ).toBeNull();
     });
+
+    it('allows repeated identical Bash verification commands when file edits occur between runs', async () => {
+      const dedup = new ToolCallDeduplicator('/workspace', 'posix');
+      const testCmd = { command: 'npm test' };
+
+      for (let round = 1; round <= 4; round += 1) {
+        dedup.beginStep();
+        const editArgs = { path: 'src/app.ts', old_string: `v${String(round)}`, new_string: `v${String(round + 1)}` };
+        await runOriginal(dedup, `edit-${String(round)}`, 'Edit', editArgs, okResult('edited'));
+        dedup.endStep();
+
+        dedup.beginStep();
+        const blocked = dedup.checkSameStep(`test-${String(round)}`, 'Bash', testCmd);
+        expect(blocked).toBeNull();
+        await dedup.finalizeResult(`test-${String(round)}`, 'Bash', testCmd, okResult('PASS'));
+        dedup.endStep();
+      }
+
+      // Without intervening file edits, repeating the exact same Bash command 3 times still triggers Storm Breaker.
+      dedup.beginStep();
+      await runOriginal(dedup, 'loop-2', 'Bash', testCmd, errResult('FAIL'));
+      dedup.endStep();
+
+      dedup.beginStep();
+      const thirdSameBash = dedup.checkSameStep('loop-3', 'Bash', testCmd);
+      expect(thirdSameBash).toMatchObject({
+        isError: true,
+        output: expect.stringContaining('Storm Breaker:'),
+      });
+    });
   });
 
   describe('beginStep cleanup', () => {
