@@ -1,6 +1,7 @@
 import type { Agent } from '../..';
 import type { PermissionPolicy, PermissionPolicyContext, PermissionPolicyResult } from '../types';
 import { writeFileAccesses } from './file-access-ask';
+import { isSamePlanFilePath } from './plan-mode-guard-deny';
 
 export class PlanModeToolApprovePermissionPolicy implements PermissionPolicy {
   readonly name = 'plan-mode-tool-approve';
@@ -18,7 +19,7 @@ export class PlanModeToolApprovePermissionPolicy implements PermissionPolicy {
     if (
       (toolName === 'Write' || toolName === 'Edit') &&
       this.agent.planMode.isActive &&
-      writesOnlyPlanFile(context, this.agent.planMode.planFilePath)
+      writesOnlyPlanFile(this.agent, context, this.agent.planMode.planFilePath)
     ) {
       return {
         kind: 'approve',
@@ -45,10 +46,17 @@ export class PlanModeToolApprovePermissionPolicy implements PermissionPolicy {
 }
 
 function writesOnlyPlanFile(
+  agent: Agent,
   context: PermissionPolicyContext,
   planFilePath: string | null,
 ): boolean {
   if (planFilePath === null) return false;
   const writeAccesses = writeFileAccesses(context);
-  return writeAccesses.every((access) => access.path === planFilePath);
+  const pathClass =
+    typeof agent.jian?.pathClass === 'function'
+      ? agent.jian.pathClass()
+      : process.platform === 'win32'
+        ? 'win32'
+        : 'posix';
+  return writeAccesses.every((access) => isSamePlanFilePath(access.path, planFilePath, pathClass));
 }

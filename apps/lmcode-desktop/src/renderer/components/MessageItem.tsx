@@ -179,6 +179,47 @@ interface MessageItemProps {
   onRegenerate?: () => void
 }
 
+interface MarkdownSegmentProps {
+  readonly text: string
+  readonly workDir?: string
+  readonly streamingTail: boolean
+}
+
+// Memoized per text segment so earlier completed prose blocks inside a
+// multi-step streaming turn never re-run react-markdown + rehype-highlight on
+// every 16ms delta to the tail segment.
+const MarkdownSegment = memo(function MarkdownSegment({
+  text,
+  workDir,
+  streamingTail,
+}: MarkdownSegmentProps) {
+  if (streamingTail) {
+    // Streaming: render plain text + cursor instead of re-parsing the
+    // whole growing markdown on every delta (O(n²) otherwise). The
+    // final markdown render happens once when the turn ends.
+    return (
+      <div className="lm-streaming-text whitespace-pre-wrap">
+        {text}
+        <span className="lm-cursor-blink ml-0.5 inline-block text-[var(--lm-accent-text)]">▍</span>
+      </div>
+    )
+  }
+  return (
+    <OpenTargetBaseDirContext.Provider value={workDir}>
+      <div data-ui="assistant-body" className="lm-markdown">
+        <Markdown
+          remarkPlugins={REMARK_PLUGINS}
+          rehypePlugins={REHYPE_PLUGINS}
+          urlTransform={markdownUrlTransform}
+          components={MARKDOWN_COMPONENTS}
+        >
+          {text}
+        </Markdown>
+      </div>
+    </OpenTargetBaseDirContext.Provider>
+  )
+})
+
 // memoized: during streaming only the last assistant message gets a new object
 // identity (see patchLastAssistant), so historical items bail out of the
 // expensive markdown + highlight.js re-render.
@@ -190,6 +231,10 @@ export const MessageItem = memo(function MessageItem({
 }: MessageItemProps) {
   const { role } = message
   const [copied, setCopied] = useState(false)
+  const toolCallsById = useMemo(
+    () => new Map((message.toolCalls ?? []).map((call) => [call.id, call])),
+    [message.toolCalls],
+  )
 
   const handleCopyMessage = useCallback(async () => {
     const ok = await copyText(message.content ?? '')
@@ -247,34 +292,6 @@ export const MessageItem = memo(function MessageItem({
   const showActions = !isStreaming && (onRegenerate !== undefined || message.content)
   const segments = message.segments
   const hasSegments = segments !== undefined && segments.length > 0
-  const toolCallsById = useMemo(
-    () => new Map((message.toolCalls ?? []).map((call) => [call.id, call])),
-    [message.toolCalls],
-  )
-
-  const renderMarkdownBlock = (text: string, streamingTail: boolean) =>
-    streamingTail ? (
-      // Streaming: render plain text + cursor instead of re-parsing the
-      // whole growing markdown on every delta (O(n²) otherwise). The
-      // final markdown render happens once when the turn ends.
-      <div className="lm-streaming-text whitespace-pre-wrap">
-        {text}
-        <span className="lm-cursor-blink ml-0.5 inline-block text-[var(--lm-accent-text)]">▍</span>
-      </div>
-    ) : (
-      <OpenTargetBaseDirContext.Provider value={workDir}>
-        <div data-ui="assistant-body" className="lm-markdown">
-          <Markdown
-            remarkPlugins={REMARK_PLUGINS}
-            rehypePlugins={REHYPE_PLUGINS}
-            urlTransform={markdownUrlTransform}
-            components={MARKDOWN_COMPONENTS}
-          >
-            {text}
-          </Markdown>
-        </div>
-      </OpenTargetBaseDirContext.Provider>
-    )
 
   return (
     <div data-ui="message" className="group animate-fade-in">
@@ -296,7 +313,11 @@ export const MessageItem = memo(function MessageItem({
               }
               return (
                 <div key={segment.id}>
-                  {renderMarkdownBlock(segment.text, isStreaming && isTail)}
+                  <MarkdownSegment
+                    text={segment.text}
+                    workDir={workDir}
+                    streamingTail={isStreaming && isTail}
+                  />
                 </div>
               )
             })}
@@ -314,7 +335,11 @@ export const MessageItem = memo(function MessageItem({
             )}
 
             {message.content ? (
-              renderMarkdownBlock(message.content, isStreaming)
+              <MarkdownSegment
+                text={message.content}
+                workDir={workDir}
+                streamingTail={isStreaming}
+              />
             ) : message.thinkingState === 'streaming' && !message.thinking ? (
               <div className="flex items-center gap-1.5 py-1 text-[12.5px] font-medium text-[var(--lm-text-muted)]">
                 <span className="h-1.5 w-1.5 rounded-full bg-[var(--lm-accent)] animate-ping" />

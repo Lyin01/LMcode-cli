@@ -91,8 +91,9 @@ export class BackgroundManager extends BackgroundProcessManager {
   }
 
   private async notifyBackgroundTask(info: BackgroundTaskInfo): Promise<void> {
+    if (this.agent.isClosing) return;
     const context = await this.buildBackgroundTaskNotificationContext(info);
-    if (context === undefined) return;
+    if (context === undefined || this.agent.isClosing) return;
     this.agent.turn.steer(context.content, context.origin);
     this.fireNotificationHook(context.notification);
   }

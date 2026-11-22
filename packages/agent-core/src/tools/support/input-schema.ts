@@ -28,6 +28,9 @@ export function toInputJsonSchema(schema: z.ZodType): Record<string, unknown> {
     target: 'draft-7',
     io: 'input',
   });
+  // Runtime AJV defaults to draft-07 when `$schema` is absent; omitting the
+  // boilerplate URI saves ~52 bytes × N tools on every single LLM step.
+  delete (jsonSchema as Record<string, unknown>)['$schema'];
   closeObjectNodes(jsonSchema);
   return jsonSchema;
 }

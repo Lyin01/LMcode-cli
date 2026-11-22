@@ -8,6 +8,7 @@ import type {
 import type { MemoryMemoStore } from '@lmcode/memory'
 import type { Event } from '@lmcode-cli/lmcode-sdk'
 import { restoreRedactedConfigPatch, sanitizeConfigForRenderer } from '../config-security.js'
+import { createMainEventBatcher, type MainEventBatcher } from '../ipc/main-event-batcher.js'
 import { isPermissionMode } from '../../shared/permission-mode.js'
 import {
   assertRemoteSafeConfigPatch,
@@ -88,6 +89,32 @@ function isCachedSessionLive(session: Session): boolean {
   return !session.isClosed
 }
 
+const SUBAGENT_DROPPED_EVENT_TYPES: ReadonlySet<Event['type']> = new Set([
+  'turn.started',
+  'turn.ended',
+  'turn.step.started',
+  'turn.step.completed',
+  'turn.step.retrying',
+  'turn.step.interrupted',
+  'assistant.delta',
+  'thinking.delta',
+  'hook.result',
+  'tool.call.started',
+  'tool.call.delta',
+  'tool.result',
+  'tool.progress',
+  'error',
+  'warning',
+])
+
+function isNonMainTranscriptEvent(event: Event): boolean {
+  return (
+    event.agentId !== undefined &&
+    event.agentId !== 'main' &&
+    SUBAGENT_DROPPED_EVENT_TYPES.has(event.type)
+  )
+}
+
 /**
  * Bridges remote client requests to the SDK. Owns:
  *
@@ -106,6 +133,8 @@ export class RemoteBridge implements InteractionSurface {
   private readonly connections = new Set<RemoteConnection>()
   private readonly activeSessions = new Map<string, ActiveSessionEntry>()
   private readonly resumingSessions = new Map<string, Promise<ActiveSessionEntry>>()
+  private readonly tearingDownSessions = new Set<string>()
+  private readonly eventBatcher: MainEventBatcher
   private readonly memoryStore: MemoryMemoStore
   private closing = false
 
@@ -118,6 +147,9 @@ export class RemoteBridge implements InteractionSurface {
     private readonly releaseHostSession?: (sessionId: string) => Promise<void>,
   ) {
     this.memoryStore = memoryStore
+    this.eventBatcher = createMainEventBatcher((sessionId, event) => {
+      this.broadcast({ type: 'event', sessionId, event })
+    })
     hub.attachSurface(this)
   }
 
@@ -175,7 +207,8 @@ export class RemoteBridge implements InteractionSurface {
   // ── Event forwarding ───────────────────────────────────────────────
 
   private broadcastEvent(sessionId: string, event: Event): void {
-    this.broadcast({ type: 'event', sessionId, event })
+    if (this.closing || isNonMainTranscriptEvent(event)) return
+    this.eventBatcher.push(sessionId, event)
   }
 
   private broadcast(message: RemoteServerMessage): boolean {
@@ -194,6 +227,9 @@ export class RemoteBridge implements InteractionSurface {
    */
   async ensureSession(sessionId: string): Promise<Session> {
     if (this.closing) throw new Error('Remote bridge is closed')
+    if (this.tearingDownSessions.has(sessionId)) {
+      throw new Error(`Session "${sessionId}" is closing`)
+    }
     const existing = this.takeLiveEntry(sessionId)
     if (existing !== undefined) {
       this.hub.bindSession(existing.session)
@@ -206,6 +242,9 @@ export class RemoteBridge implements InteractionSurface {
     const pending = (async (): Promise<ActiveSessionEntry> => {
       const session = await this.harness.resumeSession({ id: sessionId })
       if (this.closing) throw new Error('Remote bridge is closed')
+      if (this.tearingDownSessions.has(sessionId)) {
+        throw new Error(`Session "${sessionId}" is closing`)
+      }
       return this.attachSession(session)
     })()
     this.resumingSessions.set(sessionId, pending)
@@ -241,6 +280,7 @@ export class RemoteBridge implements InteractionSurface {
   }
 
   dropSession(sessionId: string): void {
+    this.eventBatcher.flushSession(sessionId)
     const entry = this.activeSessions.get(sessionId)
     if (entry !== undefined) {
       entry.unsubscribeEvent()
@@ -250,11 +290,16 @@ export class RemoteBridge implements InteractionSurface {
   }
 
   async closeSession(sessionId: string): Promise<void> {
-    const inflight = this.resumingSessions.get(sessionId)
-    if (inflight !== undefined) await inflight.catch(() => undefined)
-    if (this.releaseHostSession !== undefined) await this.releaseHostSession(sessionId)
-    this.dropSession(sessionId)
-    await this.harness.closeSession(sessionId)
+    this.tearingDownSessions.add(sessionId)
+    try {
+      const inflight = this.resumingSessions.get(sessionId)
+      if (inflight !== undefined) await inflight.catch(() => undefined)
+      if (this.releaseHostSession !== undefined) await this.releaseHostSession(sessionId)
+      this.dropSession(sessionId)
+      await this.harness.closeSession(sessionId)
+    } finally {
+      this.tearingDownSessions.delete(sessionId)
+    }
   }
 
   // ── Method dispatch ────────────────────────────────────────────────
@@ -487,6 +532,7 @@ export class RemoteBridge implements InteractionSurface {
 
   async close(): Promise<void> {
     this.closing = true
+    this.eventBatcher.dispose()
     this.hub.detachSurface(this.name)
     this.connections.clear()
     for (const pending of this.resumingSessions.values()) {
@@ -579,11 +625,16 @@ export class RemoteBridge implements InteractionSurface {
   }
 
   private async deleteSession(id: string): Promise<void> {
-    const inflight = this.resumingSessions.get(id)
-    if (inflight !== undefined) await inflight.catch(() => undefined)
-    if (this.releaseHostSession !== undefined) await this.releaseHostSession(id)
-    this.dropSession(id)
-    await this.harness.deleteSession(id)
+    this.tearingDownSessions.add(id)
+    try {
+      const inflight = this.resumingSessions.get(id)
+      if (inflight !== undefined) await inflight.catch(() => undefined)
+      if (this.releaseHostSession !== undefined) await this.releaseHostSession(id)
+      this.dropSession(id)
+      await this.harness.deleteSession(id)
+    } finally {
+      this.tearingDownSessions.delete(id)
+    }
   }
 
   private rejectAttachments(params: Record<string, unknown>, method: string): void {

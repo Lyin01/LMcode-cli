@@ -44,7 +44,14 @@ function ApprovalDialogContent({ pendingApproval }: ApprovalDialogContentProps) 
         completePendingInteraction(pendingApproval.requestId)
       } catch (err) {
         console.error('Failed to respond approval:', err)
-        setResponseError('无法提交审批结果，请重试。')
+        const message = err instanceof Error ? err.message : String(err)
+        // If main already settled/expired this request, or the user explicitly
+        // dismissed/cancelled, close the modal instead of deadlocking the UI.
+        if (response.decision === 'cancelled' || message.includes('is no longer pending')) {
+          completePendingInteraction(pendingApproval.requestId)
+        } else {
+          setResponseError('无法提交审批结果，请重试。')
+        }
       } finally {
         respondingRef.current = false
         setResponding(false)

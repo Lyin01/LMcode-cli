@@ -182,7 +182,7 @@ export interface RemoteController {
   setPort(port: number): Promise<RemoteState>
   regenerateToken(): Promise<RemoteState>
   dropSession(sessionId: string): void
-  setHostReleaseSession(handler: (sessionId: string) => Promise<void>): void
+  setHostReleaseSession(handler: ((sessionId: string) => Promise<void>) | undefined): void
 }
 
 /**
@@ -250,8 +250,14 @@ export function registerAllHandlers(
       }
     },
     sendQuestion: (payload) => {
-      if (mainWindow.isDestroyed()) return false
+      if (closing || mainWindow.isDestroyed()) return false
       try {
+        const firstQuestion = payload.request.questions[0]?.question
+        sendNotification(
+          'LMCODE - 需要你的回答',
+          firstQuestion ? `请回答：${firstQuestion}` : '当前会话需要你的输入',
+          mainWindow,
+        )
         mainWindow.webContents.send('lmcode:questionRequest', payload)
         return true
       } catch {
@@ -309,6 +315,27 @@ export function registerAllHandlers(
     }
   })
 
+  const SUBAGENT_DROPPED_TRANSCRIPT_EVENTS: ReadonlySet<Event['type']> = new Set([
+    'turn.started',
+    'turn.ended',
+    'turn.step.started',
+    'turn.step.completed',
+    'turn.step.retrying',
+    'turn.step.interrupted',
+    'assistant.delta',
+    'thinking.delta',
+    'hook.result',
+    'tool.call.started',
+    'tool.call.delta',
+    'tool.result',
+    'tool.progress',
+    'error',
+    'warning',
+  ])
+
+  const isMainAgentEvent = (event: Event): boolean =>
+    event.agentId === undefined || event.agentId === 'main'
+
   /** Set up event forwarding and reverse-RPC handlers for one live session. */
   function setupSessionListeners(session: Session): void {
     if (closing) throw new Error('Desktop IPC registration is closed')
@@ -323,16 +350,27 @@ export function registerAllHandlers(
     }
 
     const unsubscribeEvent = session.onEvent((event: Event) => {
+      const mainAgent = isMainAgentEvent(event)
       const seen = activeSessions.get(session.id)
       if (seen !== undefined) {
         // Any event — a streamed reply, a tool update, a turn boundary —
-        // counts as activity for idle-session reclamation.
+        // counts as activity for idle-session reclamation. Only main-agent
+        // turn boundaries govern `turnActive`, so a finishing sub-agent never
+        // exposes an active main turn to idle reclamation.
         seen.lastActivityAt = Date.now()
-        if (event.type === 'turn.started') seen.turnActive = true
-        else if (event.type === 'turn.ended') seen.turnActive = false
+        if (mainAgent) {
+          if (event.type === 'turn.started') seen.turnActive = true
+          else if (event.type === 'turn.ended') seen.turnActive = false
+        }
         // The context moved, so the snapshot handed out earlier is stale.
         seen.historyCache = undefined
         seen.historyRevision += 1
+      }
+      // Drop sub-agent transcript-class traffic before the IPC batcher so it
+      // neither flushes pending main-agent deltas synchronously nor crosses
+      // IPC only to be discarded by the renderer store.
+      if (!mainAgent && SUBAGENT_DROPPED_TRANSCRIPT_EVENTS.has(event.type)) {
+        return
       }
       if (!closing && !mainWindow.isDestroyed()) {
         sessionEventBatcher.push(session.id, event)
@@ -813,7 +851,16 @@ export function registerAllHandlers(
     'lmcode:undoHistory',
     async (_event, sessionId: string, count: number): Promise<void> => {
       const entry = await ensureActiveSession(sessionId)
-      await entry.session.undoHistory(count)
+      entry.historyRevision += 1
+      entry.historyCache = undefined
+      entry.historyRequest = undefined
+      try {
+        await entry.session.undoHistory(count)
+      } finally {
+        entry.historyRevision += 1
+        entry.historyCache = undefined
+        entry.historyRequest = undefined
+      }
     },
     undoHistoryArgsSchema,
   )
@@ -1572,12 +1619,25 @@ export function registerAllHandlers(
       }
     }
 
-    await scheduledSessionsActivation
+    // Perform synchronous listener, IPC, and surface teardown immediately so a
+    // slow startup scheduled-session activation cannot starve terminal cleanup.
     runStep(() => sessionReaper.stop())
-    runStep(() => mainWindow.webContents.removeListener('did-start-navigation', handleNavigation))
-    runStep(() => mainWindow.webContents.removeListener('did-finish-load', handleRendererFinishedLoad))
-    runStep(() => mainWindow.webContents.removeListener('render-process-gone', handleRenderProcessGone))
-    runStep(() => mainWindow.removeListener('closed', handleWindowClosed))
+    runStep(() => {
+      const windowAlive =
+        typeof mainWindow.isDestroyed === 'function' ? !mainWindow.isDestroyed() : true
+      if (windowAlive) {
+        const webContentsAlive =
+          typeof mainWindow.webContents.isDestroyed === 'function'
+            ? !mainWindow.webContents.isDestroyed()
+            : true
+        if (webContentsAlive) {
+          mainWindow.webContents.removeListener('did-start-navigation', handleNavigation)
+          mainWindow.webContents.removeListener('did-finish-load', handleRendererFinishedLoad)
+          mainWindow.webContents.removeListener('render-process-gone', handleRenderProcessGone)
+        }
+        mainWindow.removeListener('closed', handleWindowClosed)
+      }
+    })
 
     for (const channel of invokeChannels) runStep(() => ipcMain.removeHandler(channel))
     for (const { channel, listener } of eventListeners) {
@@ -1587,20 +1647,31 @@ export function registerAllHandlers(
     runStep(cancelAllPendingInteractions)
     runStep(() => sessionEventBatcher.dispose())
     runStep(() => hub.detachSurface('renderer'))
+    runStep(() => remote?.setHostReleaseSession(undefined))
     for (const entry of activeSessions.values()) {
       runStep(entry.unsubscribeEvent)
     }
     activeSessions.clear()
-    try {
-      await terminalManager.close()
-    } catch (error) {
-      errors.push(error)
+
+    const asyncTasks: Promise<void>[] = [
+      scheduledSessionsActivation.catch(() => undefined),
+      terminalManager.close(),
+    ]
+    if (ownsMemoryStore) {
+      asyncTasks.push(memoryStoreInstance.close())
     }
-    try {
-      if (ownsMemoryStore) await memoryStoreInstance.close()
-    } catch (error) {
-      errors.push(error)
+    const results = await Promise.allSettled(asyncTasks)
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        errors.push(result.reason)
+      }
     }
+    // If scheduledSessionsActivation resumed anything right before `closing`
+    // settled, clean up any late-added subscriptions cleanly.
+    for (const entry of activeSessions.values()) {
+      runStep(entry.unsubscribeEvent)
+    }
+    activeSessions.clear()
 
     if (errors.length > 0) {
       throw new AggregateError(errors, 'Failed to close desktop IPC resources')

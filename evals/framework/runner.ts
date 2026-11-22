@@ -85,6 +85,30 @@ function sumUsage(usage: SessionUsage | undefined): RunTokens | undefined {
   };
 }
 
+function extractOutputFirstLine(output: unknown): string {
+  let raw = '';
+  if (typeof output === 'string') {
+    raw = output;
+  } else if (Array.isArray(output)) {
+    for (const part of output) {
+      if (
+        typeof part === 'object' &&
+        part !== null &&
+        'text' in part &&
+        typeof (part as { text?: unknown }).text === 'string'
+      ) {
+        raw = (part as { text: string }).text;
+        break;
+      }
+    }
+  }
+  const line = raw
+    .split(/\r?\n/u)
+    .map((s) => s.trim())
+    .find((s) => s.length > 0);
+  return (line ?? '(empty error)').slice(0, 140);
+}
+
 function outputContainsStormBreaker(output: unknown): boolean {
   if (typeof output === 'string') return output.includes('Storm Breaker');
   if (Array.isArray(output)) {
@@ -144,6 +168,8 @@ export async function runTask(options: RunTaskOptions): Promise<RunResult> {
   let retries = 0;
   let stormBreakerBlocks = 0;
   const toolCounts: Record<string, number> = {};
+  const toolNamesByCallId = new Map<string, string>();
+  const toolErrorSamples: string[] = [];
   const snapshotTelemetry = (): RunTelemetry => ({
     steps,
     toolCalls,
@@ -151,6 +177,7 @@ export async function runTask(options: RunTaskOptions): Promise<RunResult> {
     retries,
     stormBreakerBlocks,
     toolCounts: { ...toolCounts },
+    toolErrorSamples: toolErrorSamples.length > 0 ? [...toolErrorSamples] : undefined,
   });
   try {
     await task.setup(workDir);
@@ -162,7 +189,9 @@ export async function runTask(options: RunTaskOptions): Promise<RunResult> {
       enableSpecCritic: true,
       anchoredBootstrap: { enabled: false },
       defaultPlanMode: false,
-      defaultFileSandbox: 'workspace-write',
+      // Evals run in isolated temp workdirs and require `Bash` to run test/check
+      // commands; `workspace-write` now strictly denies unrestricted `Bash`.
+      defaultFileSandbox: 'full-access',
       loopControl: {
         maxStepsPerTurn: 80,
         maxRetriesPerStep: 2,
@@ -187,10 +216,15 @@ export async function runTask(options: RunTaskOptions): Promise<RunResult> {
       } else if (event.type === 'tool.call.started') {
         toolCalls += 1;
         toolCounts[event.name] = (toolCounts[event.name] ?? 0) + 1;
+        toolNamesByCallId.set(event.toolCallId, event.name);
       } else if (event.type === 'tool.result' && event.isError === true) {
         toolErrors += 1;
         if (outputContainsStormBreaker(event.output)) {
           stormBreakerBlocks += 1;
+        }
+        if (toolErrorSamples.length < 5) {
+          const name = toolNamesByCallId.get(event.toolCallId) ?? 'unknown';
+          toolErrorSamples.push(`${name}: ${extractOutputFirstLine(event.output)}`);
         }
       }
     });

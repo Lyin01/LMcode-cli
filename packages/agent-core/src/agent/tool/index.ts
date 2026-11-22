@@ -517,14 +517,39 @@ export class ToolManager {
 
   get loopTools(): readonly ExecutableTool[] {
     const mcpNames = [...this.mcpTools.keys()].filter((name) => this.isMcpToolEnabled(name));
-    // Mutation goal tools are only offered to the model while a goal exists.
-    const hideGoalMutationTools = this.agent.goal.getGoal().goal === null;
+    // Mode- and state-gated tools are only offered when usable in the current
+    // session state, keeping the per-step tool-definition token floor lean and
+    // prefix-cache-stable during ordinary turns.
+    const hideGoalTools = this.agent.goal?.getGoal().goal === null;
+    const hideExitPlanMode = this.agent.planMode?.isActive === false;
+    const hideWolfPack = this.agent.wolfpackMode?.isActive === false;
+    const hideCronInspect = (this.agent.cron?.store.list().length ?? 0) === 0;
+    const hideBackgroundInspect = this.agent.background?.list(false).length === 0;
+    const hideAskUserQuestion = this.agent.permission?.mode === 'auto';
     return uniq([...this.enabledTools, ...mcpNames])
       .toSorted((a, b) => a.localeCompare(b))
-      .filter(
-        (name) =>
-          !(hideGoalMutationTools && (name === 'SetGoalBudget' || name === 'UpdateGoal' || name === 'WriteGoalNote')),
-      )
+      .filter((name) => {
+        if (
+          hideGoalTools &&
+          (name === 'GetGoal' ||
+            name === 'SetGoalBudget' ||
+            name === 'UpdateGoal' ||
+            name === 'WriteGoalNote')
+        ) {
+          return false;
+        }
+        if (hideExitPlanMode && name === 'ExitPlanMode') return false;
+        if (hideWolfPack && name === 'WolfPack') return false;
+        if (hideCronInspect && (name === 'CronList' || name === 'CronDelete')) return false;
+        if (
+          hideBackgroundInspect &&
+          (name === 'TaskList' || name === 'TaskOutput' || name === 'TaskStop')
+        ) {
+          return false;
+        }
+        if (hideAskUserQuestion && name === 'AskUserQuestion') return false;
+        return true;
+      })
       .map(
         (name) =>
           this.userTools.get(name) ??

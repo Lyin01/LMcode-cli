@@ -220,7 +220,10 @@ function normalizeBuiltinToolArgs(toolName: string, rawArgs: unknown): unknown {
     toolName === 'Write' ||
     toolName === 'Edit' ||
     toolName === 'MultiEdit' ||
-    toolName === 'ReadMediaFile'
+    toolName === 'ReadMediaFile' ||
+    toolName === 'Grep' ||
+    toolName === 'Glob' ||
+    toolName === 'LSP'
   ) {
     if (rawArgs['path'] === undefined && typeof rawArgs['file_path'] === 'string') {
       const out: Record<string, unknown> = { ...rawArgs, path: rawArgs['file_path'] };
@@ -532,7 +535,18 @@ async function prepareToolCall(
     return settleSynthetic(effectiveArgs, execution, displayFields);
   }
 
-  const authorization = await runAuthorizeToolExecutionHook(step, call, effectiveArgs, execution);
+  // Normalize omitted `accesses` to `ToolAccesses.all()` BEFORE running
+  // authorization hooks so policies such as FileSandboxPermissionPolicy see
+  // unrestricted tools (Bash, MCP, user tools) accurately instead of skipping them.
+  const normalizedExecution: RunnableToolExecution =
+    execution.accesses !== undefined ? execution : { ...execution, accesses: ToolAccesses.all() };
+
+  const authorization = await runAuthorizeToolExecutionHook(
+    step,
+    call,
+    effectiveArgs,
+    normalizedExecution,
+  );
   if (step.signal.aborted) return settleAborted();
 
   if (authorization?.block === true) {
@@ -551,8 +565,9 @@ async function prepareToolCall(
   await dispatchToolCall(step, call, effectiveArgs, displayFields);
   return {
     task: {
-      accesses: execution.accesses ?? ToolAccesses.all(),
-      start: () => runRunnableToolCall(step, call, effectiveArgs, executionMetadata, execution),
+      accesses: normalizedExecution.accesses ?? ToolAccesses.all(),
+      start: () =>
+        runRunnableToolCall(step, call, effectiveArgs, executionMetadata, normalizedExecution),
     },
   };
 }

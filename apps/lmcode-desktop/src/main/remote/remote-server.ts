@@ -54,6 +54,8 @@ export interface RemoteServerOptions {
    * plain HTTP requests so scanning the pairing QR opens a working client.
    */
   readonly webRoot: string
+  /** Invoked whenever an authenticated client connects or disconnects. */
+  readonly onClientsChanged?: (() => void) | undefined
   readonly logger?: Logger | undefined
 }
 
@@ -147,19 +149,26 @@ export class RemoteServer {
         }
         this.handleMessage(socket, data, {
           isAuthenticated: () => authenticated,
-          markAuthenticated: (): void => {
-            if (socket.readyState !== WebSocket.OPEN || !this.sockets.has(socket)) return
+          markAuthenticated: (): boolean => {
+            if (socket.readyState !== WebSocket.OPEN || !this.sockets.has(socket)) return false
             if (this.connections.size >= MAX_CLIENTS) {
               // Pending sockets are admitted below the cap; refuse the ones
               // that would push the authenticated set over it.
               socket.close(1013, 'server busy')
-              return
+              return false
             }
             authenticated = true
+            const timer = this.authTimers.get(socket)
+            if (timer !== undefined) {
+              clearTimeout(timer)
+              this.authTimers.delete(socket)
+            }
             if (!this.connections.has(socket)) {
               this.connections.set(socket, connection)
               this.options.bridge.attachConnection(connection)
+              this.options.onClientsChanged?.()
             }
+            return true
           },
         })
       })
@@ -185,6 +194,7 @@ export class RemoteServer {
         if (active !== undefined) {
           this.connections.delete(socket)
           this.options.bridge.detachConnection(active)
+          this.options.onClientsChanged?.()
         }
         this.options.logger?.info('remote client disconnected', {
           clientCount: this.sockets.size,
@@ -287,9 +297,13 @@ export class RemoteServer {
     for (const timer of this.authTimers.values()) clearTimeout(timer)
     this.authTimers.clear()
     this.socketIps.clear()
+    const hadConnections = this.connections.size > 0
     for (const [socket, connection] of this.connections) {
       this.options.bridge.detachConnection(connection)
       this.connections.delete(socket)
+    }
+    if (hadConnections) {
+      this.options.onClientsChanged?.()
     }
     for (const socket of this.sockets) {
       if (terminate) {
@@ -372,7 +386,7 @@ export class RemoteServer {
     data: Buffer | ArrayBuffer | Buffer[],
     state: {
       readonly isAuthenticated: () => boolean
-      readonly markAuthenticated: () => void
+      readonly markAuthenticated: () => boolean
     },
   ): void {
     let parsed: unknown
@@ -398,11 +412,12 @@ export class RemoteServer {
         socket.close(4001, 'auth required')
         return
       }
-      this.authenticate(socket, message.token, this.socketIps.get(socket) ?? 'unknown')
-        .then((ok) => {
-          if (ok) state.markAuthenticated()
-        })
-        .catch(() => socket.close(4002, 'auth failed'))
+      this.authenticate(
+        socket,
+        message.token,
+        this.socketIps.get(socket) ?? 'unknown',
+        state.markAuthenticated,
+      )
       return
     }
 
@@ -448,17 +463,26 @@ export class RemoteServer {
     }
   }
 
-  private async authenticate(socket: WebSocket, token: string, ip: string): Promise<boolean> {
+  private authenticate(
+    socket: WebSocket,
+    token: string,
+    ip: string,
+    markAuthenticated: () => boolean,
+  ): void {
     if (this.isAuthRateLimited(ip)) {
       socket.close(4008, 'too many auth failures')
-      return false
+      return
     }
     if (token.length === 0 || !tokenMatches(token, this.options.getToken())) {
       this.recordFailedAuth(ip)
       socket.close(4001, 'invalid token')
-      return false
+      return
     }
-    return this.safeSend(socket, {
+    // Admit and register the connection synchronously BEFORE sending auth-ok so
+    // MAX_CLIENTS overflow never leaks RemoteState, clientCount includes this
+    // client, and pipelined frames immediately see authenticated === true.
+    if (!markAuthenticated()) return
+    this.safeSend(socket, {
       type: 'auth-ok',
       state: this.options.getState(),
     })
@@ -472,6 +496,20 @@ export class RemoteServer {
     else this.failedAuthTimesByIp.set(ip, next)
   }
 
+  private pruneStaleFailedAuthEntries(now: number): void {
+    if (this.failedAuthTimesByIp.size < 256) return
+    for (const [entryIp, times] of this.failedAuthTimesByIp) {
+      const next = times.filter((t) => now - t < FAILED_AUTH_WINDOW_MS)
+      if (next.length === 0) this.failedAuthTimesByIp.delete(entryIp)
+      else this.failedAuthTimesByIp.set(entryIp, next)
+    }
+    while (this.failedAuthTimesByIp.size >= 1024) {
+      const oldestKey = this.failedAuthTimesByIp.keys().next().value
+      if (oldestKey === undefined) break
+      this.failedAuthTimesByIp.delete(oldestKey)
+    }
+  }
+
   private isAuthRateLimited(ip: string): boolean {
     this.pruneFailedAuth(ip)
     return (this.failedAuthTimesByIp.get(ip)?.length ?? 0) >= FAILED_AUTH_LIMIT
@@ -479,6 +517,7 @@ export class RemoteServer {
 
   private recordFailedAuth(ip: string): void {
     const now = Date.now()
+    this.pruneStaleFailedAuthEntries(now)
     this.pruneFailedAuth(ip, now)
     const times = this.failedAuthTimesByIp.get(ip) ?? []
     times.push(now)

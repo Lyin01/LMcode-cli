@@ -72,7 +72,10 @@ export function assertRemoteSafeMcpConfig(config: Record<string, unknown>): void
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Remote MCP url must use http or https')
   }
-  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  const hostname = parsed.hostname
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/g, '')
+    .toLowerCase()
   if (
     BLOCKED_MCP_HOSTS.has(hostname) ||
     hostname === 'localhost' ||
@@ -90,8 +93,8 @@ function isBlockedMcpAddress(host: string): boolean {
     if (host === '::1' || host === '::' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) {
       return true
     }
-    const mapped = parseIpv4MappedIpv6(host)
-    return mapped !== null && isBlockedIpv4(mapped)
+    const embedded = parseEmbeddedIpv4InIpv6(host)
+    return embedded !== null && isBlockedIpv4(embedded)
   }
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
   if (v4 === null) return false
@@ -105,12 +108,15 @@ function isBlockedMcpAddress(host: string): boolean {
   return isBlockedIpv4(octets)
 }
 
-function parseIpv4MappedIpv6(host: string): readonly [number, number, number, number] | null {
-  const dotted = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/i.exec(host)
+function parseEmbeddedIpv4InIpv6(host: string): readonly [number, number, number, number] | null {
+  // Covers IPv4-mapped (::ffff:a.b.c.d / ::ffff:hi:lo), IPv4-translated
+  // (::ffff:0:a.b.c.d / ::ffff:0:hi:lo), and deprecated IPv4-compatible
+  // (::a.b.c.d / ::hi:lo, which WHATWG URL normalizes e.g. [::127.0.0.1] -> ::7f00:1).
+  const dotted = /^::(?:ffff:(?:0:)?)?(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/i.exec(host)
   if (dotted !== null) {
     return [Number(dotted[1]), Number(dotted[2]), Number(dotted[3]), Number(dotted[4])]
   }
-  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host)
+  const hex = /^::(?:ffff:(?:0:)?)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host)
   if (hex === null) return null
   const hi = Number.parseInt(hex[1]!, 16)
   const lo = Number.parseInt(hex[2]!, 16)

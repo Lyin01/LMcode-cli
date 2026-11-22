@@ -51,19 +51,32 @@ export class DuckDuckGoSearchProvider implements WebSearchProvider {
 
   async search(
     query: string,
-    options?: { limit?: number; includeContent?: boolean; toolCallId?: string },
+    options?: {
+      limit?: number;
+      includeContent?: boolean;
+      toolCallId?: string;
+      signal?: AbortSignal;
+    },
   ): Promise<WebSearchResult[]> {
     const limit = options?.limit ?? 5;
+    const signal = options?.signal;
 
     // 1. Try Instant Answer API first — always available, no auth, no CAPTCHA risk.
-    let results = await this.searchViaApi(query, limit);
+    let results = await this.searchViaApi(query, limit, signal);
 
     // 2. If the API returned nothing useful, try scraping the Lite HTML page.
-    if (results.length === 0) {
-      results = await this.searchViaLite(query, limit);
+    if (results.length === 0 && !signal?.aborted) {
+      results = await this.searchViaLite(query, limit, signal);
     }
 
     return results;
+  }
+
+  private buildRequestSignal(callerSignal?: AbortSignal): AbortSignal {
+    const timeoutSignal = AbortSignal.timeout(15_000);
+    return callerSignal !== undefined
+      ? AbortSignal.any([callerSignal, timeoutSignal])
+      : timeoutSignal;
   }
 
   // ── Instant Answer API ──────────────────────────────────────────────
@@ -75,11 +88,15 @@ export class DuckDuckGoSearchProvider implements WebSearchProvider {
    * RelatedTopics. Returns `[]` on any failure (network error, non-2xx,
    * parse failure) so callers can fall through to the next method.
    */
-  private async searchViaApi(query: string, limit: number): Promise<WebSearchResult[]> {
+  private async searchViaApi(
+    query: string,
+    limit: number,
+    callerSignal?: AbortSignal,
+  ): Promise<WebSearchResult[]> {
     const url = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`;
     let response: Response;
     try {
-      response = await this.fetchImpl(url);
+      response = await this.fetchImpl(url, { signal: this.buildRequestSignal(callerSignal) });
     } catch {
       return [];
     }
@@ -135,11 +152,15 @@ export class DuckDuckGoSearchProvider implements WebSearchProvider {
    * browsers. It may return a CAPTCHA page from datacenter IPs — in that
    * case we return `[]` so the caller can fall through.
    */
-  private async searchViaLite(query: string, limit: number): Promise<WebSearchResult[]> {
+  private async searchViaLite(
+    query: string,
+    limit: number,
+    callerSignal?: AbortSignal,
+  ): Promise<WebSearchResult[]> {
     const url = `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`;
     let response: Response;
     try {
-      response = await this.fetchImpl(url);
+      response = await this.fetchImpl(url, { signal: this.buildRequestSignal(callerSignal) });
     } catch {
       return [];
     }

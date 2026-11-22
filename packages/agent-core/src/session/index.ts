@@ -246,10 +246,11 @@ export class Session {
         Array.from(this.agents.values(), async (agent) => agent.cron?.stop()),
       );
 
-      // Cancel any in-flight turn so the session can be resumed or have its
-      // model switched without inheriting a stuck/partial tool exchange.
+      // Cancel any in-flight turn (and background in-process subagents) so the
+      // session cannot emit late zombie turns/events after close begins.
       const activeTurns: Promise<unknown>[] = [];
       for (const agent of this.agents.values()) {
+        agent.subagentHost?.cancelAll(undefined, { includeBackground: true });
         if (agent.turn.hasActiveTurn) {
           activeTurns.push(agent.turn.waitForCurrentTurn());
           agent.turn.cancel();

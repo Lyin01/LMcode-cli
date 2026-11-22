@@ -50,8 +50,12 @@ type ReadabilityDocument = ConstructorParameters<typeof Readability>[0];
 // linkedom's published types depend on DOM libs we don't load. Declare
 // the minimal surface we actually use so the rest of the file stays
 // type-safe without pulling lib.dom.d.ts into the host build.
+interface DomNodeLike {
+  textContent: string | null;
+  querySelectorAll?(selectors: string): Iterable<{ remove(): void }>;
+}
 interface DomElementLike {
-  querySelector(selectors: string): { textContent: string | null } | null;
+  querySelector(selectors: string): DomNodeLike | null;
   textContent: string | null;
 }
 interface DomParseResult {
@@ -200,7 +204,10 @@ export class LocalFetchURLProvider implements UrlFetcher {
     this.cache = options.cache ?? new FetchCache();
   }
 
-  async fetch(url: string, _options?: { toolCallId?: string }): Promise<UrlFetchResult> {
+  async fetch(
+    url: string,
+    options?: { toolCallId?: string; signal?: AbortSignal },
+  ): Promise<UrlFetchResult> {
     assertSafeFetchTarget(url, this.allowPrivateAddresses);
 
     const key = cacheKey(url, this.allowPrivateAddresses, this.maxBytes, this.userAgent);
@@ -209,7 +216,7 @@ export class LocalFetchURLProvider implements UrlFetcher {
       return cached;
     }
 
-    const result = await this.fetchFresh(url);
+    const result = await this.fetchFresh(url, options?.signal);
     this.cache.set(key, result);
     return result;
   }
@@ -221,13 +228,17 @@ export class LocalFetchURLProvider implements UrlFetcher {
    * endpoint), which would otherwise bypass the initial
    * `assertSafeFetchTarget` check entirely.
    */
-  private async followRedirects(url: string): Promise<Response> {
+  private async followRedirects(url: string, callerSignal?: AbortSignal): Promise<Response> {
     let currentUrl = url;
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const timeoutSignal = AbortSignal.timeout(15_000);
+      const combinedSignal =
+        callerSignal !== undefined ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
       const response = await this.fetchImpl(currentUrl, {
         method: 'GET',
         headers: { 'User-Agent': this.userAgent },
         redirect: 'manual',
+        signal: combinedSignal,
       });
 
       const isRedirect =
@@ -269,8 +280,8 @@ export class LocalFetchURLProvider implements UrlFetcher {
     throw new Error(`Too many redirects (exceeded ${String(MAX_REDIRECTS)}) fetching "${url}".`);
   }
 
-  private async fetchFresh(url: string): Promise<UrlFetchResult> {
-    const response = await this.followRedirects(url);
+  private async fetchFresh(url: string, callerSignal?: AbortSignal): Promise<UrlFetchResult> {
+    const response = await this.followRedirects(url, callerSignal);
 
     if (response.status >= 400) {
       // Drain the unused body so undici can release the socket back to
@@ -309,7 +320,19 @@ export class LocalFetchURLProvider implements UrlFetcher {
     }
 
     const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
-    if (contentType.startsWith('text/plain') || contentType.startsWith('text/markdown')) {
+    const mimeType = contentType.split(';')[0]?.trim() ?? '';
+    if (
+      mimeType === 'text/plain' ||
+      mimeType === 'text/markdown' ||
+      mimeType === 'text/csv' ||
+      mimeType === 'text/xml' ||
+      mimeType === 'text/yaml' ||
+      mimeType === 'application/json' ||
+      mimeType.endsWith('+json') ||
+      mimeType === 'application/xml' ||
+      mimeType.endsWith('+xml') ||
+      mimeType === 'application/yaml'
+    ) {
       return { content: body, kind: 'passthrough' };
     }
 
@@ -343,6 +366,13 @@ export class LocalFetchURLProvider implements UrlFetcher {
       document.querySelector('article') ??
       document.querySelector('main') ??
       document.querySelector('body');
+    // Strip executable/style tags before reading textContent so minified JS/CSS
+    // does not flood the model context on fallback extraction.
+    if (container?.querySelectorAll !== undefined) {
+      for (const node of container.querySelectorAll('script, style, noscript')) {
+        node.remove();
+      }
+    }
     const fallbackText = (container?.textContent ?? '').trim();
 
     if (fallbackText.length === 0) {

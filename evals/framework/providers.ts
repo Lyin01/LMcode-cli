@@ -15,6 +15,7 @@
  *   LMCODE_EVAL_API_KEY   API key for the provider. REQUIRED to run (never hardcoded).
  *   LMCODE_EVAL_BASE_URL  optional base URL override (e.g. self-hosted gateway).
  *   LMCODE_EVAL_MAX_CONTEXT  required model context window. Unset → skip.
+ *   LMCODE_EVAL_MAX_OUTPUT   optional max output/completion tokens (caps max_tokens).
  */
 
 import type { LmcodeConfigPatch } from '@lmcode-cli/lmcode-sdk';
@@ -99,6 +100,15 @@ export function resolveRealModel(env: NodeJS.ProcessEnv = process.env): RealMode
     return { skipReason: `invalid LMCODE_EVAL_MAX_CONTEXT "${maxContextRaw}"` };
   }
 
+  const maxOutputRaw = env['LMCODE_EVAL_MAX_OUTPUT']?.trim();
+  let maxOutputSize: number | undefined;
+  if (maxOutputRaw) {
+    maxOutputSize = Number(maxOutputRaw);
+    if (!Number.isInteger(maxOutputSize) || maxOutputSize <= 0) {
+      return { skipReason: `invalid LMCODE_EVAL_MAX_OUTPUT "${maxOutputRaw}"` };
+    }
+  }
+
   const config: LmcodeConfigPatch = {
     providers: {
       eval: {
@@ -112,6 +122,7 @@ export function resolveRealModel(env: NodeJS.ProcessEnv = process.env): RealMode
         provider: 'eval',
         model,
         maxContextSize,
+        ...(maxOutputSize !== undefined ? { maxOutputSize } : {}),
       },
     },
     defaultModel: 'eval-model',

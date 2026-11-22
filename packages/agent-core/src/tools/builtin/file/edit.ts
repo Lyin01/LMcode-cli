@@ -163,6 +163,12 @@ export class EditTool implements BuiltinTool<EditInput> {
       return { output: `Replaced ${String(count)} ${unit} in ${args.path} (Anchor: ${newAnchor})` };
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
+      if (code === 'ENOENT') {
+        return {
+          isError: true,
+          output: `File does not exist: ${args.path}. Use Write to create a new file.`,
+        };
+      }
       if (code === 'EISDIR') {
         return { isError: true, output: `${args.path} is not a file.` };
       }

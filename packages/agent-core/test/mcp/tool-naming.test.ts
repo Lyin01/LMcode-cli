@@ -53,6 +53,14 @@ describe('qualifyMcpToolName', () => {
       qualifyMcpToolName('b'.repeat(40), tool),
     );
   });
+
+  it('always emits an unsigned 8-char lowercase hex suffix (never negative)', () => {
+    for (let i = 0; i < 40; i += 1) {
+      const name = qualifyMcpToolName(`server_${String(i)}_${'s'.repeat(30)}`, `tool_${'t'.repeat(35)}`);
+      expect(name).toMatch(/_[0-9a-f]{8}$/);
+      expect(name.length).toBeLessThanOrEqual(64);
+    }
+  });
 });
 
 describe('isMcpToolName', () => {

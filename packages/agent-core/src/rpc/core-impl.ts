@@ -314,6 +314,8 @@ export class LmcodeCore implements PromisableMethods<CoreAPI> {
     await this.sessionStore.delete(sessionId);
   }
 
+  private readonly pendingResumes = new Map<string, Promise<ResumeSessionResult>>();
+
   async resumeSession(input: ResumeSessionPayload): Promise<ResumeSessionResult> {
     const summary = await this.sessionStore.get(input.sessionId);
     const active = this.sessions.get(summary.id);
@@ -321,6 +323,26 @@ export class LmcodeCore implements PromisableMethods<CoreAPI> {
       return resumeSessionResult(summary, active);
     }
 
+    const inflight = this.pendingResumes.get(summary.id);
+    if (inflight !== undefined) {
+      return inflight;
+    }
+
+    const pending = this.resumeSessionUncached(summary, input);
+    this.pendingResumes.set(summary.id, pending);
+    try {
+      return await pending;
+    } finally {
+      if (this.pendingResumes.get(summary.id) === pending) {
+        this.pendingResumes.delete(summary.id);
+      }
+    }
+  }
+
+  private async resumeSessionUncached(
+    summary: SessionSummary,
+    input: ResumeSessionPayload,
+  ): Promise<ResumeSessionResult> {
     const config = this.reloadProviderManager();
     const baseMcpConfig = await resolveSessionMcpConfig({
       cwd: summary.workDir,

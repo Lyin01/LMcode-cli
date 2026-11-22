@@ -72,8 +72,28 @@ export function MessageList({ findRequest }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const findInputRef = useRef<HTMLInputElement>(null)
   const messageRefs = useRef(new Map<string, HTMLDivElement>())
+  const rowRefCallbacksRef = useRef(new Map<string, (node: HTMLDivElement | null) => void>())
   const rowObserverRef = useRef<ResizeObserver | null>(null)
   const heightsFrameRef = useRef<number | null>(null)
+
+  const getRowRef = useCallback((id: string) => {
+    let cb = rowRefCallbacksRef.current.get(id)
+    if (cb === undefined) {
+      cb = (node: HTMLDivElement | null) => {
+        const previous = messageRefs.current.get(id)
+        if (node !== null) {
+          messageRefs.current.set(id, node)
+          if (previous !== node) rowObserverRef.current?.observe(node)
+        } else {
+          messageRefs.current.delete(id)
+          rowRefCallbacksRef.current.delete(id)
+          if (previous !== undefined) rowObserverRef.current?.unobserve(previous)
+        }
+      }
+      rowRefCallbacksRef.current.set(id, cb)
+    }
+    return cb
+  }, [])
   // Measured row heights by message id (ResizeObserver-fed). Spacers and the
   // mounted window both derive from this map, so sliding the window never
   // changes the total scroll height — the old estimate-only spacers made the
@@ -546,16 +566,7 @@ export function MessageList({ findRequest }: MessageListProps) {
             <div
               key={msg.id}
               data-msg-id={msg.id}
-              ref={(node) => {
-                const previous = messageRefs.current.get(msg.id)
-                if (node !== null) {
-                  messageRefs.current.set(msg.id, node)
-                  if (previous !== node) rowObserverRef.current?.observe(node)
-                } else {
-                  messageRefs.current.delete(msg.id)
-                  if (previous !== undefined) rowObserverRef.current?.unobserve(previous)
-                }
-              }}
+              ref={getRowRef(msg.id)}
               className={cn(
                 'rounded-xl transition-[box-shadow,background-color] duration-150',
                 matchingMessageIdSet.has(msg.id) &&

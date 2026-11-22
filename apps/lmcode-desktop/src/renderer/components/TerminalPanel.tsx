@@ -41,16 +41,36 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+function sameAnsiStyle(a: AnsiSegment, b: AnsiSegment): boolean {
+  return a.fg === b.fg && a.bg === b.bg && a.bold === b.bold
+}
+
+function mergeAnsiSegments(
+  existing: readonly AnsiSegment[],
+  incoming: readonly AnsiSegment[],
+): AnsiSegment[] {
+  const out = [...existing]
+  for (const segment of incoming) {
+    const tail = out.at(-1)
+    if (tail !== undefined && sameAnsiStyle(tail, segment)) {
+      out[out.length - 1] = { ...tail, text: tail.text + segment.text }
+    } else {
+      out.push(segment)
+    }
+  }
+  return out
+}
+
 function appendChunk(chunks: readonly TerminalChunk[], next: TerminalChunk): TerminalChunk[] {
   const merged = [...chunks]
   const last = merged.at(-1)
   if (last?.stream === next.stream) {
     merged[merged.length - 1] = {
       ...last,
-      segments: [...last.segments, ...next.segments],
+      segments: mergeAnsiSegments(last.segments, next.segments),
     }
   } else {
-    merged.push(next)
+    merged.push({ ...next, segments: mergeAnsiSegments([], next.segments) })
   }
 
   let total = merged.reduce((sum, chunk) => sum + chunkTextLength(chunk), 0)
@@ -190,7 +210,9 @@ export function TerminalPanel({ open, onClose }: TerminalPanelProps) {
 
   useEffect(() => {
     const prior = activeSession.current
-    if (prior && prior !== sessionId) void window.lmcodeAPI.stopTerminal(prior)
+    if (prior && prior !== sessionId) {
+      void window.lmcodeAPI.stopTerminal(prior).catch(() => {})
+    }
     activeSession.current = sessionId
     autoStartSession.current = null
     // Invalidate any in-flight start for the previous session: its resolve
@@ -230,8 +252,12 @@ export function TerminalPanel({ open, onClose }: TerminalPanelProps) {
   useEffect(() => {
     if (!open) return
     if (followOutput) outputRef.current?.scrollTo({ top: outputRef.current.scrollHeight })
-    inputRef.current?.focus()
   }, [chunks, followOutput, open])
+
+  useEffect(() => {
+    if (!open) return
+    inputRef.current?.focus()
+  }, [open, sessionId])
 
   const sendCommand = async (): Promise<void> => {
     const input = command.trimEnd()

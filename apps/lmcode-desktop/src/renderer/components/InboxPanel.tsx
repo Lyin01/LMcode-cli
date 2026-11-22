@@ -6,6 +6,7 @@ import {
   CheckCheck,
   CheckCircle2,
   FileText,
+  HelpCircle,
   MessageSquare,
   Target,
   Terminal,
@@ -33,6 +34,7 @@ interface InboxPanelProps {
 const TYPE_ICON: Record<InboxItemType, typeof MessageSquare> = {
   'turn-completed': MessageSquare,
   'approval-pending': AlertTriangle,
+  'question-pending': HelpCircle,
   'subagent-finished': Bot,
   'task-finished': Terminal,
   'goal-update': Target,
@@ -42,7 +44,9 @@ const TYPE_ICON: Record<InboxItemType, typeof MessageSquare> = {
 function outcomeClass(item: InboxItem): string {
   if (item.outcome === 'failure') return 'text-[var(--lm-error)]'
   if (item.outcome === 'success') return 'text-[var(--lm-success)]'
-  if (item.type === 'approval-pending') return 'text-[var(--lm-warning)]'
+  if (item.type === 'approval-pending' || item.type === 'question-pending') {
+    return 'text-[var(--lm-warning)]'
+  }
   return 'text-[var(--lm-accent-text)]'
 }
 

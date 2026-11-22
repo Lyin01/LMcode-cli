@@ -108,12 +108,16 @@ export async function startCallbackServer(): Promise<CallbackServer> {
     }
     const code = url.searchParams.get('code');
     if (code === null || code.length === 0) {
-      res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' }).end(ERROR_HTML);
+      res
+        .writeHead(400, { 'content-type': 'text/html; charset=utf-8', connection: 'close' })
+        .end(ERROR_HTML);
       deliver({ kind: 'error', error: new Error('OAuth callback missing authorization code') });
       return;
     }
     const state = url.searchParams.get('state') ?? undefined;
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(SUCCESS_HTML);
+    res
+      .writeHead(200, { 'content-type': 'text/html; charset=utf-8', connection: 'close' })
+      .end(SUCCESS_HTML);
     deliver({ kind: 'code', value: { code, state } });
   }
 
@@ -135,6 +139,9 @@ export async function startCallbackServer(): Promise<CallbackServer> {
       server.close(() => {
         resolve();
       });
+      // Tear down browser HTTP keep-alive sockets immediately so `server.close()`
+      // never stalls up to 60s waiting for idle sockets to expire.
+      server.closeAllConnections?.();
     });
   };
 

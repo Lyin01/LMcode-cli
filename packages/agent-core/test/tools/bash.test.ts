@@ -8,7 +8,12 @@ import { LocalJian } from '@lmcode-cli/jian';
 import { describe, expect, it, vi } from 'vitest';
 
 import { BackgroundProcessManager } from '../../src/tools/background/manager';
-import { type BashInput, BashInputSchema, BashTool } from '../../src/tools/builtin/shell/bash';
+import {
+  type BashInput,
+  BashInputSchema,
+  BashTool,
+  rewriteWindowsNullRedirect,
+} from '../../src/tools/builtin/shell/bash';
 import { createFakeJian } from './fixtures/fake-jian';
 import { executeTool } from './fixtures/execute-tool';
 
@@ -1064,5 +1069,20 @@ describe('BashTool prompt / runtime consistency', () => {
     expect(tool.description).toContain('NEVER wrap PowerShell `$variables`');
     expect(tool.description).toContain('OutputEncoding');
     expect(tool.description).toContain('NEVER pass `/tmp/...` paths to native Windows');
+  });
+
+  it('allows quoted strings mentioning pkill node and rewrites NUL after escaped trailing backslash', async () => {
+    const execWithEnv = vi.fn().mockResolvedValue(processWithOutput({ stdout: 'ok' }));
+    const tool = new BashTool(
+      createFakeJian({ execWithEnv, osEnv: windowsBashEnv }),
+      'C:\\Users\\me\\project',
+    );
+
+    const commitResult = await executeTool(
+      tool,
+      context({ command: 'git commit -m "fix pkill node race"', timeout: 60 }),
+    );
+    expect(commitResult.isError).toBeFalsy();
+    expect(rewriteWindowsNullRedirect('echo "C:\\\\" > NUL')).toBe('echo "C:\\\\" > /dev/null');
   });
 });

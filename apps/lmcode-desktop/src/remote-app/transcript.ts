@@ -59,6 +59,11 @@ export function appendUserItem(state: TranscriptState, text: string): Transcript
 }
 
 export function reduceTranscript(state: TranscriptState, event: Event): TranscriptState {
+  // Ignore sub-agent transcript traffic so it cannot pollute the main reply
+  // bubble or prematurely clear `running` while the main turn is still active.
+  if (event.agentId !== undefined && event.agentId !== 'main') {
+    return state
+  }
   switch (event.type) {
     case 'turn.started':
       return withRunning(sealAssistant(state), true)

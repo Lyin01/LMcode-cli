@@ -29,6 +29,15 @@ describe('assertRemoteSafeMcpConfig', () => {
     expect(() => assertRemoteSafeMcpConfig({ url: 'http://[::ffff:127.0.0.1]/' })).toThrow(
       /loopback, metadata, or internal/,
     )
+    expect(() => assertRemoteSafeMcpConfig({ url: 'http://[::127.0.0.1]/' })).toThrow(
+      /loopback, metadata, or internal/,
+    )
+    expect(() => assertRemoteSafeMcpConfig({ url: 'http://localhost./mcp' })).toThrow(
+      /loopback, metadata, or internal/,
+    )
+    expect(() => assertRemoteSafeMcpConfig({ url: 'http://metadata.google.internal./' })).toThrow(
+      /loopback, metadata, or internal/,
+    )
     expect(() => assertRemoteSafeMcpConfig({ url: 'http://192.168.1.10:3100' })).toThrow(
       /loopback, metadata, or internal/,
     )

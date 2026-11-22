@@ -257,8 +257,19 @@ export class AgentTool implements BuiltinTool<AgentToolInput> {
       }
 
       if (runInBackground) {
+        if (signal.aborted) {
+          reservation?.release();
+          backgroundController?.abort(signal.reason);
+          void handle.completion.catch(() => {});
+          return {
+            output: 'Interrupted by user',
+            isError: true,
+          };
+        }
         if (backgroundManager === undefined) {
           reservation?.release();
+          backgroundController?.abort();
+          void handle.completion.catch(() => {});
           return {
             output: BACKGROUND_AGENT_UNAVAILABLE,
             isError: true,

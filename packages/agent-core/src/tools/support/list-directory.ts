@@ -23,14 +23,29 @@ interface Entry {
   readonly isDir: boolean;
 }
 
+const SKIP_CHILD_LISTING_DIRS = new Set(['.git', 'node_modules', 'target', '.turbo', 'dist']);
+
 async function collectEntries(
   jian: Jian,
   dirPath: string,
   maxWidth: number,
 ): Promise<{ entries: Entry[]; total: number; readable: boolean }> {
-  const all: Entry[] = [];
+  const fullPaths: string[] = [];
   try {
     for await (const fullPath of jian.iterdir(dirPath)) {
+      fullPaths.push(fullPath);
+    }
+  } catch {
+    return { entries: [], total: 0, readable: false };
+  }
+  const all = Array.from<Entry>({ length: fullPaths.length });
+  const CONCURRENCY = 32;
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < fullPaths.length) {
+      const idx = cursor;
+      cursor += 1;
+      const fullPath = fullPaths[idx]!;
       const name = basename(fullPath);
       let isDir = false;
       try {
@@ -41,11 +56,10 @@ async function collectEntries(
       } catch {
         // Unreadable entries keep isDir=false; still list the name.
       }
-      all.push({ name, isDir });
+      all[idx] = { name, isDir };
     }
-  } catch {
-    return { entries: [], total: 0, readable: false };
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, fullPaths.length) }, worker));
   all.sort((a, b) => {
     if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
     return a.name.localeCompare(b.name);
@@ -77,6 +91,7 @@ export async function listDirectory(jian: Jian, workDir: string = jian.getcwd())
 
     if (isDir) {
       lines.push(`${connector}${name}/`);
+      if (SKIP_CHILD_LISTING_DIRS.has(name)) continue;
       const childPrefix = isLast ? '    ' : '│   ';
       const childDir = join(workDir, name);
       const child = await collectEntries(jian, childDir, LIST_DIR_CHILD_WIDTH);

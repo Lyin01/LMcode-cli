@@ -169,12 +169,16 @@ export class SessionSubagentHost {
     };
   }
 
-  cancelAll(reason: unknown = userCancellationReason()): void {
-    const foregroundChildren = Array.from(this.activeChildren).filter(
-      ([, child]) => !child.runInBackground,
+  cancelAll(
+    reason: unknown = userCancellationReason(),
+    options?: { readonly includeBackground?: boolean },
+  ): void {
+    const includeBackground = options?.includeBackground === true;
+    const targets = Array.from(this.activeChildren).filter(
+      ([, child]) => includeBackground || !child.runInBackground,
     );
-    for (const [childId, child] of foregroundChildren) {
-      this.session.agents.get(childId)?.subagentHost?.cancelAll(reason);
+    for (const [childId, child] of targets) {
+      this.session.agents.get(childId)?.subagentHost?.cancelAll(reason, options);
       // Abort with the cancel reason (a user interruption by default) so the
       // subagent's in-flight tools report the cause accurately to the model.
       child.controller.abort(reason);
@@ -231,6 +235,7 @@ export class SessionSubagentHost {
         const gitContext = await collectGitContext(child.jian, child.config.cwd);
         if (gitContext) childPrompt = `${gitContext}\n\n${childPrompt}`;
       }
+      options.signal.throwIfAborted();
       const origin: PromptOrigin = options.origin ?? { kind: 'system_trigger', name: 'subagent' };
       child.turn.prompt([{ type: 'text', text: childPrompt }], origin);
       await runChildTurnToCompletion(child, options.signal);

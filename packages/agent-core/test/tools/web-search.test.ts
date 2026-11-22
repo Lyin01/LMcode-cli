@@ -244,6 +244,7 @@ describe('WebSearchTool', () => {
       limit: 10,
       includeContent: true,
       toolCallId: 'c4',
+      signal,
     });
   });
 

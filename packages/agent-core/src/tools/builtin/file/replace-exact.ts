@@ -44,16 +44,38 @@ export function diagnoseOldStringMismatch(content: string, oldText: string): str
   if (strippedLineNumbers !== oldText && content.includes(strippedLineNumbers)) {
     return ' Hint: old_string appears to include line-number prefixes (e.g. "12\\t") copied from Read; omit line numbers.';
   }
-  // Common LLM slip #2: leading/trailing indentation or whitespace drift on a matching snippet.
-  const firstTrimmed = oldText
-    .split('\n')
-    .map((line) => line.trim())
-    .find((line) => line.length >= 6);
-  if (firstTrimmed !== undefined) {
+  // Common LLM slip #2: UTF-8 BOM on line 1 or stray CR line endings.
+  if (content.startsWith('\uFEFF') && !oldText.startsWith('\uFEFF') && content.slice(1).includes(oldText)) {
+    return ' Hint: file starts with a UTF-8 BOM (\\uFEFF) on line 1; include the BOM or match from line 2.';
+  }
+  if (!oldText.includes('\r') && content.includes('\r') && content.replaceAll('\r', '').includes(oldText)) {
+    return ' Hint: file has mixed/CR line endings containing literal \\r characters; match exact line endings or re-Read.';
+  }
+  // Common LLM slip #3: leading/trailing indentation or whitespace drift on a matching snippet.
+  const oldLines = oldText.split('\n');
+  const firstAnchorIdx = oldLines.findIndex((line) => line.trim().length >= 6);
+  if (firstAnchorIdx !== -1) {
+    const firstRaw = oldLines[firstAnchorIdx]!;
+    const firstTrimmed = firstRaw.trim();
     const fileLines = content.split('\n');
     for (let i = 0; i < fileLines.length; i += 1) {
-      if (fileLines[i]!.trim() === firstTrimmed) {
-        return ` Hint: similar text appears near line ${String(i + 1)} — verify exact indentation and whitespace.`;
+      const candidate = fileLines[i]!;
+      if (candidate.trim() === firstTrimmed) {
+        const start = Math.max(0, i - 1);
+        const end = Math.min(fileLines.length, i + Math.min(4, Math.max(2, oldLines.length)));
+        const snippet = fileLines
+          .slice(start, end)
+          .map((line, offset) => `${String(start + offset + 1)}| ${line}`)
+          .join('\n')
+          .slice(0, 420);
+        const tabNote =
+          candidate.includes('\t') !== firstRaw.includes('\t')
+            ? ' (tabs vs spaces differ)'
+            : '';
+        return (
+          ` Hint: similar text appears near line ${String(i + 1)}${tabNote} — verify exact indentation and whitespace.\n` +
+          `Actual lines around line ${String(i + 1)}:\n${snippet}`
+        );
       }
     }
   }

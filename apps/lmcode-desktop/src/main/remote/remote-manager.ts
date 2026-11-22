@@ -184,7 +184,7 @@ export class RemoteManager {
     this.bridge?.dropSession(sessionId)
   }
 
-  setHostReleaseSession(handler: (sessionId: string) => Promise<void>): void {
+  setHostReleaseSession(handler: ((sessionId: string) => Promise<void>) | undefined): void {
     this.hostReleaseSession = handler
   }
 
@@ -231,6 +231,7 @@ export class RemoteManager {
       getToken: () => this.config.token,
       getState: () => this.getState(),
       webRoot: this.options.webRoot,
+      onClientsChanged: () => this.emitStateChange(),
       logger: this.options.logger,
     })
     try {

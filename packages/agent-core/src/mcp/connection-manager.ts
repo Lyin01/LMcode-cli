@@ -38,6 +38,7 @@ interface InternalEntry {
   readonly name: string;
   readonly config: McpServerConfig;
   attemptId: number;
+  attemptAbort?: AbortController;
   status: McpServerStatus;
   tools?: readonly Tool[];
   enabledNames?: ReadonlySet<string>;
@@ -259,6 +260,8 @@ export class McpConnectionManager {
       const existing = this.entries.get(name);
       if (existing !== undefined) {
         this.cancelReconnectTimer(existing);
+        this.beginConnectAttempt(existing);
+        void this.closeClient(existing);
       }
       const disabled = config.enabled === false;
       const entry: InternalEntry = {
@@ -277,7 +280,13 @@ export class McpConnectionManager {
     await Promise.allSettled(tasks);
   }
 
+  private readonly inflightReconnects = new Map<string, Promise<void>>();
+
   async reconnect(name: string): Promise<void> {
+    const existingReconnect = this.inflightReconnects.get(name);
+    if (existingReconnect !== undefined) {
+      return existingReconnect;
+    }
     const entry = this.entries.get(name);
     if (entry === undefined) {
       throw new LmcodeError(ErrorCodes.MCP_SERVER_NOT_FOUND, `Unknown MCP server: ${name}`);
@@ -285,38 +294,55 @@ export class McpConnectionManager {
     if (entry.config.enabled === false) {
       throw new LmcodeError(ErrorCodes.MCP_SERVER_DISABLED, `MCP server is disabled: ${name}`);
     }
-    this.cancelReconnectTimer(entry);
-    entry.autoReconnectAttempts = 0;
-    const attemptId = this.beginConnectAttempt(entry);
-    await this.closeClient(entry);
-    if (!this.isCurrent(entry, attemptId)) return;
-    entry.status = 'pending';
-    entry.tools = undefined;
-    entry.enabledNames = undefined;
-    entry.error = undefined;
-    this.emit(entry);
-    await this.connectOne(entry, attemptId);
+    const task = (async () => {
+      this.cancelReconnectTimer(entry);
+      entry.autoReconnectAttempts = 0;
+      const attemptId = this.beginConnectAttempt(entry);
+      await this.closeClient(entry);
+      if (!this.isCurrent(entry, attemptId)) return;
+      entry.status = 'pending';
+      entry.tools = undefined;
+      entry.enabledNames = undefined;
+      entry.error = undefined;
+      this.emit(entry);
+      await this.connectOne(entry, attemptId);
+    })();
+    this.inflightReconnects.set(name, task);
+    try {
+      await task;
+    } finally {
+      if (this.inflightReconnects.get(name) === task) {
+        this.inflightReconnects.delete(name);
+      }
+    }
   }
 
   /** Runtime add and connect a new MCP server. Reconnects if already present. */
   async addServer(name: string, config: McpServerConfig): Promise<void> {
     const existing = this.entries.get(name);
     if (existing !== undefined) {
-      // Update config and reconnect — the user may have changed args.
+      // Update config and either disable or reconnect with the new config.
       (existing as { config: McpServerConfig }).config = config;
+      if (config.enabled === false) {
+        await this.stopServer(name);
+        return;
+      }
       await this.reconnect(name);
       return;
     }
+    const disabled = config.enabled === false;
     const entry: InternalEntry = {
       name,
       config,
       attemptId: 0,
-      status: 'pending',
+      status: disabled ? 'disabled' : 'pending',
       autoReconnectAttempts: 0,
     };
     this.entries.set(name, entry);
     this.emit(entry);
-    await this.connectOne(entry, this.beginConnectAttempt(entry));
+    if (!disabled) {
+      await this.connectOne(entry, this.beginConnectAttempt(entry));
+    }
   }
 
   /** Disconnect the client but keep the entry so it can be reconnected later. */
@@ -372,6 +398,8 @@ export class McpConnectionManager {
     fromAutoReconnect = false,
   ): Promise<void> {
     const timeoutMs = entry.config.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
+    const attemptAbort = new AbortController();
+    entry.attemptAbort = attemptAbort;
 
     let client: RuntimeMcpClient | undefined;
     try {
@@ -381,6 +409,7 @@ export class McpConnectionManager {
       const tools = await withTimeout(
         this.connectAndDiscoverTools(startupClient),
         timeoutMs,
+        attemptAbort.signal,
       );
       if (!this.isCurrent(entry, attemptId)) {
         await this.closeRuntimeClient(startupClient);
@@ -415,6 +444,10 @@ export class McpConnectionManager {
       this.emit(entry);
       if (fromAutoReconnect && entry.status === 'failed') {
         this.scheduleAutoReconnect(entry);
+      }
+    } finally {
+      if (entry.attemptAbort === attemptAbort) {
+        entry.attemptAbort = undefined;
       }
     }
   }
@@ -510,6 +543,8 @@ export class McpConnectionManager {
   }
 
   private beginConnectAttempt(entry: InternalEntry): number {
+    entry.attemptAbort?.abort();
+    entry.attemptAbort = undefined;
     entry.attemptId += 1;
     return entry.attemptId;
   }
@@ -557,11 +592,24 @@ export class McpConnectionManager {
   private async connectAndDiscoverTools(client: RuntimeMcpClient): Promise<Tool[]> {
     await client.connect();
     const mcpTools = await client.listTools();
-    return mcpTools.map((mcpTool) => ({
-      name: mcpTool.name,
-      description: mcpTool.description,
-      parameters: assertMcpInputSchema(mcpTool.name, mcpTool.inputSchema),
-    }));
+    const validTools: Tool[] = [];
+    for (const mcpTool of mcpTools) {
+      try {
+        validTools.push({
+          name: mcpTool.name,
+          description: mcpTool.description,
+          parameters: assertMcpInputSchema(mcpTool.name, mcpTool.inputSchema),
+        });
+      } catch (error) {
+        // Isolate a single malformed tool schema instead of failing every valid
+        // tool exposed by the server.
+        this.log.warn('Skipping MCP tool with invalid inputSchema', {
+          tool: mcpTool.name,
+          error,
+        });
+      }
+    }
+    return validTools;
   }
 
   private closeClient(entry: InternalEntry): Promise<void> {
@@ -697,16 +745,33 @@ function stderrTail(client: RuntimeMcpClient | undefined): string | undefined {
 async function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<T> {
+  // Suppress unhandled rejection if timeout or abort wins before `promise` settles.
+  void promise.catch(() => undefined);
   let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
   try {
     return await new Promise<T>((resolve, reject) => {
+      if (signal?.aborted === true) {
+        reject(new Error('MCP startup cancelled'));
+        return;
+      }
       timer = setTimeout(() => {
         reject(new Error(`Timed out after ${timeoutMs}ms`));
       }, timeoutMs);
+      if (signal !== undefined) {
+        onAbort = () => {
+          reject(new Error('MCP startup cancelled'));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       promise.then(resolve, reject);
     });
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    if (signal !== undefined && onAbort !== undefined) {
+      signal.removeEventListener('abort', onAbort);
+    }
   }
 }

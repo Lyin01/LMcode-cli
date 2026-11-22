@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { mkdir, open, readFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { join } from 'pathe';
 import type { ContentPart } from '@lmcode-cli/liumir';
 import type { AgentRecord } from './types';
@@ -198,18 +198,30 @@ export class BlobStore {
     const hash = createHash('sha256').update(base64Payload, 'utf8').digest('hex');
     const blobPath = join(this.blobsDir, hash);
     const binary = Buffer.from(base64Payload, 'base64');
+    // Write to a sibling temp file, fsync, and atomically rename into place so
+    // a crash mid-write can never leave a 0-byte or truncated blob that blocks
+    // future deduplicated writes under the same SHA-256 hash.
+    const tmpPath = join(this.blobsDir, `.${hash}.${randomUUID()}.tmp`);
     try {
-      const fh = await open(blobPath, 'wx');
+      const fh = await open(tmpPath, 'wx');
       try {
         await fh.writeFile(binary);
         await fh.sync();
       } finally {
         await fh.close();
       }
+      await rename(tmpPath, blobPath);
     } catch (error) {
+      await unlink(tmpPath).catch(() => undefined);
       const code = (error as NodeJS.ErrnoException).code;
-      // EEXIST means the identical payload was already written; deduplication.
-      if (code !== 'EEXIST') throw error;
+      // EEXIST/EPERM on concurrent identical-hash write means the blob already exists.
+      if (code !== 'EEXIST') {
+        try {
+          await readFile(blobPath);
+        } catch {
+          throw error;
+        }
+      }
     }
     this.setCache(hash, binary);
     return `${BLOBREF_PROTOCOL}${mimeType};${hash}`;

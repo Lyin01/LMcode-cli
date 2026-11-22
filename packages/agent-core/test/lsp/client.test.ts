@@ -275,4 +275,65 @@ describe('LspClient UTF-8 byte-length framing and crash recovery', () => {
 
     await registry.stopAll();
   });
+
+  it('matches Windows publishDiagnostics with percent-encoded lowercase drive URI and normalizes LocationLink', async () => {
+    const fake = createFakeLspProcess();
+    const client = new LspClient(
+      ['mock-lsp'],
+      'E:\\repo',
+      createFakeJianForLsp(() => fake.proc),
+    );
+
+    const startPromise = client.start();
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    fake.stdout.write(frameLspMessage({ jsonrpc: '2.0', id: 1, result: { capabilities: {} } }));
+    await startPromise;
+
+    const diagPromise = client.diagnostics('E:\\repo\\app.ts', 5_000);
+    // Language servers on Windows (tsserver/pyright) commonly emit lowercase drive + %3A.
+    fake.stdout.write(
+      frameLspMessage({
+        jsonrpc: '2.0',
+        method: 'textDocument/publishDiagnostics',
+        params: {
+          uri: 'file:///e%3A/repo/app.ts',
+          diagnostics: [
+            {
+              range: { start: { line: 2, character: 1 }, end: { line: 2, character: 5 } },
+              severity: 1,
+              message: 'Cannot find name foo',
+            },
+          ],
+        },
+      }),
+    );
+    const diags = await diagPromise;
+    expect(diags).toHaveLength(1);
+    expect(diags[0]?.message).toBe('Cannot find name foo');
+
+    const defPromise = client.definition('E:\\repo\\app.ts', 0, 0);
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    fake.stdout.write(
+      frameLspMessage({
+        jsonrpc: '2.0',
+        id: 2,
+        result: [
+          {
+            targetUri: 'file:///E:/repo/lib.ts',
+            targetRange: { start: { line: 4, character: 0 }, end: { line: 6, character: 1 } },
+            targetSelectionRange: { start: { line: 4, character: 7 }, end: { line: 4, character: 10 } },
+          },
+        ],
+      }),
+    );
+    const locs = await defPromise;
+    expect(locs).toEqual([
+      {
+        uri: 'file:///E:/repo/lib.ts',
+        range: { start: { line: 4, character: 7 }, end: { line: 4, character: 10 } },
+      },
+    ]);
+
+    await client.stop();
+  });
 });

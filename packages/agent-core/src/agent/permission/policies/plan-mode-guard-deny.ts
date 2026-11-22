@@ -1,6 +1,18 @@
+import { normalize } from 'pathe';
 import type { Agent } from '../..';
 import type { PermissionPolicy, PermissionPolicyContext, PermissionPolicyResult } from '../types';
 import { writeFileAccesses } from './file-access-ask';
+
+export function isSamePlanFilePath(
+  candidatePath: string,
+  planFilePath: string,
+  pathClass: 'win32' | 'posix',
+): boolean {
+  if (candidatePath === planFilePath) return true;
+  const a = normalize(candidatePath);
+  const b = normalize(planFilePath);
+  return pathClass === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
 
 export class PlanModeGuardDenyPermissionPolicy implements PermissionPolicy {
   readonly name = 'plan-mode-guard-deny';
@@ -17,8 +29,16 @@ export class PlanModeGuardDenyPermissionPolicy implements PermissionPolicy {
     const writeAccesses = writeFileAccesses(context);
     if (writeAccesses.length > 0) {
       const planFilePath = this.agent.planMode.planFilePath;
-      if (planFilePath !== null && writeAccesses.every((access) => access.path === planFilePath)) {
-        return;
+      if (planFilePath !== null) {
+        const pathClass =
+          typeof this.agent.jian?.pathClass === 'function'
+            ? this.agent.jian.pathClass()
+            : process.platform === 'win32'
+              ? 'win32'
+              : 'posix';
+        if (writeAccesses.every((access) => isSamePlanFilePath(access.path, planFilePath, pathClass))) {
+          return;
+        }
       }
       return {
         kind: 'deny',

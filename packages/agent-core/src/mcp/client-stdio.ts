@@ -39,6 +39,7 @@ export class StdioMcpClient implements MCPClient {
   private started = false;
   private closed = false;
   private closing: Promise<void> | undefined;
+  private terminatedPid: number | null = null;
   // Flips to true only after `client.connect()` resolves AND the caller has
   // not torn things down mid-startup. The `onclose` hook uses this to
   // distinguish "transport died after the handshake" (→ unexpected close)
@@ -101,11 +102,13 @@ export class StdioMcpClient implements MCPClient {
     try {
       await this.client.connect(this.transport);
     } catch (error) {
-      await this.closeStartedClient();
+      await this.closeStartedClient(true);
       throw error;
     }
     if (this.closed) {
-      await this.closeStartedClient();
+      // `close()` may have run before `transport.pid` was populated; force a
+      // post-connect sweep so the newly spawned child tree is never orphaned.
+      await this.closeStartedClient(true);
       throw new Error('MCP stdio client was closed during startup');
     }
     this.ready = true;
@@ -114,7 +117,7 @@ export class StdioMcpClient implements MCPClient {
   close(): Promise<void> {
     this.closed = true;
     if (this.closing !== undefined) return this.closing;
-    const closing = this.closeStartedClient();
+    const closing = this.closeStartedClient(false);
     this.closing = closing;
     return closing;
   }
@@ -147,8 +150,17 @@ export class StdioMcpClient implements MCPClient {
   }
 
   async listTools(): Promise<MCPToolDefinition[]> {
-    const result = await this.client.listTools();
-    return result.tools.map(toMcpToolDefinition);
+    const tools: MCPToolDefinition[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 50; page += 1) {
+      const result = await this.client.listTools(cursor === undefined ? undefined : { cursor });
+      for (const tool of result.tools) {
+        tools.push(toMcpToolDefinition(tool));
+      }
+      if (!result.nextCursor || result.nextCursor === cursor) break;
+      cursor = result.nextCursor;
+    }
+    return tools;
   }
 
   async callTool(
@@ -161,23 +173,34 @@ export class StdioMcpClient implements MCPClient {
     return toMcpToolResult(result);
   }
 
-  private closeStartedClient(): Promise<void> {
-    if (this.closing !== undefined) return this.closing;
-    if (!this.started) return Promise.resolve();
-    this.started = false;
+  private closeStartedClient(forcePostConnect: boolean): Promise<void> {
     // Capture the transport pid BEFORE `client.close()` clears its internal
     // process handle: the tree kill below needs it while the direct child
     // (often a launcher shim) is still alive to root the descendant walk.
     const childPid = this.transport.pid;
-    const closing = Promise.resolve().then(async () => {
-      // stdio MCP servers are frequently launcher shims (uv / npm / cmd)
-      // whose real server runs as a grandchild; the SDK close only terminates
-      // the direct child, so sweep the whole tree first. Otherwise every
-      // session teardown leaves an orphaned server behind — on Windows those
-      // accumulate until the machine starts paging itself to death.
-      if (childPid !== null) await terminateProcessTreeByPid(childPid);
-      await this.client.close();
-    });
+    if (this.closing !== undefined) {
+      if (!forcePostConnect || childPid === null || childPid === this.terminatedPid) {
+        return this.closing;
+      }
+    } else if (!forcePostConnect && !this.started) {
+      return Promise.resolve();
+    }
+    this.started = false;
+    if (childPid !== null) {
+      this.terminatedPid = childPid;
+    }
+    const prior = this.closing;
+    const closing = Promise.resolve(prior)
+      .catch(() => undefined)
+      .then(async () => {
+        // stdio MCP servers are frequently launcher shims (uv / npm / cmd)
+        // whose real server runs as a grandchild; the SDK close only terminates
+        // the direct child, so sweep the whole tree first. Otherwise every
+        // session teardown leaves an orphaned server behind — on Windows those
+        // accumulate until the machine starts paging itself to death.
+        if (childPid !== null) await terminateProcessTreeByPid(childPid);
+        await this.client.close();
+      });
     this.closing = closing;
     return closing;
   }

@@ -419,4 +419,27 @@ describe('document attachments', () => {
     )
     expect(roundTripped?.metadata.sourceFormat).toBeUndefined()
   })
+
+  it('bounds malformed xlsx column references so absurd cells cannot OOM the main process', async () => {
+    const crafted = buildZip([
+      {
+        name: 'xl/workbook.xml',
+        data: '<?xml version="1.0"?><workbook><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+      },
+      {
+        name: 'xl/_rels/workbook.xml.rels',
+        data: '<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+      },
+      {
+        name: 'xl/worksheets/sheet1.xml',
+        data: '<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>ok</t></is></c><c r="ZZZZZZ1" t="inlineStr"><is><t>evil</t></is></c></row></sheetData></worksheet>',
+      },
+    ])
+    const filePath = await temporaryFile('crafted-columns.xlsx', crafted)
+    const extracted = await readFileAttachment(filePath)
+    expect(extracted.kind).toBe('text')
+    if (extracted.kind === 'text') {
+      expect(extracted.content).toContain('ok')
+    }
+  })
 })

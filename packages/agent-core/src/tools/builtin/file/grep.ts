@@ -257,7 +257,7 @@ export class GrepTool implements BuiltinTool<GrepInput> {
       }
     }
 
-    const mode = args.output_mode ?? 'files_with_matches';
+    const mode = resolveGrepOutputMode(args);
     if (bufferTruncated || timedOut) {
       stdoutText = omitIncompleteTrailingRecord(stdoutText, mode);
     }
@@ -619,6 +619,17 @@ async function mapWithConcurrency<T, U>(
   return results;
 }
 
+function resolveGrepOutputMode(args: GrepInput): 'content' | 'files_with_matches' | 'count_matches' {
+  if (args.output_mode !== undefined) return args.output_mode;
+  // When the caller explicitly requests context lines (-A/-B/-C) without
+  // specifying output_mode, promote to 'content' instead of silently ignoring
+  // the context flags and forcing an extra round-trip.
+  if (args['-A'] !== undefined || args['-B'] !== undefined || args['-C'] !== undefined) {
+    return 'content';
+  }
+  return 'files_with_matches';
+}
+
 function buildRgArgs(
   rgPath: string,
   args: GrepInput,
@@ -628,7 +639,7 @@ function buildRgArgs(
   const cmd: string[] = [rgPath];
   if (singleThreaded) cmd.push('-j', '1');
   cmd.push('--hidden');
-  const mode = args.output_mode ?? 'files_with_matches';
+  const mode = resolveGrepOutputMode(args);
   // `content` mode returns matching lines verbatim. Capping columns here would
   // make rg replace any line wider than the cap with a placeholder, silently
   // dropping the actual match text. The cap is only useful outside `content`

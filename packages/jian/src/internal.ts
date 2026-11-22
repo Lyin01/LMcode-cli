@@ -218,7 +218,17 @@ export function globPatternToRegex(pattern: string, caseSensitive: boolean): Reg
           } else if (charClass.startsWith('^')) {
             charClass = '\\' + charClass;
           }
-          regex += '[' + charClass + ']';
+          // Escape backslashes inside character classes and validate the
+          // resulting class so malformed globs like `[z-a]` or `[\]` never
+          // throw a SyntaxError from `new RegExp`.
+          const escapedClass = charClass.replaceAll('\\', '\\\\');
+          const candidate = '[' + escapedClass + ']';
+          try {
+            void new RegExp(candidate);
+            regex += candidate;
+          } catch {
+            regex += '\\[' + pattern.slice(i + 1, end).replaceAll(/[{}()+.\\^$|[\]]/g, '\\$&') + '\\]';
+          }
           i = end;
         }
         break;
@@ -262,6 +272,9 @@ export class BufferedReadable extends Readable {
     this._source.off('end', this._onEnd);
     this._source.off('close', this._onClose);
     this._source.off('error', this._onError);
+    if (!this._source.destroyed) {
+      this._source.destroy();
+    }
     callback(error);
   }
 

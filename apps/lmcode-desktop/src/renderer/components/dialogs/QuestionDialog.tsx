@@ -53,7 +53,14 @@ function QuestionDialogContent({ pendingQuestion }: QuestionDialogContentProps) 
         completePendingInteraction(pendingQuestion.requestId)
       } catch (err) {
         console.error('Failed to respond question:', err)
-        setResponseError('无法提交回答，请重试。')
+        const message = err instanceof Error ? err.message : String(err)
+        // If main already settled/expired this request, or the user explicitly
+        // cancelled, close the modal instead of deadlocking the UI.
+        if (result === null || message.includes('is no longer pending')) {
+          completePendingInteraction(pendingQuestion.requestId)
+        } else {
+          setResponseError('无法提交回答，请重试。')
+        }
       } finally {
         respondingRef.current = false
         setResponding(false)

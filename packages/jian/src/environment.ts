@@ -12,8 +12,7 @@
  * user-facing install hint. Set `LMCODE_SHELL_PATH` to override.
  */
 
-import { constants as fsConstants } from 'node:fs';
-import { access } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
 import * as nodeOs from 'node:os';
 
 import { JianShellNotFoundError } from './errors';
@@ -102,23 +101,23 @@ async function locateWindowsGitBash(deps: EnvironmentDeps): Promise<string> {
       }
     }
     // Scoop shims (e.g. ~/scoop/shims/git.exe) won't infer correctly
-    // because the path lacks "cmd"/"bin" segments.  Walk sibling
-    // directories of the resolved git.exe to find a companion bash.exe.
-    const fellback = inferBashByWalkingUp(gitExe);
+    // because the path lacks "cmd"/"bin" segments. Walk upward from the
+    // resolved git.exe looking for a companion `bin/bash.exe`.
+    const fellback = await inferBashByWalkingUp(gitExe, deps.isFile, checked);
     if (fellback !== undefined) {
-      checked.push(fellback);
-      if (await deps.isFile(fellback)) {
-        return fellback;
-      }
+      return fellback;
     }
   }
 
   // 2. Search for bash.exe directly on PATH (handles scoop / custom layouts
-  //    where the Git usr/bin directory is on PATH).
+  //    where the Git usr/bin directory is on PATH), skipping the WSL launcher
+  //    at Windows\System32\bash.exe which is not Git Bash.
   const bashExe = await deps.findExecutable('bash.exe');
   if (bashExe !== undefined) {
     checked.push(bashExe);
-    return bashExe;
+    if (!isWindowsWslBashPath(bashExe)) {
+      return bashExe;
+    }
   }
 
   // 3. Check well-known installation roots.
@@ -149,6 +148,14 @@ async function locateWindowsGitBash(deps: EnvironmentDeps): Promise<string> {
   );
 }
 
+function isWindowsWslBashPath(candidate: string): boolean {
+  const normalized = candidate.replaceAll('/', '\\').toLowerCase();
+  return (
+    normalized.endsWith('\\windows\\system32\\bash.exe') ||
+    normalized.endsWith('\\windows\\sysnative\\bash.exe')
+  );
+}
+
 // Most Git for Windows installs put `git.exe` in `<root>\cmd\git.exe`,
 // with bash at `<root>\bin\bash.exe`. Portable installs sometimes put
 // both in `<root>\bin\`. Walk back to the parent of `cmd` / `bin` and
@@ -157,7 +164,7 @@ function inferGitBashFromGitExe(gitExe: string): string | undefined {
   const sep = gitExe.includes('\\') ? '\\' : '/';
   const parts = gitExe.split(sep);
   for (let i = parts.length - 2; i >= 0; i -= 1) {
-    const segment = parts[i];
+    const segment = parts[i]?.toLowerCase();
     if (segment === 'cmd' || segment === 'bin') {
       const root = parts.slice(0, i).join(sep);
       return root.length === 0 ? `bin${sep}bash.exe` : `${root}${sep}bin${sep}bash.exe`;
@@ -168,19 +175,24 @@ function inferGitBashFromGitExe(gitExe: string): string | undefined {
 
 // Fallback when inferGitBashFromGitExe returns undefined — e.g. scoop shims
 // at `~/scoop/shims/git.exe` where no path segment is "cmd" or "bin".
-// Walks upward from git.exe looking for `bash.exe` in a sibling `bin`
-// directory, capped at 5 levels to avoid scanning the whole drive.
-function inferBashByWalkingUp(gitExe: string): string | undefined {
+// Walks upward from git.exe probing `bin\bash.exe` at each ancestor, capped at
+// 5 levels to avoid scanning the whole drive.
+async function inferBashByWalkingUp(
+  gitExe: string,
+  isFile: (path: string) => Promise<boolean>,
+  checked: string[],
+): Promise<string | undefined> {
   const sep = gitExe.includes('\\') ? '\\' : '/';
   const parts = gitExe.split(sep);
-  // Start from the directory containing git.exe, walk up.
+  const gitDir = parts.slice(0, -1).join(sep);
+  // Start from the directory containing git.exe and walk upward.
   for (let i = parts.length - 1; i >= 1 && parts.length - i <= 6; i -= 1) {
     const root = parts.slice(0, i).join(sep) || sep;
-    const candidate = `${root}${sep}bin${sep}bash.exe`;
-    // Quick syntactic filter: only return if it looks like a different
-    // directory than where git.exe lives (the caller will verify with isFile).
-    const gitDir = parts.slice(0, -1).join(sep);
-    if (`${root}${sep}bin` !== gitDir) {
+    const binDir = `${root}${sep}bin`;
+    if (binDir.toLowerCase() === gitDir.toLowerCase()) continue;
+    const candidate = `${binDir}${sep}bash.exe`;
+    checked.push(candidate);
+    if (await isFile(candidate)) {
       return candidate;
     }
   }
@@ -205,21 +217,25 @@ export function detectEnvironmentFromNode(): Promise<Environment> {
   const env = process.env as Record<string, string | undefined>;
   const isFile = async (path: string): Promise<boolean> => {
     try {
-      await access(path, fsConstants.F_OK);
-      return true;
+      const s = await stat(path);
+      return s.isFile();
     } catch {
       return false;
     }
   };
-  detectedEnvironment = detectEnvironment({
+  const pending = detectEnvironment({
     platform,
     arch: process.arch,
     release: nodeOs.release(),
     env,
     isFile,
     findExecutable: (name: string) => findExecutableOnPath(name, env['PATH'], platform, isFile),
+  }).catch((error: unknown) => {
+    if (detectedEnvironment === pending) detectedEnvironment = undefined;
+    throw error;
   });
-  return detectedEnvironment;
+  detectedEnvironment = pending;
+  return pending;
 }
 
 async function findExecutableOnPath(
@@ -232,9 +248,16 @@ async function findExecutableOnPath(
   const listSep = platform === 'win32' ? ';' : ':';
   const dirSep = platform === 'win32' ? '\\' : '/';
   for (const rawDir of pathEnv.split(listSep)) {
-    const dir = rawDir.trim();
+    const trimmed = rawDir.trim();
+    const dir =
+      platform === 'win32' && trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2
+        ? trimmed.slice(1, -1).trim()
+        : trimmed;
     if (dir.length === 0) continue;
-    const candidate = dir.endsWith(dirSep) ? `${dir}${name}` : `${dir}${dirSep}${name}`;
+    const candidate =
+      dir.endsWith(dirSep) || (platform === 'win32' && dir.endsWith('/'))
+        ? `${dir}${name}`
+        : `${dir}${dirSep}${name}`;
     if (await isFile(candidate)) {
       return candidate;
     }

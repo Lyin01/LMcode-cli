@@ -11,6 +11,12 @@ export interface LspLocation {
   };
 }
 
+interface LspLocationLink {
+  readonly targetUri: string;
+  readonly targetRange?: LspLocation['range'];
+  readonly targetSelectionRange?: LspLocation['range'];
+}
+
 export interface LspDiagnostic {
   readonly range: {
     readonly start: { readonly line: number; readonly character: number };
@@ -216,14 +222,26 @@ export class LspClient {
     const result = (await this.request('textDocument/definition', {
       textDocument: { uri: pathToUri(path) },
       position: { line, character },
-    })) as LspLocation | LspLocation[] | null;
+    })) as LspLocation | LspLocationLink | Array<LspLocation | LspLocationLink> | null;
     if (result === null) return [];
-    return Array.isArray(result) ? result : [result];
+    const items = Array.isArray(result) ? result : [result];
+    return items.flatMap((item): LspLocation[] => {
+      if ('uri' in item && item.range !== undefined) {
+        return [item];
+      }
+      if ('targetUri' in item) {
+        const range = item.targetSelectionRange ?? item.targetRange;
+        if (range !== undefined) {
+          return [{ uri: item.targetUri, range }];
+        }
+      }
+      return [];
+    });
   }
 
   async diagnostics(path: string, timeoutMs = 5000): Promise<LspDiagnostic[]> {
-    const uri = pathToUri(path);
-    this.collectedDiagnostics.delete(uri);
+    const uriKey = canonicalUriKey(pathToUri(path));
+    this.collectedDiagnostics.delete(uriKey);
     if (!this.started || this.process === undefined) return [];
 
     return new Promise<LspDiagnostic[]>((resolve) => {
@@ -232,24 +250,24 @@ export class LspClient {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        const waiters = this.diagnosticWaiters.get(uri);
+        const waiters = this.diagnosticWaiters.get(uriKey);
         if (waiters !== undefined) {
           waiters.delete(finish);
           if (waiters.size === 0) {
-            this.diagnosticWaiters.delete(uri);
+            this.diagnosticWaiters.delete(uriKey);
           }
         }
         resolve(diagnostics);
       };
 
       const timer = setTimeout(() => {
-        finish(this.collectedDiagnostics.get(uri) ?? []);
+        finish(this.collectedDiagnostics.get(uriKey) ?? []);
       }, timeoutMs);
 
-      let waiters = this.diagnosticWaiters.get(uri);
+      let waiters = this.diagnosticWaiters.get(uriKey);
       if (waiters === undefined) {
         waiters = new Set();
-        this.diagnosticWaiters.set(uri, waiters);
+        this.diagnosticWaiters.set(uriKey, waiters);
       }
       waiters.add(finish);
     });
@@ -368,10 +386,11 @@ export class LspClient {
 
     if (message.method === 'textDocument/publishDiagnostics' && message.params !== undefined) {
       const params = message.params as { uri: string; diagnostics: LspDiagnostic[] };
-      this.collectedDiagnostics.set(params.uri, params.diagnostics);
-      const waiters = this.diagnosticWaiters.get(params.uri);
+      const uriKey = canonicalUriKey(params.uri);
+      this.collectedDiagnostics.set(uriKey, params.diagnostics);
+      const waiters = this.diagnosticWaiters.get(uriKey);
       if (waiters !== undefined) {
-        this.diagnosticWaiters.delete(params.uri);
+        this.diagnosticWaiters.delete(uriKey);
         for (const resolve of waiters) {
           resolve(params.diagnostics);
         }
@@ -380,18 +399,46 @@ export class LspClient {
   }
 }
 
+/**
+ * Normalize file URIs so `file:///E:/a.ts` and `file:///e%3A/a.ts` (as emitted
+ * by TypeScript/Pyright LSP servers on Windows) share the same cache/waiter key.
+ */
+export function canonicalUriKey(uri: string): string {
+  if (!uri.startsWith('file://')) return uri;
+  let decoded = uri.slice(7);
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch {
+    // Keep raw path if percent-encoding is malformed.
+  }
+  if (/^\/[A-Za-z]:\//.test(decoded)) {
+    return `file://${decoded.toLowerCase()}`;
+  }
+  return `file://${decoded}`;
+}
+
 export function pathToUri(path: string): string {
   if (path.startsWith('file://')) return path;
 
+  const encodeSegment = (segment: string): string => encodeURIComponent(segment);
   const windowsDriveMatch = /^([A-Za-z]):[\\/]/.exec(path);
   if (windowsDriveMatch !== null) {
     const drive = windowsDriveMatch[1]!.toUpperCase();
-    const rest = path.slice(windowsDriveMatch[0].length).replaceAll('\\', '/');
+    const rest = path
+      .slice(windowsDriveMatch[0].length)
+      .replaceAll('\\', '/')
+      .split('/')
+      .map(encodeSegment)
+      .join('/');
     return `file:///${drive}:${rest.startsWith('/') ? rest : `/${rest}`}`;
   }
 
   const absolute = path.startsWith('/') ? path : `/${path}`;
-  return `file://${absolute}`;
+  const encoded = absolute
+    .split('/')
+    .map((segment, index) => (index === 0 ? segment : encodeSegment(segment)))
+    .join('/');
+  return `file://${encoded}`;
 }
 
 export function uriToDisplayPath(uri: string): string {

@@ -104,6 +104,24 @@ describe('reduceTranscript', () => {
     expect(state.items).toEqual([expect.objectContaining({ kind: 'user', text: '你好' })])
     expect(state.running).toBe(false)
   })
+
+  it('ignores non-main sub-agent events so they neither corrupt bubbles nor end the main turn', () => {
+    let state = reduceTranscript(createTranscript(), ev({ type: 'turn.started', turnId: 1 }))
+    state = reduceTranscript(state, ev({ type: 'assistant.delta', turnId: 1, delta: '主回复' }))
+    state = reduceTranscript(
+      state,
+      ev({ type: 'assistant.delta', agentId: 'sub-1', turnId: 2, delta: '子代理噪音' }),
+    )
+    state = reduceTranscript(
+      state,
+      ev({ type: 'turn.ended', agentId: 'sub-1', turnId: 2, reason: 'completed' }),
+    )
+    expect(state.running).toBe(true)
+    expect(state.items).toEqual([
+      expect.objectContaining({ kind: 'assistant', text: '主回复' }),
+    ])
+    expect(state.items[0]).not.toHaveProperty('sealed')
+  })
 })
 
 describe('historyToTranscript', () => {

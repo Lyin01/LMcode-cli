@@ -73,7 +73,11 @@ export function forgetPendingArtifactReports(sessionId: string): void {
 }
 
 export function startArtifactFeed(deps: ArtifactFeedDeps): () => void {
-  return deps.subscribeSessionEvents(({ sessionId, event }) => {
+  const unsubscribe = deps.subscribeSessionEvents(({ sessionId, event }) => {
+    if (event.type === 'turn.ended' || event.type === 'turn.step.retrying') {
+      forgetPendingArtifactReports(sessionId)
+      return
+    }
     if (event.type === 'tool.call.started') {
       const detection = detectArtifactStart(event)
       if (!detection) return
@@ -93,4 +97,8 @@ export function startArtifactFeed(deps: ArtifactFeedDeps): () => void {
       commitArtifact(deps, sessionId, detection)
     }
   })
+  return () => {
+    unsubscribe()
+    pendingReports.clear()
+  }
 }

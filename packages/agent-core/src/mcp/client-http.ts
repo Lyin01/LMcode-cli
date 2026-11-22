@@ -95,11 +95,11 @@ export class HttpMcpClient implements MCPClient {
     try {
       await this.client.connect(this.transport);
     } catch (error) {
-      await this.closeStartedClient();
+      await this.closeStartedClient(true);
       throw error;
     }
     if (this.closed) {
-      await this.closeStartedClient();
+      await this.closeStartedClient(true);
       throw new Error('MCP HTTP client was closed during startup');
     }
     this.ready = true;
@@ -108,7 +108,7 @@ export class HttpMcpClient implements MCPClient {
   close(): Promise<void> {
     this.closed = true;
     if (this.closing !== undefined) return this.closing;
-    const closing = this.closeStartedClient();
+    const closing = this.closeStartedClient(false);
     this.closing = closing;
     return closing;
   }
@@ -129,8 +129,17 @@ export class HttpMcpClient implements MCPClient {
   }
 
   async listTools(): Promise<MCPToolDefinition[]> {
-    const result = await this.client.listTools();
-    return result.tools.map(toMcpToolDefinition);
+    const tools: MCPToolDefinition[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 50; page += 1) {
+      const result = await this.client.listTools(cursor === undefined ? undefined : { cursor });
+      for (const tool of result.tools) {
+        tools.push(toMcpToolDefinition(tool));
+      }
+      if (!result.nextCursor || result.nextCursor === cursor) break;
+      cursor = result.nextCursor;
+    }
+    return tools;
   }
 
   async callTool(
@@ -143,11 +152,14 @@ export class HttpMcpClient implements MCPClient {
     return toMcpToolResult(result);
   }
 
-  private closeStartedClient(): Promise<void> {
-    if (this.closing !== undefined) return this.closing;
-    if (!this.started) return Promise.resolve();
+  private closeStartedClient(forcePostConnect: boolean): Promise<void> {
+    if (!forcePostConnect && this.closing !== undefined) return this.closing;
+    if (!forcePostConnect && !this.started) return Promise.resolve();
     this.started = false;
-    const closing = Promise.resolve().then(() => this.client.close());
+    const prior = this.closing;
+    const closing = Promise.resolve(prior)
+      .catch(() => undefined)
+      .then(() => this.client.close());
     this.closing = closing;
     return closing;
   }

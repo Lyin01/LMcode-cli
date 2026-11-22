@@ -795,7 +795,7 @@ export interface SessionStore {
   ) => Promise<void>
   queueComposerCommand: (sessionId: string, command: PendingComposerCommand) => void
   takeComposerCommand: (sessionId: string) => PendingComposerCommand | null
-  adoptSession: (summary: SessionSummary) => void
+  adoptSession: (summary: SessionSummary, options?: { readonly hydrated?: boolean }) => void
   addMessage: (msg: Message) => void
   addMessageToSession: (
     sessionId: string,
@@ -1080,6 +1080,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       permission: state.permissionPreference,
       contextTokens: 0,
       maxContextTokens: 128000,
+      usage: undefined,
     })
   },
 
@@ -1187,8 +1188,10 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     return command
   },
 
-  adoptSession: (summary) => {    forgottenSessions.delete(summary.id)
+  adoptSession: (summary, options) => {
+    forgottenSessions.delete(summary.id)
     const state = get()
+    const hydrated = options?.hydrated ?? true
     const newSession = createNewSession(summary.id, {
       title: summary.title,
       workDir: summary.workDir,
@@ -1205,24 +1208,34 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           messages: current.messages,
           isStreaming: current.isStreaming,
           streamStatus: current.streamStatus,
+          stepBaseline: current.stepBaseline ?? undefined,
           unread: false,
         }
       }
       delete bg[summary.id]
+      const hydratedSessions = { ...current.hydratedSessions }
+      if (hydrated) {
+        // A freshly created session has no on-disk history to backfill;
+        // marking it hydrated keeps the backfill from duplicating its
+        // first turn once that turn is persisted.
+        hydratedSessions[summary.id] = true
+      } else {
+        // Forked sessions (e.g. git worktree handoff) carry copied history on
+        // disk and must trigger history hydration when activated.
+        delete hydratedSessions[summary.id]
+      }
       return {
         bg,
         sessions: [
           newSession,
           ...current.sessions.filter((session) => session.id !== summary.id),
         ],
-        // A freshly adopted session has no on-disk history to backfill;
-        // marking it hydrated keeps the backfill from duplicating its
-        // first turn once that turn is persisted.
-        hydratedSessions: { ...current.hydratedSessions, [summary.id]: true },
+        hydratedSessions,
         currentSessionId: summary.id,
         messages: [],
         isStreaming: false,
         streamStatus: null,
+        stepBaseline: null,
         model: newSession.model ?? '',
         permission: newSession.permission,
         contextTokens: newSession.contextTokens,

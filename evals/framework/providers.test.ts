@@ -31,5 +31,27 @@ describe('resolveRealModel', () => {
       LMCODE_EVAL_MAX_CONTEXT: '128000',
     });
     expect(resolved.setup?.config.models?.['eval-model']?.maxContextSize).toBe(128000);
+    expect(resolved.setup?.config.models?.['eval-model']?.maxOutputSize).toBeUndefined();
+  });
+
+  it('forwards optional LMCODE_EVAL_MAX_OUTPUT and rejects invalid values', () => {
+    const ok = resolveRealModel({
+      LMCODE_EVAL_MODEL: 'deepseek/deepseek-v4.1-flash',
+      LMCODE_EVAL_API_KEY: 'sk-test',
+      LMCODE_EVAL_PROVIDER: 'openai',
+      LMCODE_EVAL_MAX_CONTEXT: '1000000',
+      LMCODE_EVAL_MAX_OUTPUT: '32768',
+    });
+    expect(ok.setup?.config.models?.['eval-model']?.maxOutputSize).toBe(32768);
+
+    const bad = resolveRealModel({
+      LMCODE_EVAL_MODEL: 'deepseek/deepseek-v4.1-flash',
+      LMCODE_EVAL_API_KEY: 'sk-test',
+      LMCODE_EVAL_PROVIDER: 'openai',
+      LMCODE_EVAL_MAX_CONTEXT: '1000000',
+      LMCODE_EVAL_MAX_OUTPUT: '0',
+    });
+    expect(bad.setup).toBeUndefined();
+    expect(bad.skipReason).toMatch(/LMCODE_EVAL_MAX_OUTPUT/);
   });
 });

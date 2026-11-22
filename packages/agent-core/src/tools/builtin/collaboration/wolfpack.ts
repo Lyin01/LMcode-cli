@@ -130,36 +130,32 @@ export class WolfPackTool implements BuiltinTool<WolfPackToolInput> {
     const profileName = args.subagent_type ?? 'coder';
     const template = args.prompt_template;
 
-    // Spawn all subagents in parallel
-    const handlePromises = args.items.map(
-      async (item): Promise<{ item: string; handle: SubagentHandle }> => {
-        ctx.signal.throwIfAborted();
-        // Replacer function (not a string replacement) so `$&`, `$1`, `$'`
-        // etc. inside an item stay literal instead of being interpreted as
-        // replacement patterns.
-        const prompt = template.replace(/\{\{item\}\}/g, () => item);
-        const handle = await this.subagentHost.spawn(profileName, {
-          parentToolCallId: ctx.toolCallId,
-          prompt,
-          description: `${args.description}: ${item}`,
-          runInBackground: false,
-          signal: ctx.signal,
-        });
-        return { item, handle };
-      },
-    );
-
-    const handleResults = await Promise.allSettled(handlePromises);
-
-    // Wait for all completions
-    const completionPromises = handleResults.map(
-      async (settled, index): Promise<{ item: string; result: string; success: boolean; agentId?: string }> => {
-        if (settled.status === 'rejected') {
-          const msg = settled.reason instanceof Error ? settled.reason.message : String(settled.reason);
-          return { item: args.items[index]!, result: `Spawn failed: ${msg}`, success: false };
+    // Spawn and await each subagent in one per-item pipeline so an early
+    // rejection on `handle.completion` while other items are still spawning
+    // can never become an unhandled promise rejection.
+    const itemPromises = args.items.map(
+      async (
+        item,
+      ): Promise<{ item: string; result: string; success: boolean; agentId?: string }> => {
+        let handle: SubagentHandle;
+        try {
+          ctx.signal.throwIfAborted();
+          // Replacer function (not a string replacement) so `$&`, `$1`, `$'`
+          // etc. inside an item stay literal instead of being interpreted as
+          // replacement patterns.
+          const prompt = template.replace(/\{\{item\}\}/g, () => item);
+          handle = await this.subagentHost.spawn(profileName, {
+            parentToolCallId: ctx.toolCallId,
+            prompt,
+            description: `${args.description}: ${item}`,
+            runInBackground: false,
+            signal: ctx.signal,
+          });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          return { item, result: `Spawn failed: ${msg}`, success: false };
         }
 
-        const { item, handle } = settled.value;
         try {
           const completion = await handle.completion;
           return {
@@ -169,31 +165,26 @@ export class WolfPackTool implements BuiltinTool<WolfPackToolInput> {
             agentId: handle.agentId,
           };
         } catch (error) {
-          let message: string;
-          if (isAbortError(error)) {
-            message = 'The subagent was stopped before it finished.';
-          } else {
-            message = error instanceof Error ? error.message : String(error);
-          }
+          const message = isAbortError(error)
+            ? 'The subagent was stopped before it finished.'
+            : error instanceof Error
+              ? error.message
+              : String(error);
           return { item, result: message, success: false, agentId: handle.agentId };
         }
       },
     );
 
-    const completions = await Promise.allSettled(completionPromises);
+    const completions = await Promise.allSettled(itemPromises);
 
     const aggregateItems = completions.map((settled, index): WolfPackAggregateItem => {
       if (settled.status === 'fulfilled') return settled.value;
-      const handleResult = handleResults[index];
-      const agentId =
-        handleResult?.status === 'fulfilled' ? handleResult.value.handle.agentId : undefined;
       const message =
         settled.reason instanceof Error ? settled.reason.message : String(settled.reason);
       return {
         item: args.items[index]!,
         result: `Completion failed: ${message}`,
         success: false,
-        agentId,
       };
     });
 

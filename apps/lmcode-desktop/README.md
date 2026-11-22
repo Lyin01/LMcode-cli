@@ -2,6 +2,15 @@
 
 LMCODE 的 Electron 桌面客户端。它复用 `@lmcode-cli/lmcode-sdk` 运行 Agent，会话、目标、审批、MCP、记忆和后台任务与 CLI/TUI 使用同一套核心能力。
 
+## 0.9.25
+
+完成第二轮全栈 RSI（桌面端主进程/渲染器、执行环境 `jian`、权限与沙箱安全、会话/MCP/Hook 生命周期与工具 Schema 预算瘦身），实测 7 项真实模型基准全通（7/7），总 Token 首次压至 100 万以内（较基线下降 **37.5%**，耗时缩短 **30.2%**，非 `Bash` 工具错误清零）。
+
+- **桌面端渲染性能与交互修复（`lmcode-desktop`）**：缓存 `MessageList` 行级 `ResizeObserver` 回调消除流式输出期间的 60Hz 抖动；修复 `MessageItem` Hook 顺序违规并拆分 `memo` 化 `<MarkdownSegment>` 避免重复解析历史段落；过滤子代理高频事件避免击穿主进程与远程桥接的 16ms 批处理器并防止子代理结束误清主会话活跃标记；修复 `/revoke`/重新生成时的历史缓存陈旧、Worktree 分叉会话历史未加载、审批/提问弹窗死锁、`TerminalPanel` 输出抢焦点、`project-terminal` 启动失败关停卡顿及 `artifact-feed` 内存泄漏。
+- **桌面端与核心安全边界加固**：限制 `.xlsx` 列引用上限（16,384 列）防止恶意表格 OOM；封堵远程访问守卫中的尾随点域名（`localhost.`）与 IPv4 兼容/映射 IPv6（`[::127.0.0.1]`）SSRF 绕过；修复无 `accesses` 声明的 `Bash`/MCP 工具绕过 `read-only`/`workspace-write` 文件沙箱的漏洞；修正权限 glob 跨 `/` 与隐藏文件匹配、收紧带参数模式 `allow` 规则对无匹配器工具的默认放行，以及封堵 Windows NTFS ADS（`::$DATA`）敏感文件绕过。
+- **Windows 执行、持久化、MCP 与生命周期稳健性（`jian` / `agent-core` / `node-sdk`）**：避免 Windows 已退出进程 PID 复用误杀并为无头进程超时/取消补齐 `/T /F` 升级（消除 5s 卡顿）；修复 Git Bash 探测、WSL `bash.exe` 误判与带引号 `PATH`；为 `wire.jsonl` 增加尾部残行截断恢复与 Windows 瞬态锁重试，`writeBlob` 改为原子写盘；封堵会话关闭后的僵尸轮次与并发 `resumeSession`、`WolfPack` 未捕获拒绝、`AgentTool` 后台取消与 Hook 信号退出码竞态；修复 MCP 工具哈希符号位与 Rust 侧对齐、连接中断进程泄漏、`listTools` 分页与并发重连去重。
+- **工具预算瘦身与内建工具体验**：移除工具参数 `$schema` 样板，对空闲态模式/后台/定时/目标工具按会话状态门控暴露（常规会话每步额外省约 16.6 KB / 4,200+ Token 且保持前缀缓存稳定），精简冗余工具说明并清理子代理 YAML 中的无效工具项；增强 `Edit` 失配上下文与编码诊断、并行化 `Glob`/`listDirectory` `stat()` 并剪枝 `.git`/`node_modules`/`target`、修复 Windows LSP `file:///e%3A/...` 5 秒诊断超时，以及为 `FetchURL`/`WebSearch` 透传取消信号并净化 HTML 回退文本。
+
 ## 0.9.24
 
 对 Agent Core、LLM 协议层（`liumir`）与长期记忆子系统（`memory`）完成系统性性能优化与稳健性加固，实测基准单步 Token 消耗下降约 30%–40% 且保持 100% 任务通过率。

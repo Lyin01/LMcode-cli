@@ -54,16 +54,21 @@ function comparable(path: string): string {
  * more often than a real POSIX file, and flagging it is the safe direction.
  */
 function normalizeWindowsBasename(name: string): string {
-  return name.replace(/[ .]+$/, '');
+  // Strip NTFS Alternate Data Streams (`:$DATA`, `::$DATA`, `:stream`) first,
+  // then strip trailing spaces/dots that Windows silently folds away on create.
+  const colonIdx = name.indexOf(':');
+  const withoutAds = colonIdx > 0 ? name.slice(0, colonIdx) : name;
+  return withoutAds.replace(/[ .]+$/, '');
 }
 
 export function isSensitiveFile(path: string): boolean {
   // 无限制模式：本机所有者已授权读取任何文件（含 .env / SSH 私钥 / 云凭据）。
   if (isUnrestrictedMode()) return false;
 
-  const name = normalizeWindowsBasename(basename(path));
+  const normalizedPath = path.replaceAll('\\', '/');
+  const name = normalizeWindowsBasename(basename(normalizedPath));
   const comparableName = comparable(name);
-  const comparablePath = comparable(path);
+  const comparablePath = comparable(normalizedPath);
 
   if (ENV_EXEMPTIONS.has(comparableName)) return false;
   if (PUBLIC_KEY_BASENAMES.has(comparableName)) return false;

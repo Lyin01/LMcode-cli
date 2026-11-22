@@ -35,7 +35,14 @@ abstract class UserConfiguredPermissionPolicy {
         toolName: context.toolCall.name,
         execution: context.execution,
       });
-      if (match !== undefined) return match;
+      if (match === undefined) continue;
+      // Never fail open: an `allow` rule with explicit argument constraints
+      // (e.g. `mcp__fs__write(/tmp/**)`) cannot be verified on a matcher-less
+      // tool, so it must not silently approve arbitrary arguments.
+      if (decision === 'allow' && match.strategy === 'tool_name_only' && match.hasRuleArgs) {
+        continue;
+      }
+      return match;
     }
     return;
   }

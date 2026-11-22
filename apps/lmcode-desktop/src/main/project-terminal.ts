@@ -227,14 +227,20 @@ export class ProjectTerminalManager {
     // event — which Node turns into an uncaught exception that crashes the
     // whole main process. The 'close' handler below already reports the exit.
     child.stdin.on('error', () => {})
-    child.once('error', (error) => {
-      forward('system', `\n[终端启动失败：${error.message}]\n`)
-    })
-    child.once('close', (code) => {
+    let finalized = false
+    const finalize = (systemLine: string): void => {
+      if (finalized) return
+      finalized = true
       if (this.terminals.get(sessionId) === entry) this.terminals.delete(sessionId)
-      forward('system', `\n[终端已退出，代码 ${code ?? 'unknown'}]\n`)
+      forward('system', systemLine)
       batcher.dispose()
       exit.resolve()
+    }
+    child.once('error', (error) => {
+      finalize(`\n[终端启动失败：${error.message}]\n`)
+    })
+    child.once('close', (code) => {
+      finalize(`\n[终端已退出，代码 ${code ?? 'unknown'}]\n`)
     })
 
     forward('system', `[${shell.label} · ${workDir}]\n`)

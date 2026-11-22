@@ -110,7 +110,12 @@ export class LmcodeHarness {
     this.activeSessions.set(session.id, session);
     await this.rejectStartedSessionIfClosing(session);
     if (planMode === true) {
-      await session.setPlanMode(true);
+      try {
+        await session.setPlanMode(true);
+      } catch (error) {
+        await session.close().catch(() => undefined);
+        throw error;
+      }
       await this.rejectStartedSessionIfClosing(session);
     }
     return session;
@@ -125,6 +130,9 @@ export class LmcodeHarness {
       // Close has started: wait it out so callers never reuse a dying object,
       // then resume a fresh Session from disk.
       await active.close().catch(() => undefined);
+      this.assertOpen();
+      const refreshed = this.activeSessions.get(id);
+      if (refreshed !== undefined && !refreshed.isClosed) return refreshed;
     }
     const pending = this.pendingSessionsById.get(id);
     if (pending !== undefined) return pending;

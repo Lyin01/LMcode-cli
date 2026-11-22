@@ -23,6 +23,58 @@ import type { JianProcess } from './process';
 import type { StatResult } from './types';
 
 const isWindows: boolean = process.platform === 'win32';
+const TASKKILL_TIMEOUT_MS = 3_000;
+
+let taskkillQueue: Promise<void> = Promise.resolve();
+
+function resolveTaskkillExecutable(): string {
+  const systemRoot = process.env['SystemRoot']?.trim();
+  return systemRoot && systemRoot.length > 0
+    ? `${systemRoot}\\System32\\taskkill.exe`
+    : 'taskkill';
+}
+
+function runTaskkillOnce(args: readonly string[]): Promise<{ code: number | null; errored: boolean }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (code: number | null, errored: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, errored });
+    };
+    const killer = spawn(resolveTaskkillExecutable(), [...args], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    const timer = setTimeout(() => {
+      try {
+        killer.kill();
+      } catch {
+        // Best-effort cleanup of a stalled taskkill.exe.
+      }
+      finish(null, true);
+    }, TASKKILL_TIMEOUT_MS);
+    timer.unref?.();
+    killer.once('error', () => finish(null, true));
+    killer.once('close', (code) => finish(code, false));
+  });
+}
+
+/**
+ * Serialize `taskkill.exe` invocations on Windows to prevent known OS-level
+ * deadlocks when multiple child process trees are torn down concurrently.
+ */
+function runTaskkillSerialized(
+  args: readonly string[],
+): Promise<{ code: number | null; errored: boolean }> {
+  const next = taskkillQueue.then(() => runTaskkillOnce(args));
+  taskkillQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
 
 /**
  * Decide whether a spawn of `command` should pass `windowsVerbatimArguments`.
@@ -69,15 +121,22 @@ class LocalProcess implements JianProcess {
     this.stderr = new BufferedReadable(child.stderr);
     this.pid = child.pid ?? -1;
 
-    this._exitPromise = new Promise<number>((resolve, reject) => {
-      child.on('exit', (code: number | null) => {
-        this._exitCode = code ?? -1;
-        resolve(this._exitCode);
+    if (child.exitCode !== null || child.signalCode !== null) {
+      this._exitCode = child.exitCode ?? -1;
+      this._exitPromise = Promise.resolve(this._exitCode);
+    } else {
+      this._exitPromise = new Promise<number>((resolve, reject) => {
+        child.on('exit', (code: number | null) => {
+          this._exitCode = code ?? -1;
+          resolve(this._exitCode);
+        });
+        child.on('error', (error: Error) => {
+          reject(error);
+        });
       });
-      child.on('error', (error: Error) => {
-        reject(error);
-      });
-    });
+      // Prevent unhandled rejection if the child errors before a caller awaits wait().
+      this._exitPromise.catch(() => undefined);
+    }
   }
 
   get exitCode(): number | null {
@@ -88,35 +147,57 @@ class LocalProcess implements JianProcess {
     return this._exitPromise;
   }
 
-  kill(signal?: NodeJS.Signals): Promise<void> {
-    // Reject if the process never actually started (spawn failed).
-    // pid <= 0 indicates ChildProcess.pid was undefined, which happens
-    // when spawn() fails to find/execute the command. Calling
-    // process.kill(-1, ...) on POSIX would signal the entire process
-    // group, potentially killing unrelated processes.
-    if (this.pid <= 0) {
-      return Promise.resolve();
+  async kill(signal?: NodeJS.Signals): Promise<void> {
+    // Reject if the process never actually started (spawn failed) or has
+    // already exited (prevents killing a recycled PID on Windows/POSIX).
+    if (
+      this.pid <= 0 ||
+      this._exitCode !== null ||
+      this._child.exitCode !== null ||
+      this._child.signalCode !== null
+    ) {
+      return;
     }
 
     // On Windows, `ChildProcess.kill()` only signals the shell parent, leaving
-    // grandchildren alive. Use `taskkill /T` so the caller's graceful and force
-    // kill phases apply to the whole process tree.
+    // grandchildren alive. Use serialized `taskkill /T` with a bounded timeout
+    // so concurrent teardowns cannot deadlock taskkill.exe.
     if (isWindows) {
       const useForce = signal === 'SIGKILL';
       const taskkillArgs = useForce
         ? ['/T', '/F', '/PID', String(this.pid)]
         : ['/T', '/PID', String(this.pid)];
-      return new Promise<void>((resolve) => {
-        const killer = spawn('taskkill', taskkillArgs, {
-          stdio: 'ignore',
-          windowsHide: true,
-        });
-        const done = (): void => {
-          resolve();
-        };
-        killer.once('error', done);
-        killer.once('close', done);
-      });
+      const result = await runTaskkillSerialized(taskkillArgs);
+      if (
+        !useForce &&
+        !result.errored &&
+        result.code !== 0 &&
+        this._exitCode === null &&
+        this._child.exitCode === null &&
+        this._child.signalCode === null
+      ) {
+        // Headless console processes (e.g. bash.exe/node.exe with windowsHide)
+        // have no window loop and reject graceful `taskkill /T` immediately
+        // (exit code 128). Escalate to `/T /F` instead of stalling callers for
+        // the full grace period.
+        const forced = await runTaskkillSerialized(['/T', '/F', '/PID', String(this.pid)]);
+        if (forced.errored) {
+          try {
+            this._child.kill();
+          } catch {
+            // Best-effort fallback.
+          }
+        }
+        return;
+      }
+      if (result.errored) {
+        try {
+          this._child.kill();
+        } catch {
+          // Best-effort fallback.
+        }
+      }
+      return;
     }
 
     // On POSIX, `detached:true` makes the child a process-group leader
@@ -265,7 +346,14 @@ export class LocalJian implements Jian {
     const resolved = this._resolvePath(path);
     const caseSensitive = options?.caseSensitive ?? this.pathClass() !== 'win32';
     const normalizedPattern = this.pathClass() === 'win32' ? pattern.replaceAll('\\', '/') : pattern;
-    const patternParts = normalizedPattern.split('/');
+    // Strip redundant `.` / empty segments (e.g. `./src/*.ts`, `a//b`, trailing `/`)
+    // and collapse consecutive `**` (`**/**` -> `**`) to avoid O(2^depth) traversal.
+    const patternParts: string[] = [];
+    for (const part of normalizedPattern.split('/')) {
+      if (part === '' || part === '.') continue;
+      if (part === '**' && patternParts.at(-1) === '**') continue;
+      patternParts.push(part);
+    }
     yield* this._globWalk(resolved, patternParts, caseSensitive);
   }
 

@@ -82,6 +82,12 @@ export function startInboxFeed(deps: InboxFeedDeps): () => void {
       .pendingInteractions.filter((interaction) => interaction.kind === 'approval')
       .map((interaction) => interaction.payload.requestId),
   )
+  let pendingQuestionIds = new Set(
+    sessionStore
+      .getState()
+      .pendingInteractions.filter((interaction) => interaction.kind === 'question')
+      .map((interaction) => interaction.payload.requestId),
+  )
   let subagentStatuses = new Map(
     subagentStore.getState().agents.map((agent) => [agent.subagentId, agent.status]),
   )
@@ -164,6 +170,35 @@ export function startInboxFeed(deps: InboxFeedDeps): () => void {
       }
     }
     pendingApprovalIds = nextApprovalIds
+
+    // 提问：后台/定时会话发起 AskUserQuestion 时同样生成收件箱条目，
+    // 并在回答或取消后自动标记已读，避免 5 分钟无感知超时。
+    const nextQuestionIds = new Set(
+      state.pendingInteractions
+        .filter((interaction) => interaction.kind === 'question')
+        .map((interaction) => interaction.payload.requestId),
+    )
+    for (const interaction of state.pendingInteractions) {
+      if (interaction.kind !== 'question') continue
+      const { requestId, sessionId, request } = interaction.payload
+      if (pendingQuestionIds.has(requestId)) continue
+      const firstQuestion = request.questions[0]?.question
+      inboxStore.getState().add({
+        id: `question-pending:${requestId}`,
+        type: 'question-pending',
+        sessionId,
+        projectDir: sessionWorkDir(state, sessionId),
+        title: `需要回答：${firstQuestion || '会话提问'}`,
+        body: request.questions.length > 1 ? `共 ${request.questions.length} 个问题` : undefined,
+        outcome: 'info',
+      })
+    }
+    for (const requestId of pendingQuestionIds) {
+      if (!nextQuestionIds.has(requestId)) {
+        inboxStore.getState().markRead(`question-pending:${requestId}`)
+      }
+    }
+    pendingQuestionIds = nextQuestionIds
   }
 
   const handleSubagentState = (state: SubagentStore): void => {

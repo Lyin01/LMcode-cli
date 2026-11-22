@@ -251,4 +251,26 @@ describe('LocalFetchURLProvider hostname SSRF guard', () => {
     await expect(provider.fetch('http://127.1/')).rejects.toThrow(/private address/i);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
+
+  it('passes through JSON bodies verbatim and strips script/style tags on HTML fallback', async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(htmlResponse('{"ok":true}', 'application/json; charset=utf-8'))
+      .mockResolvedValueOnce(
+        htmlResponse(
+          '<html><body><script>window.__HUGE_JS__ = 1;</script><style>.a{color:red}</style><main>Real content</main></body></html>',
+          'text/html; charset=utf-8',
+        ),
+      );
+    const provider = new LocalFetchURLProvider({ fetchImpl });
+
+    await expect(provider.fetch('https://api.example.com/status')).resolves.toEqual({
+      content: '{"ok":true}',
+      kind: 'passthrough',
+    });
+    const extracted = await provider.fetch('https://docs.example.com/page');
+    expect(extracted.content).toContain('Real content');
+    expect(extracted.content).not.toContain('__HUGE_JS__');
+    expect(extracted.content).not.toContain('color:red');
+  });
 });

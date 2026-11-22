@@ -28,9 +28,11 @@ import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import type { Jian, JianProcess } from '@lmcode-cli/jian';
+import { isAbsolute, resolve } from 'pathe';
 import { z } from 'zod';
 
 import type { BuiltinTool } from '../../../agent/tool';
+import { ToolAccesses } from '../../../loop/tool-access';
 import type { ExecutableToolResult, ToolExecution } from '../../../loop/types';
 import { isUnrestrictedMode } from '../../../config/unrestricted';
 import { renderPrompt } from '../../../utils/render-prompt';
@@ -159,8 +161,40 @@ function rejectDangerousCommand(
   };
 }
 
+function stripQuotedLiteralsForValidation(command: string): string {
+  // Replace single- and double-quoted literal payloads with empty quotes so
+  // commit messages or search patterns like `git commit -m "fix pkill node"`
+  // do not trip dangerous-command regex guards.
+  let out = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (quote === null) {
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        out += ch;
+      } else {
+        out += ch;
+      }
+    } else if (ch === quote) {
+      if (quote === '"' && isPrecededByOddBackslashes(command, i)) continue;
+      out += ch;
+      quote = null;
+    }
+  }
+  return out;
+}
+
+function isPrecededByOddBackslashes(text: string, index: number): boolean {
+  let count = 0;
+  for (let j = index - 1; j >= 0 && text[j] === '\\'; j -= 1) {
+    count += 1;
+  }
+  return count % 2 === 1;
+}
+
 function validateCommand(command: string, isWindows: boolean): ExecutableToolResult | null {
-  const cmd = command;
+  const cmd = stripQuotedLiteralsForValidation(command);
 
   // kill -9 -1 / kill -KILL -1 — signal all processes (POSIX)
   if (/\bkill\s+-9\s+-1\b/.test(cmd) || /\bkill\s+-KILL\s+-1\b/.test(cmd)) {
@@ -327,18 +361,25 @@ export class BashTool implements BuiltinTool<BashInput> {
     this.description = this.allowBackground ? rendered : withoutBackgroundDescription(rendered);
   }
 
+  private resolveEffectiveCwd(requestedCwd: string | undefined): string {
+    if (requestedCwd === undefined || requestedCwd.length === 0) return this.cwd;
+    return isAbsolute(requestedCwd) ? requestedCwd : resolve(this.cwd, requestedCwd);
+  }
+
   resolveExecution(args: BashInput): ToolExecution {
     const desc = args.description?.trim();
     const preview =
       desc || (args.command.length > 50 ? `${args.command.slice(0, 50)}…` : args.command);
+    const effectiveCwd = this.resolveEffectiveCwd(args.cwd);
     return {
       description: args.run_in_background
         ? `Starting background: ${preview}`
         : `Running: ${preview}`,
+      accesses: ToolAccesses.all(),
       display: {
         kind: 'command',
         command: args.command,
-        cwd: args.cwd ?? this.cwd,
+        cwd: effectiveCwd,
         description: args.description,
         language: 'bash',
       },
@@ -411,7 +452,7 @@ export class BashTool implements BuiltinTool<BashInput> {
     let proc: JianProcess;
     const command = this.isWindowsBash ? rewriteWindowsNullRedirect(args.command) : args.command;
     try {
-      const effectiveCwd = args.cwd ?? this.cwd;
+      const effectiveCwd = this.resolveEffectiveCwd(args.cwd);
       proc = await this.spawn(effectiveCwd, command);
     } catch (error) {
       return {
@@ -516,7 +557,7 @@ export class BashTool implements BuiltinTool<BashInput> {
     let proc: JianProcess;
     const command = this.isWindowsBash ? rewriteWindowsNullRedirect(args.command) : args.command;
     try {
-      const effectiveCwd = args.cwd ?? this.cwd;
+      const effectiveCwd = this.resolveEffectiveCwd(args.cwd);
       proc = await this.spawn(effectiveCwd, command);
     } catch (error) {
       reservation.release();
@@ -632,16 +673,19 @@ function isStreamTeardownError(err: unknown): boolean {
 }
 
 const STREAM_LINE_BUFFER_SOFT_CAP_BYTES = 64 * 1024;
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+const UTF8_LOSSY_DECODER = new TextDecoder('utf-8', { fatal: false });
+const GB18030_DECODER = new TextDecoder('gb18030', { fatal: false });
 
 function decodeLineBytes(bytes: Uint8Array, allowGb18030Fallback: boolean): string {
   if (bytes.length === 0) return '';
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return UTF8_FATAL_DECODER.decode(bytes);
   } catch {
     if (allowGb18030Fallback) {
-      return new TextDecoder('gb18030', { fatal: false }).decode(bytes);
+      return GB18030_DECODER.decode(bytes);
     }
-    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    return UTF8_LOSSY_DECODER.decode(bytes);
   }
 }
 
@@ -683,10 +727,12 @@ async function readStreamIntoBuilder(
       return;
     }
     if (pending.length >= STREAM_LINE_BUFFER_SOFT_CAP_BYTES) {
-      // Back up to a valid UTF-8 character boundary so we never split a
-      // multi-byte UTF-8 sequence (which would trigger a false GB18030 fallback).
+      // Back up at most 3 bytes to a UTF-8 lead byte so we never split a valid
+      // multi-byte UTF-8 sequence, while guaranteeing progress on binary data
+      // containing runs of 0x80..0xBF bytes without newlines.
       let cut = pending.length - 4;
-      while (cut > 0 && (pending[cut]! & 0xc0) === 0x80) {
+      const minCut = Math.max(0, cut - 3);
+      while (cut > minCut && (pending[cut]! & 0xc0) === 0x80) {
         cut -= 1;
       }
       if (cut > 0) {
@@ -768,8 +814,9 @@ export function rewriteWindowsNullRedirect(command: string): string {
         segmentStart = i;
       }
     } else if (ch === quote) {
-      // A backslash escapes a double quote; single quotes have no escapes.
-      if (quote === '"' && command[i - 1] === '\\') continue;
+      // Only an odd run of backslashes escapes a double quote (`"C:\\"` closes
+      // the string; `"a\"b"` stays inside). Single quotes have no escapes.
+      if (quote === '"' && isPrecededByOddBackslashes(command, i)) continue;
       flush(i + 1);
       quote = null;
       segmentStart = i + 1;

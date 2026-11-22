@@ -16,7 +16,4 @@ tools:
   - MultiEdit
   - WebSearch
   - FetchURL
-  - MemoryLookup
-  - MemoryConsolidatePlan
-  - MemoryConsolidateApply
   - mcp__*

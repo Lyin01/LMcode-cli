@@ -77,6 +77,8 @@ export interface RunTelemetry {
   readonly retries: number;
   readonly stormBreakerBlocks: number;
   readonly toolCounts: Readonly<Record<string, number>>;
+  /** Up to 5 compact `"ToolName: first line of error"` diagnostics for failed tool calls. */
+  readonly toolErrorSamples?: readonly string[] | undefined;
 }
 
 /** One row in the results table. */

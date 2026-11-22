@@ -15,21 +15,67 @@ interface PathMatchSemantics {
   readonly pathClass: PathClass;
 }
 
+function escapeRegexChar(ch: string): string {
+  return ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function wildcardStringMatches(value: string, pattern: string, nocase: boolean): boolean {
+  let out = '^';
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === '\\' && i + 1 < pattern.length) {
+      out += escapeRegexChar(pattern[i + 1]!);
+      i += 1;
+      continue;
+    }
+    if (ch === '*') {
+      while (pattern[i + 1] === '*') i += 1;
+      out += '[\\s\\S]*';
+      continue;
+    }
+    if (ch === '?') {
+      out += '[\\s\\S]';
+      continue;
+    }
+    out += escapeRegexChar(ch);
+  }
+  out += '$';
+  return new RegExp(out, nocase ? 'i' : '').test(value);
+}
+
 /**
  * Match ordinary string fields, like command text or search patterns.
- * `*` and `**` work as wildcards, but the value is not treated as a file path.
+ * `*` and `**` work as wildcards across all characters (including `/` and
+ * newlines), so rules like `Bash(rm *)` match `rm -rf /`.
  */
 export function globMatch(value: string, pattern: string, options?: { nocase?: boolean }): boolean {
-  if (picomatch.isMatch(value, pattern, options)) return true;
+  const nocase = options?.nocase === true;
+  if (wildcardStringMatches(value, pattern, nocase)) return true;
+  if (picomatch.isMatch(value, pattern, { ...options, dot: true })) return true;
 
   const normalizedValue = stripLeadingDotSlash(value);
   const normalizedPattern = stripLeadingDotSlash(pattern);
   if (normalizedValue === value && normalizedPattern === pattern) return false;
-  return picomatch.isMatch(normalizedValue, normalizedPattern, options);
+  return (
+    wildcardStringMatches(normalizedValue, normalizedPattern, nocase) ||
+    picomatch.isMatch(normalizedValue, normalizedPattern, { ...options, dot: true })
+  );
 }
 
 function stripLeadingDotSlash(value: string): string {
   return value.startsWith('./') ? value.slice(2) : value;
+}
+
+function matchPathPattern(value: string, pattern: string, nocase: boolean): boolean {
+  // Always enable `dot: true` so path rules such as `/repo/**` also match
+  // dotfiles and dot-directories (`.env`, `.git/config`, `.github/**`).
+  const opts = { nocase, dot: true };
+  if (picomatch.isMatch(value, pattern, opts)) return true;
+
+  const normalizedValue = stripLeadingDotSlash(value);
+  const normalizedPattern = stripLeadingDotSlash(pattern);
+  if (normalizedValue === value && normalizedPattern === pattern) return false;
+  return picomatch.isMatch(normalizedValue, normalizedPattern, opts);
 }
 
 /**
@@ -48,11 +94,11 @@ export function pathGlobMatch(
   // `caseInsensitivePaths` option always wins over the derived default.
   const nocase = pathOptions?.caseInsensitivePaths ?? (semantics.pathClass === 'win32');
 
-  if (globMatch(value, pattern, { nocase })) return true;
+  if (matchPathPattern(value, pattern, nocase)) return true;
 
   for (const valueVariant of pathVariants(value, semantics, pathOptions)) {
     for (const patternVariant of pathVariants(pattern, semantics, pathOptions)) {
-      if (globMatch(valueVariant, patternVariant, { nocase })) return true;
+      if (matchPathPattern(valueVariant, patternVariant, nocase)) return true;
     }
   }
   return false;

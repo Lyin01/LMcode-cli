@@ -29,6 +29,8 @@ const BUILTIN_PERCENT_FORMAT_IDS = new Set([9, 10])
 
 const XML_TOKENS = /<[^>]*>|[^<]+/g
 const XML_ENTITY_PATTERN = /&(?:#x([0-9a-fA-F]+)|#([0-9]+)|(amp|lt|gt|quot|apos));/g
+/** Excel ECMA-376 hard limit: columns A (0) through XFD (16383). */
+const MAX_XLSX_COLUMNS = 16_384
 
 // ── Shared XML helpers ────────────────────────────────────────────────
 
@@ -380,8 +382,15 @@ function appendSheetRows(
   const flushRow = (): void => {
     if (!rowOpen) return
     rowOpen = false
+    if (budget.isFull || maxColumn < 0) {
+      cells = new Map()
+      maxColumn = -1
+      cursorColumn = -1
+      return
+    }
+    const cappedMaxColumn = Math.min(maxColumn, MAX_XLSX_COLUMNS - 1)
     const values: string[] = []
-    for (let index = 0; index <= maxColumn; index += 1) values.push(cells.get(index) ?? '')
+    for (let index = 0; index <= cappedMaxColumn; index += 1) values.push(cells.get(index) ?? '')
     while (values.length > 0 && values[values.length - 1] === '') values.pop()
     budget.append(values.join('\t'))
     budget.append('\n')
@@ -439,7 +448,7 @@ function appendSheetRows(
         break
     }
     resetCell()
-    if (value === '') return
+    if (value === '' || column < 0 || column >= MAX_XLSX_COLUMNS) return
     cells.set(column, value)
     if (column > maxColumn) maxColumn = column
   }
@@ -466,7 +475,7 @@ function appendSheetRows(
             const reference = readAttribute(token, 'r')
             const parsedColumn = reference === null ? null : columnIndexFromReference(reference)
             cellColumn = parsedColumn ?? cursorColumn + 1
-            cursorColumn = cellColumn
+            cursorColumn = Math.min(cellColumn, MAX_XLSX_COLUMNS)
             const style = readAttribute(token, 's')
             const parsedStyle = Number.parseInt(style ?? '', 10)
             cellStyleIndex = Number.isInteger(parsedStyle) ? parsedStyle : -1
@@ -508,12 +517,15 @@ function appendSheetRows(
 function columnIndexFromReference(reference: string): number | null {
   const match = /^([A-Za-z]+)/.exec(reference)
   const letters = match?.[1]
-  if (letters === undefined) return null
+  // Excel supports up to 3-letter columns (XFD = 16384); reject wider refs before
+  // base-26 math so malformed spreadsheets cannot allocate huge sparse row arrays.
+  if (letters === undefined || letters.length > 3) return null
   let index = 0
   for (const char of letters.toUpperCase()) {
     index = index * 26 + (char.charCodeAt(0) - 0x40)
   }
-  return index - 1
+  const zeroBased = index - 1
+  return zeroBased >= 0 && zeroBased < MAX_XLSX_COLUMNS ? zeroBased : null
 }
 
 function formatNumericValue(raw: string): string {

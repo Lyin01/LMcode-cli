@@ -109,16 +109,9 @@ export class JsonFileStore {
     }
     try {
       chmodSync(tmp, 0o600);
-      // Windows `fs.rename` maps to MoveFileEx and fails with EPERM if the
-      // target is held by another handle. Pre-unlinking turns this into the
-      // POSIX-style "replace" case (same as `utils/fs.ts atomicWrite`).
-      if (process.platform === 'win32') {
-        try {
-          unlinkSync(target);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-        }
-      }
+      // Direct `renameSync` maps to `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`
+      // on Windows and preserves the previous credential file atomically until
+      // replacement succeeds — never pre-unlink `target` before renaming.
       renameSync(tmp, target);
     } catch (error) {
       try {

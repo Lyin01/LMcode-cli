@@ -104,12 +104,14 @@ export async function runHook(
       cwd: options.cwd,
       stdio: 'pipe',
       detached: process.platform !== 'win32',
+      windowsHide: true,
     });
   } catch (error) {
     return allowResult({ stderr: errorMessage(error) });
   }
 
   return new Promise<HookResult>((resolve) => {
+    const MAX_HOOK_OUTPUT_CHARS = 256 * 1024;
     let stdout = '';
     let stderr = '';
     let claimed = false;
@@ -134,6 +136,8 @@ export async function runHook(
 
     const terminateAndSettle = (result: HookResult): void => {
       if (!claim()) return;
+      child.stdout.destroy();
+      child.stderr.destroy();
       void terminateProcessTree(child).then(
         () => {
           resolve(result);
@@ -155,16 +159,22 @@ export async function runHook(
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
-      stdout += chunk;
+      if (stdout.length < MAX_HOOK_OUTPUT_CHARS) {
+        stdout += chunk.slice(0, MAX_HOOK_OUTPUT_CHARS - stdout.length);
+      }
     });
     child.stderr.on('data', (chunk: string) => {
-      stderr += chunk;
+      if (stderr.length < MAX_HOOK_OUTPUT_CHARS) {
+        stderr += chunk.slice(0, MAX_HOOK_OUTPUT_CHARS - stderr.length);
+      }
     });
     child.on('error', (error) => {
       settle(allowResult({ stdout, stderr: stderr + errorMessage(error) }));
     });
     child.on('close', (code) => {
-      settle(resultFromExitCode(code ?? 0, stdout, stderr));
+      // A process terminated by signal (`code === null`) did not exit cleanly;
+      // treat as non-zero so truncated stdout is never parsed as exit-0 output.
+      settle(resultFromExitCode(code ?? 1, stdout, stderr));
     });
 
     child.stdin.on('error', () => {});

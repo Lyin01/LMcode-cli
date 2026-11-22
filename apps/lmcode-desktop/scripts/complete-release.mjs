@@ -18,8 +18,11 @@
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { setDefaultResultOrder } from 'node:dns'
 import { createReadStream, existsSync, openAsBlob, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
+
+setDefaultResultOrder('ipv4first')
 
 const ROOT = resolve(import.meta.dirname, '..')
 const PACKAGE_PATH = join(ROOT, 'package.json')
@@ -180,16 +183,28 @@ async function main() {
   const installerName = `LMCODE-Setup-${version}.exe`
   const installerPath = join(OUTPUT_DIR, installerName)
 
-  const api = async (path, init = {}) =>
-    fetch(`https://api.github.com${path}`, {
-      ...init,
-      headers: {
-        accept: 'application/vnd.github+json',
-        authorization: `Bearer ${token}`,
-        'x-github-api-version': '2022-11-28',
-        ...init.headers,
-      },
-    })
+  const api = async (path, init = {}) => {
+    let lastError
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      try {
+        return await fetch(`https://api.github.com${path}`, {
+          ...init,
+          headers: {
+            accept: 'application/vnd.github+json',
+            authorization: `Bearer ${token}`,
+            'x-github-api-version': '2022-11-28',
+            ...init.headers,
+          },
+        })
+      } catch (err) {
+        lastError = err
+        if (attempt === 4) throw err
+        console.warn(`GitHub API ${init.method ?? 'GET'} ${path} failed (${err.message}), retrying (${attempt}/4)...`)
+        await new Promise((r) => setTimeout(r, 2000 * attempt))
+      }
+    }
+    throw lastError
+  }
 
   /** Uploads `filePath`, replacing an asset of the same name from a past attempt. */
   const uploadAsset = async (releaseId, filePath) => {

@@ -198,6 +198,7 @@ export class UpdateGoalTool implements BuiltinTool<UpdateGoalToolInput> {
     const goalTransition = goal.transitionSignal;
     const evidence = extractRecentEvidence(goal.getEvidenceContext(goalState.goalId));
 
+    const graderSignal = AbortSignal.any([signal, goalTransition]);
     let review: GoalReview;
     try {
       review = await this.grader(
@@ -205,11 +206,20 @@ export class UpdateGoalTool implements BuiltinTool<UpdateGoalToolInput> {
         goalState.objective,
         goalState.completionCriterion,
         evidence,
-        signal,
+        graderSignal,
       );
       signal.throwIfAborted();
     } catch (error) {
-      if (signal.aborted || isAbortError(error)) throw error;
+      if (signal.aborted || isAbortError(error)) {
+        if (!signal.aborted && goalTransition.aborted) {
+          return {
+            isError: true,
+            output:
+              'Goal changed while completion verification was running. The grader verdict was discarded.',
+          };
+        }
+        throw error;
+      }
       this.agent.log.warn('goal completion grader failed', { error });
       review = {
         outcome: 'failed',

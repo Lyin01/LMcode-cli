@@ -112,12 +112,11 @@ function fileAccesses(context: PermissionPolicyContext): ToolFileAccess[] {
   );
 }
 
-/** True when the tool declared opaque/unrestricted side effects (`kind: 'all'`). */
+/** True when the tool declared opaque/unrestricted side effects (`kind: 'all'` or omitted). */
 export function hasUnrestrictedAccess(context: PermissionPolicyContext): boolean {
-  return (
-    context.execution.accesses?.some(
-      (access): access is ToolResourceAccessAll => access.kind === 'all',
-    ) === true
+  if (context.execution.accesses === undefined) return true;
+  return context.execution.accesses.some(
+    (access): access is ToolResourceAccessAll => access.kind === 'all',
   );
 }
 

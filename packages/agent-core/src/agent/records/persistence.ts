@@ -1,5 +1,6 @@
 import { createReadStream } from 'node:fs';
-import { mkdir, open } from 'node:fs/promises';
+import { mkdir, open, truncate } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { dirname } from 'pathe';
 
 import { atomicWrite, syncDir } from '../../utils/fs';
@@ -62,6 +63,7 @@ export class FileSystemAgentRecordPersistence implements AgentRecordPersistence 
 
     let line = '';
     let lineNumber = 0;
+    let validBytes = 0;
     const stream = createReadStream(this.filePath, { encoding: 'utf8' });
     try {
       for await (const chunk of stream) {
@@ -69,6 +71,7 @@ export class FileSystemAgentRecordPersistence implements AgentRecordPersistence 
         let newlineIndex = line.indexOf('\n');
         while (newlineIndex !== -1) {
           const rawLine = line.slice(0, newlineIndex);
+          validBytes += Buffer.byteLength(rawLine, 'utf8') + 1;
           line = line.slice(newlineIndex + 1);
           lineNumber++;
 
@@ -92,7 +95,14 @@ export class FileSystemAgentRecordPersistence implements AgentRecordPersistence 
     if (line.length > 0) {
       lineNumber++;
       const record = parseRecordLine(line, lineNumber, this.filePath, true);
-      if (record !== undefined) yield record;
+      if (record !== undefined) {
+        yield record;
+      } else {
+        // Truncate the corrupted trailing partial line back to the last valid
+        // newline so the next `append()` cannot glue a new JSON object onto
+        // half-written garbage and permanently corrupt the file.
+        await truncate(this.filePath, validBytes).catch(() => undefined);
+      }
     }
   }
 
@@ -190,14 +200,26 @@ export class FileSystemAgentRecordPersistence implements AgentRecordPersistence 
       return;
     }
 
-    const fh = await open(this.filePath, 'a');
-    try {
-      if (content.length > 0) {
-        await fh.writeFile(content, 'utf8');
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        const fh = await open(this.filePath, 'a');
+        try {
+          if (content.length > 0) {
+            await fh.writeFile(content, 'utf8');
+          }
+          await fh.sync();
+        } finally {
+          await fh.close();
+        }
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        const transient =
+          process.platform === 'win32' &&
+          (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES');
+        if (!transient || attempt === 4) throw error;
+        await delay(20 * (attempt + 1));
       }
-      await fh.sync();
-    } finally {
-      await fh.close();
     }
 
     if (!this.directorySynced) {

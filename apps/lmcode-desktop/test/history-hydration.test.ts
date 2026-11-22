@@ -103,6 +103,23 @@ describe('desktop session history hydration', () => {
     expect(state.hydratedSessions['session-c']).toBe(true)
   })
 
+  it('leaves forked sessions unhydrated when adopted with hydrated: false', () => {
+    useSessionStore.getState().adoptSession(
+      {
+        id: 'session-fork',
+        workDir: 'C:/repo-fork',
+        sessionDir: 'C:/repo-fork/.lmcode',
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      { hydrated: false },
+    )
+
+    const state = useSessionStore.getState()
+    expect(state.currentSessionId).toBe('session-fork')
+    expect(state.hydratedSessions['session-fork']).toBeUndefined()
+  })
+
   it('ignores late history for a session deleted while the backfill was in flight', () => {
     // removeDeletedSession already cleared the bg slice and hydration marker;
     // a tardy getSessionHistory resolution must not resurrect either one.

@@ -34,7 +34,7 @@ promptVars:
     - Anticipate the reader's next three questions and address them proactively.
 
     ### Sources and Evidence
-    - For data claims, cite the source. Prefer: `SearchWeb`, `FetchURL`, or files provided by the caller.
+    - For data claims, cite the source. Prefer: `WebSearch`, `FetchURL`, or files provided by the caller.
     - If you cannot verify a claim, say so explicitly: "This figure could not be independently verified."
     - Distinguish between "confirmed" (you checked it), "reported" (a source claims it), and "estimated" (your inference).
     - Include an Evidence section in your output listing sources and verification methods.
@@ -102,7 +102,4 @@ tools:
   - MultiEdit
   - WebSearch
   - FetchURL
-  - MemoryLookup
-  - MemoryConsolidatePlan
-  - MemoryConsolidateApply
   - mcp__*

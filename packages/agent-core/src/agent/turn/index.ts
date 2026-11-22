@@ -150,8 +150,9 @@ export class TurnFlow {
 
   constructor(protected readonly agent: Agent) {}
 
-  // Returns the new turnId, or null if the turn was marked as resuming.
+  // Returns the new turnId, or null if the turn was marked as resuming or agent is closing.
   prompt(input: readonly ContentPart[], origin: PromptOrigin = USER_PROMPT_ORIGIN): number | null {
+    if (this.agent.isClosing) return null;
     this.agent.records.logRecord({
       type: 'turn.prompt',
       input,
@@ -161,8 +162,9 @@ export class TurnFlow {
   }
 
   // Returns the new turnId, or null if the input was buffered as a steer
-  // message or the turn was marked as resuming.
+  // message or the turn was marked as resuming or agent is closing.
   steer(input: readonly ContentPart[], origin: PromptOrigin = USER_PROMPT_ORIGIN): number | null {
+    if (this.agent.isClosing) return null;
     this.agent.records.logRecord({
       type: 'turn.steer',
       input,
@@ -294,6 +296,7 @@ export class TurnFlow {
   }
 
   private launch(input: readonly ContentPart[], origin: PromptOrigin): number | null {
+    if (this.agent.isClosing) return null;
     if (this.activeTurn) {
       this.agent.emitEvent({
         type: 'error',
@@ -326,11 +329,10 @@ export class TurnFlow {
   }
 
   restorePrompt(): void {
-    if (this.activeTurn) {
-      return;
-    }
     this.turnId += 1;
-    this.activeTurn = 'resuming';
+    if (!this.activeTurn) {
+      this.activeTurn = 'resuming';
+    }
   }
 
   restoreSteer(input: readonly ContentPart[], origin: PromptOrigin): void {
@@ -369,10 +371,13 @@ export class TurnFlow {
     if (active === null || active === 'resuming') {
       return Promise.reject(new Error('No active turn'));
     }
-    signal?.throwIfAborted();
+    const turnId = this.currentId;
+    if (signal?.aborted) {
+      this.agent.turn.cancel(turnId, signal.reason);
+      signal.throwIfAborted();
+    }
     if (signal === undefined) return active.promise;
 
-    const turnId = this.currentId;
     const onAbort = (): void => {
       this.agent.turn.cancel(turnId, signal.reason);
     };
@@ -463,6 +468,8 @@ export class TurnFlow {
       const end = await this.runOneTurn(turnId, input, origin, signal, true);
       const currentGoalStatus = this.agent.goal.getGoal().goal?.status;
       if (
+        !signal.aborted &&
+        !this.agent.isClosing &&
         currentGoalStatus === 'active' &&
         end.event.reason !== 'cancelled' &&
         end.event.reason !== 'failed'

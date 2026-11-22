@@ -125,7 +125,7 @@ export function WorktreesPanel({ open, onClose }: WorktreesPanelProps) {
     setError(null)
     try {
       const result = await window.lmcodeAPI.createWorktreeHandoff(sessionId, branchName.trim())
-      adoptSession(result.session)
+      adoptSession(result.session, { hydrated: false })
       onClose()
     } catch (reason) {
       setError(errorMessage(reason))
@@ -140,7 +140,7 @@ export function WorktreesPanel({ open, onClose }: WorktreesPanelProps) {
     setError(null)
     try {
       const result = await window.lmcodeAPI.handoffToWorktree(sessionId, worktree.path)
-      adoptSession(result.session)
+      adoptSession(result.session, { hydrated: false })
       onClose()
     } catch (reason) {
       setError(errorMessage(reason))

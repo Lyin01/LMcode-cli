@@ -8,6 +8,7 @@ import { create } from 'zustand'
 export type InboxItemType =
   | 'turn-completed'
   | 'approval-pending'
+  | 'question-pending'
   | 'subagent-finished'
   | 'task-finished'
   | 'goal-update'

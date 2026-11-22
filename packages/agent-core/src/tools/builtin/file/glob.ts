@@ -227,6 +227,10 @@ export class GlobTool implements BuiltinTool<GlobInput> {
       // banner must report the actual count and the real cause.
       let truncated: 'matches' | 'yield' | false = false;
 
+      const rawCandidates: string[] = [];
+      // Keep headroom above MAX_MATCHES so filtering directories when
+      // includeDirs=false doesn't cut short below MAX_MATCHES.
+      const candidateCap = includeDirs ? MAX_MATCHES : MAX_MATCHES * 2;
       outer: for (const root of searchRoots) {
         for (const pattern of patterns) {
           for await (const filePath of this.jian.glob(root, pattern, {
@@ -238,28 +242,51 @@ export class GlobTool implements BuiltinTool<GlobInput> {
               break outer;
             }
             if (seen.has(filePath)) continue;
-            if (entries.length >= MAX_MATCHES) {
+            if (rawCandidates.length >= candidateCap) {
               truncated = 'matches';
               break outer;
             }
             seen.add(filePath);
-            let mtime = 0;
-            let isDir = false;
-            try {
-              const st = await this.jian.stat(filePath);
-              mtime = st.stMtime ?? 0;
-              isDir = (st.stMode & S_IFMT) === S_IFDIR;
-            } catch {
-              // stat failure — use 0 mtime / assume file so it still surfaces
-            }
-            // Apply include_dirs *after* marking seen so a filtered dir
-            // doesn't re-enter via a later duplicate yield, and *before*
-            // pushing to entries so MAX_MATCHES continues to cap output
-            // (not pre-filter) size.
-            if (!includeDirs && isDir) continue;
-            entries.push({ path: filePath, mtime });
+            rawCandidates.push(filePath);
           }
         }
+      }
+
+      // Parallelize stat() with bounded concurrency instead of serializing up
+      // to 1,000+ syscalls on Windows NTFS/Defender.
+      const STAT_CONCURRENCY = 32;
+      const statResults = Array.from<{ path: string; mtime: number; isDir: boolean }>({
+        length: rawCandidates.length,
+      });
+      let cursor = 0;
+      const runStatWorker = async (): Promise<void> => {
+        while (cursor < rawCandidates.length) {
+          const idx = cursor;
+          cursor += 1;
+          const filePath = rawCandidates[idx]!;
+          let mtime = 0;
+          let isDir = false;
+          try {
+            const st = await this.jian.stat(filePath);
+            mtime = st.stMtime ?? 0;
+            isDir = (st.stMode & S_IFMT) === S_IFDIR;
+          } catch {
+            // stat failure — use 0 mtime / assume file so it still surfaces
+          }
+          statResults[idx] = { path: filePath, mtime, isDir };
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(STAT_CONCURRENCY, rawCandidates.length) }, runStatWorker),
+      );
+
+      for (const item of statResults) {
+        if (!includeDirs && item.isDir) continue;
+        if (entries.length >= MAX_MATCHES) {
+          truncated = 'matches';
+          break;
+        }
+        entries.push({ path: item.path, mtime: item.mtime });
       }
 
       entries.sort((a, b) => b.mtime - a.mtime);

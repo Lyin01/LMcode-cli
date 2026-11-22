@@ -178,6 +178,31 @@ describe('detectEnvironment', () => {
     expect(env.shellPath).toBe('C:\\Users\\me\\AppData\\Local\\Programs\\Git\\bin\\bash.exe');
   });
 
+  it('skips WSL System32\\bash.exe on PATH and selects real Git Bash', async () => {
+    const env = await detectEnvironment(
+      stubDeps({
+        platform: 'win32',
+        executables: { 'bash.exe': 'C:\\Windows\\System32\\bash.exe' },
+        existingPaths: [
+          'C:\\Windows\\System32\\bash.exe',
+          'C:\\Program Files\\Git\\bin\\bash.exe',
+        ],
+      }),
+    );
+    expect(env.shellPath).toBe('C:\\Program Files\\Git\\bin\\bash.exe');
+  });
+
+  it('walks upward multiple levels from git.exe to find a companion bin\\bash.exe', async () => {
+    const env = await detectEnvironment(
+      stubDeps({
+        platform: 'win32',
+        executables: { 'git.exe': 'D:\\portable\\git\\deep\\shims\\git.exe' },
+        existingPaths: ['D:\\portable\\git\\bin\\bash.exe'],
+      }),
+    );
+    expect(env.shellPath).toBe('D:\\portable\\git\\bin\\bash.exe');
+  });
+
   it('throws JianShellNotFoundError when no Git Bash candidate is found', async () => {
     const error = await detectEnvironment(
       stubDeps({
