@@ -255,13 +255,29 @@ async function resolvePluginPathField(input: {
     return undefined;
   }
   const absolute = path.resolve(input.pluginRoot, input.value);
+  const rootReal = await realpath(input.pluginRoot).catch(() => path.resolve(input.pluginRoot));
   let real: string;
   try {
     real = await realpath(absolute);
   } catch {
-    real = absolute;
+    // Target does not exist yet: resolve the nearest existing ancestor so a
+    // symlink pointing outside the plugin root cannot bypass containment.
+    let probe = path.dirname(absolute);
+    let tail = path.basename(absolute);
+    let ancestorReal: string | undefined;
+    while (probe.length > 0) {
+      try {
+        ancestorReal = await realpath(probe);
+        break;
+      } catch {
+        const parent = path.dirname(probe);
+        if (parent === probe) break;
+        tail = path.join(path.basename(probe), tail);
+        probe = parent;
+      }
+    }
+    real = ancestorReal !== undefined ? path.resolve(ancestorReal, tail) : absolute;
   }
-  const rootReal = await realpath(input.pluginRoot).catch(() => input.pluginRoot);
   if (!isWithin(real, rootReal)) {
     input.diagnostics.push({
       severity: 'warn',
@@ -351,7 +367,13 @@ async function normalizePluginMcpServer(input: {
     });
     if (resolvedCommand === undefined) return undefined;
     command = resolvedCommand;
-  } else if (command.includes('/') || path.isAbsolute(command)) {
+  } else if (
+    command.includes('/') ||
+    command.includes('\\') ||
+    command.includes('..') ||
+    path.isAbsolute(command) ||
+    path.basename(command) !== command
+  ) {
     input.diagnostics.push({
       severity: 'warn',
       message: `"mcpServers.${input.name}.command" must be a PATH command or start with "./"`,

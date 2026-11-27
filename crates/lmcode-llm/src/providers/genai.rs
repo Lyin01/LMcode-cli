@@ -95,11 +95,12 @@ impl ChatProvider for GenaiProvider {
         let response = request.send().await?;
         let status = response.status();
         if !status.is_success() {
+            let retry_after_ms = super::parse_retry_after_ms(response.headers());
             let body = response.text().await.unwrap_or_default();
             return Err(LlmError::Api {
                 status: status.as_u16(),
                 message: extract_error_message(&body),
-                retry_after_ms: None,
+                retry_after_ms,
             });
         }
 
@@ -111,11 +112,17 @@ impl ChatProvider for GenaiProvider {
 
 struct StreamState {
     byte_stream: BoxStream<Result<bytes::Bytes, reqwest::Error>>,
+    utf8: crate::sse::Utf8StreamDecoder,
     parser: SseParser,
     pending: VecDeque<Result<StreamedMessagePart, LlmError>>,
-    next_call_id: u64,
     finished: bool,
     summary: Arc<Mutex<StreamSummary>>,
+}
+
+fn next_genai_call_id() -> String {
+    static NEXT_CALL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_CALL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("call_{seq}")
 }
 
 pub(crate) fn build_parts_stream(
@@ -124,9 +131,9 @@ pub(crate) fn build_parts_stream(
 ) -> BoxStream<Result<StreamedMessagePart, LlmError>> {
     let state = StreamState {
         byte_stream: Box::pin(response.bytes_stream()),
+        utf8: crate::sse::Utf8StreamDecoder::new(),
         parser: SseParser::new(),
         pending: VecDeque::new(),
-        next_call_id: 1,
         finished: false,
         summary,
     };
@@ -140,13 +147,25 @@ pub(crate) fn build_parts_stream(
                 return None;
             }
             match state.byte_stream.next().await {
-                None => return None,
+                None => {
+                    let tail = state.utf8.finish();
+                    if !tail.is_empty() {
+                        for event in state.parser.push(&tail) {
+                            handle_sse_data(&mut state, &event.data);
+                        }
+                        if let Some(item) = state.pending.pop_front() {
+                            state.finished = true;
+                            return Some((item, state));
+                        }
+                    }
+                    return None;
+                }
                 Some(Err(error)) => {
                     state.finished = true;
                     return Some((Err(LlmError::Http(error)), state));
                 }
                 Some(Ok(bytes)) => {
-                    let text = String::from_utf8_lossy(&bytes);
+                    let text = state.utf8.push(&bytes);
                     for event in state.parser.push(&text) {
                         handle_sse_data(&mut state, &event.data);
                         if state.finished {
@@ -203,9 +222,9 @@ fn handle_sse_data(state: &mut StreamState, data: &str) {
             if let Some(call) = part.get("functionCall") {
                 let name = call["name"].as_str().unwrap_or_default().to_string();
                 let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-                // Gemini does not issue call ids; synthesize stable ones.
-                let id = format!("call_{}", state.next_call_id);
-                state.next_call_id += 1;
+                // Gemini does not issue call ids; synthesize globally unique
+                // monotonic ids so multi-turn tool calls never collide.
+                let id = next_genai_call_id();
                 state
                     .pending
                     .push_back(Ok(StreamedMessagePart::ToolCall(ToolCall {

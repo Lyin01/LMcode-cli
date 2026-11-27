@@ -10,8 +10,6 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -126,7 +124,7 @@ impl JsonFileStore {
         std::fs::create_dir_all(&self.dir).map_err(|error| error.to_string())?;
         restrict_dir(&self.dir);
         let target = self.dir.join(file);
-        let tmp_name = format!("{}.tmp.{}.{:08x}", file, std::process::id(), random_u64());
+        let tmp_name = format!("{}.tmp.{}.{}", file, std::process::id(), random_hex(4));
         let tmp = self.dir.join(tmp_name);
         let body = format!(
             "{}\n",
@@ -182,22 +180,13 @@ fn restrict_file(path: &Path) {
     }
 }
 
-fn random_u64() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let tick = NEXT.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or(0);
-    nanos ^ tick.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-}
-
 fn random_hex(bytes: usize) -> String {
-    let mut out = String::new();
-    while out.len() < bytes * 2 {
-        out.push_str(&format!("{:016x}", random_u64()));
+    let mut buf = vec![0u8; bytes];
+    getrandom::getrandom(&mut buf).expect("OS CSPRNG unavailable for OAuth state");
+    let mut out = String::with_capacity(bytes * 2);
+    for byte in buf {
+        out.push_str(&format!("{byte:02x}"));
     }
-    out.truncate(bytes * 2);
     out
 }
 

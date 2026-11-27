@@ -17,10 +17,22 @@ const SENSITIVE_NAMES: &[&str] = &[
     "id_ed25519",
 ];
 
+/// Strip Windows NTFS Alternate Data Stream suffixes (`:stream` / `::$DATA`)
+/// when `:` appears after the first character, then trim trailing Windows
+/// ignored spaces and dots.
+pub(crate) fn canonical_segment(segment: &str) -> &str {
+    let without_ads = match segment.find(':') {
+        Some(idx) if idx > 0 => &segment[..idx],
+        _ => segment,
+    };
+    without_ads.trim_end_matches([' ', '.'])
+}
+
 /// Whether a path refers to a sensitive file (credentials, keys, VCS metadata).
 pub fn is_sensitive_path(path: &str) -> bool {
     let normalized = path.to_lowercase().replace('\\', "/");
-    let name = normalized.rsplit('/').next().unwrap_or(&normalized);
+    let raw_name = normalized.rsplit('/').next().unwrap_or(&normalized);
+    let name = canonical_segment(raw_name);
 
     if name == ".env" || name.starts_with(".env.") {
         return true;
@@ -34,8 +46,11 @@ pub fn is_sensitive_path(path: &str) -> bool {
     if name.ends_with(".pem") || name.ends_with(".key") {
         return true;
     }
-    // Git control paths (any `.git` path segment).
-    if normalized.split('/').any(|segment| segment == ".git") {
+    // Git control paths (any `.git` path segment, including Windows ADS/dot forms).
+    if normalized
+        .split('/')
+        .any(|segment| canonical_segment(segment) == ".git")
+    {
         return true;
     }
     false
@@ -110,9 +125,7 @@ pub fn is_sensitive_file(path: &str) -> bool {
     const EXEMPT: &[&str] = &[".env.example", ".env.sample", ".env.template"];
     const PUBLIC_KEYS: &[&str] = &["id_rsa.pub", "id_ed25519.pub", "id_ecdsa.pub"];
 
-    let name = basename(path);
-    let name = name.trim_end_matches([' ', '.']);
-    let name = name.to_lowercase();
+    let name = canonical_segment(basename(path)).to_lowercase();
     if EXEMPT.contains(&name.as_str()) || PUBLIC_KEYS.contains(&name.as_str()) {
         return false;
     }
@@ -128,7 +141,13 @@ pub fn is_sensitive_file(path: &str) -> bool {
             }
         }
     }
-    let comparable = path.replace('\\', "/").to_lowercase();
+    let comparable = path
+        .replace('\\', "/")
+        .split('/')
+        .map(canonical_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+        .to_lowercase();
     for suffix in [".aws/credentials", ".gcp/credentials"] {
         if comparable.ends_with(&format!("/{suffix}"))
             || comparable.contains(&format!("/{suffix}/"))
@@ -222,6 +241,11 @@ mod tests {
         assert!(is_sensitive_file("keys/id_ed25519.bak"));
         assert!(is_sensitive_file("C:/Users/me/.aws/credentials"));
         assert!(is_sensitive_file(".env "));
+        assert!(is_sensitive_file(".env::$DATA"));
+        assert!(is_sensitive_file("secrets/id_rsa::$DATA"));
+        assert!(is_sensitive_file(".env:hidden"));
+        assert!(is_sensitive_path("repo/.git::$DATA/config"));
+        assert!(is_sensitive_path("repo/.git./config"));
         assert!(!is_sensitive_file(".env.example"));
         assert!(!is_sensitive_file(".env.sample"));
         assert!(!is_sensitive_file("id_rsa.pub"));

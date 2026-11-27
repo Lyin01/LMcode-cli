@@ -229,6 +229,17 @@ impl Tool for ReadMediaFileTool {
             return Ok(ToolResult::failure(message));
         }
         let resolved = resolve_path(path, cwd);
+        let meta = match tokio::fs::metadata(&resolved).await {
+            Ok(meta) => meta,
+            Err(error) => {
+                return Ok(ToolResult::failure(format!(
+                    "Failed to read {path}: {error}"
+                )));
+            }
+        };
+        if let Some(message) = media_size_error(path, meta.len()) {
+            return Ok(ToolResult::failure(message));
+        }
         let data = match tokio::fs::read(&resolved).await {
             Ok(data) => data,
             Err(error) => {

@@ -184,7 +184,12 @@ export class InteractionHub {
   ): boolean {
     let delivered = false
     for (const surface of this.surfaces.values()) {
-      if (surface.sendApproval({ sessionId, requestId, request })) delivered = true
+      try {
+        if (surface.sendApproval({ sessionId, requestId, request })) delivered = true
+      } catch {
+        // Isolate a throwing surface so healthy surfaces still receive the prompt
+        // and the pending registry entry is never leaked.
+      }
     }
     return delivered
   }
@@ -196,7 +201,11 @@ export class InteractionHub {
   ): boolean {
     let delivered = false
     for (const surface of this.surfaces.values()) {
-      if (surface.sendQuestion({ sessionId, requestId, request })) delivered = true
+      try {
+        if (surface.sendQuestion({ sessionId, requestId, request })) delivered = true
+      } catch {
+        // Isolate a throwing surface so healthy surfaces still receive the question.
+      }
     }
     return delivered
   }
@@ -204,7 +213,11 @@ export class InteractionHub {
   private broadcastSettled(sessionId: string, requestId: string): void {
     const payload: InteractionSettledPayload = { sessionId, requestId }
     for (const surface of this.surfaces.values()) {
-      surface.notifySettled(payload)
+      try {
+        surface.notifySettled(payload)
+      } catch {
+        // Never allow a surface cleanup error to reject a settled reverse-RPC promise.
+      }
     }
   }
 }

@@ -40,6 +40,15 @@ describe('firewall rule scripts', () => {
     // The path is escaped once inside the inner script and once again when
     // that script is embedded as a literal in the outer one.
     expect(launch).toContain("C:\\O''''Brien\\LMCODE.exe")
+    expect(launch).toContain('WindowsPowerShell\\v1.0\\powershell.exe')
+  })
+
+  it('escapes Unicode smart single quotes so PowerShell 5.1 cannot break out of literals', () => {
+    const evilPath = 'C:\\Users\\a\u2019 ; Write-Output PWNED ; #\\LMCODE.exe'
+    const script = buildFirewallRepairScript(REMOTE_FIREWALL_RULE_NAME, evilPath)
+    expect(script).toContain('a\u2019\u2019 ; Write-Output PWNED')
+    const launch = buildFirewallRepairLaunchScript(REMOTE_FIREWALL_RULE_NAME, evilPath)
+    expect(launch).toContain('a\u2019\u2019\u2019\u2019 ; Write-Output PWNED')
   })
 })
 

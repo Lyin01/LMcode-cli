@@ -461,7 +461,21 @@ export function messagesToGoogleGenAIContents(messages: Message[]): GoogleConten
     i += 1;
   }
 
-  return contents;
+  // Merge adjacent `model` turns (e.g. `[compaction_summary, assistant(toolCalls)]`
+  // after mid-turn compaction) so Gemini/Vertex does not reject consecutive
+  // model messages with HTTP 400. Adjacent `user` turns (such as wrapped
+  // `<system>` history followed by a user message) stay distinct.
+  const merged: GoogleContent[] = [];
+  for (const entry of contents) {
+    const prev = merged.at(-1);
+    if (prev !== undefined && prev.role === 'model' && entry.role === 'model') {
+      prev.parts.push(...entry.parts);
+    } else {
+      merged.push({ role: entry.role, parts: [...entry.parts] });
+    }
+  }
+
+  return merged;
 }
 export class GoogleGenAIStreamedMessage implements StreamedMessage {
   private _id: string | null = null;
@@ -791,6 +805,12 @@ export class GoogleGenAIChatProvider implements ChatProvider {
     }
 
     const contents = messagesToGoogleGenAIContents(history);
+    if (contents[0]?.role === 'model') {
+      contents.unshift({
+        role: 'user',
+        parts: [{ text: '[Conversation context compacted]' }],
+      });
+    }
 
     const config: GoogleGenerateContentConfig = {
       ...this._generationKwargs,

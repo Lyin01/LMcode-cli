@@ -50,6 +50,49 @@ export function codePointLength(text: string): number {
   return count
 }
 
+function sliceHeadCodePoints(text: string, count: number): string {
+  if (count <= 0) return ''
+  let seen = 0
+  let index = 0
+  while (index < text.length && seen < count) {
+    const code = text.charCodeAt(index)
+    if (
+      code >= 0xd800 &&
+      code <= 0xdbff &&
+      index + 1 < text.length &&
+      text.charCodeAt(index + 1) >= 0xdc00 &&
+      text.charCodeAt(index + 1) <= 0xdfff
+    ) {
+      index += 2
+    } else {
+      index += 1
+    }
+    seen += 1
+  }
+  return text.slice(0, index)
+}
+
+function sliceTailCodePoints(text: string, count: number): string {
+  if (count <= 0) return ''
+  let seen = 0
+  let index = text.length
+  while (index > 0 && seen < count) {
+    index -= 1
+    const code = text.charCodeAt(index)
+    if (
+      code >= 0xdc00 &&
+      code <= 0xdfff &&
+      index > 0 &&
+      text.charCodeAt(index - 1) >= 0xd800 &&
+      text.charCodeAt(index - 1) <= 0xdbff
+    ) {
+      index -= 1
+    }
+    seen += 1
+  }
+  return text.slice(index)
+}
+
 /**
  * Line count matching `text.split('\n').length` without allocating the array.
  */
@@ -107,8 +150,7 @@ export function pruneToolOutput(
     }
   }
 
-  const points = Array.from(rawContent)
-  const totalChars = points.length
+  const totalChars = codePointLength(rawContent)
 
   if (totalChars <= threshold) {
     return {
@@ -124,9 +166,10 @@ export function pruneToolOutput(
   const headEnd = Math.max(0, Math.min(headBudget, totalChars))
   const tailStart = Math.max(headEnd, totalChars - tailBudget)
   const prunedChars = tailStart - headEnd
+  const tailCount = totalChars - tailStart
 
-  const headText = points.slice(0, headEnd).join('')
-  const tailText = points.slice(tailStart).join('')
+  const headText = sliceHeadCodePoints(rawContent, headEnd)
+  const tailText = sliceTailCodePoints(rawContent, tailCount)
 
   const marker = `\n\n--- ✂️ [已自动精简 ${formatCharCount(prunedChars)} / 点击上方按钮可展开查看完整输出] ✂️ ---\n\n`
   const displayContent = `${headText}${marker}${tailText}`

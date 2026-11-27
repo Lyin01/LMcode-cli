@@ -75,15 +75,34 @@ impl HttpMcpClient {
         Ok(result)
     }
 
-    /// Fetch the server's tool list.
+    /// Fetch the server's tool list (paginating across `nextCursor`, capped at 50 pages).
     pub async fn list_tools(&mut self) -> Result<Vec<McpToolDefinition>, McpError> {
-        let result = self.request("tools/list", json!({})).await?;
-        let tools = result
-            .get("tools")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(vec![]));
-        serde_json::from_value(tools)
-            .map_err(|error| McpError::Protocol(format!("invalid tools list: {error}")))
+        const MAX_PAGES: usize = 50;
+        let mut all_tools: Vec<McpToolDefinition> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let params = match &cursor {
+                Some(token) => json!({ "cursor": token }),
+                None => json!({}),
+            };
+            let result = self.request("tools/list", params).await?;
+            let tools = result
+                .get("tools")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(vec![]));
+            let page: Vec<McpToolDefinition> = serde_json::from_value(tools)
+                .map_err(|error| McpError::Protocol(format!("invalid tools list: {error}")))?;
+            all_tools.extend(page);
+            cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(all_tools)
     }
 
     /// Invoke a tool and render its result to plain text.
@@ -106,7 +125,8 @@ impl HttpMcpClient {
             "method": method,
             "params": params,
         });
-        let response = self.post(&body).await?;
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let response = self.post_until(&body, deadline).await?;
 
         if let Some(session) = response
             .headers()
@@ -125,12 +145,33 @@ impl HttpMcpClient {
             .to_string();
 
         if content_type.contains("text/event-stream") {
-            parse_sse_response(response, id, &self.server_name).await
+            match tokio::time::timeout_at(
+                deadline,
+                parse_sse_response(response, id, &self.server_name),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(McpError::Timeout {
+                    server: self.server_name.clone(),
+                    ms: self.timeout.as_millis() as u64,
+                }),
+            }
         } else {
-            let value: Value = response
-                .json()
-                .await
-                .map_err(|error| McpError::Protocol(format!("invalid JSON response: {error}")))?;
+            let value: Value = match tokio::time::timeout_at(deadline, response.json()).await {
+                Ok(Ok(value)) => value,
+                Ok(Err(error)) => {
+                    return Err(McpError::Protocol(format!(
+                        "invalid JSON response: {error}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(McpError::Timeout {
+                        server: self.server_name.clone(),
+                        ms: self.timeout.as_millis() as u64,
+                    });
+                }
+            };
             extract_result(value, &self.server_name)
         }
     }
@@ -143,11 +184,16 @@ impl HttpMcpClient {
         });
         // Notifications get 202 Accepted with no body; errors here are fatal
         // for the handshake, so surface them.
-        let _ = self.post(&body).await?;
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let _ = self.post_until(&body, deadline).await?;
         Ok(())
     }
 
-    async fn post(&self, body: &Value) -> Result<reqwest::Response, McpError> {
+    async fn post_until(
+        &self,
+        body: &Value,
+        deadline: tokio::time::Instant,
+    ) -> Result<reqwest::Response, McpError> {
         let mut request = self
             .client
             .post(&self.url)
@@ -161,7 +207,7 @@ impl HttpMcpClient {
             request = request.header(name, value);
         }
 
-        let response = match tokio::time::timeout(self.timeout, request.send()).await {
+        let response = match tokio::time::timeout_at(deadline, request.send()).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => return Err(McpError::Io(error.to_string())),
             Err(_) => {
@@ -174,7 +220,11 @@ impl HttpMcpClient {
 
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let body = tokio::time::timeout_at(deadline, response.text())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
             return Err(McpError::Server {
                 server: self.server_name.clone(),
                 message: format!("HTTP {}: {}", status.as_u16(), body.trim()),
@@ -184,36 +234,90 @@ impl HttpMcpClient {
     }
 }
 
+fn drain_valid_utf8(pending: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                out.push_str(valid);
+                pending.clear();
+                break;
+            }
+            Err(error) => {
+                let valid_up_to = error.valid_up_to();
+                if valid_up_to > 0 {
+                    out.push_str(
+                        std::str::from_utf8(&pending[..valid_up_to]).expect("valid utf-8 prefix"),
+                    );
+                }
+                match error.error_len() {
+                    Some(invalid_len) => {
+                        out.push('\u{FFFD}');
+                        pending.drain(..valid_up_to + invalid_len);
+                    }
+                    None => {
+                        pending.drain(..valid_up_to);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Read an SSE response stream until the JSON-RPC response with `id` arrives.
 ///
-/// A trimmed reader: it only needs `data:` lines from a short-lived response
-/// stream (notifications and other ids are skipped).
+/// Decodes UTF-8 safely across chunk boundaries and assembles multi-line
+/// `data:` frames delimited by blank lines.
 async fn parse_sse_response(
     response: reqwest::Response,
     id: u64,
     server_name: &str,
 ) -> Result<Value, McpError> {
     let mut stream = response.bytes_stream();
+    let mut pending_utf8: Vec<u8> = Vec::new();
     let mut buffer = String::new();
+    let mut data_lines: Vec<String> = Vec::new();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|error| McpError::Io(error.to_string()))?;
-        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        pending_utf8.extend_from_slice(&bytes);
+        buffer.push_str(&drain_valid_utf8(&mut pending_utf8));
         while let Some(newline) = buffer.find('\n') {
             let line = buffer[..newline].trim_end_matches('\r').to_string();
             buffer.drain(..=newline);
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data.is_empty() {
+            if line.is_empty() {
+                if !data_lines.is_empty() {
+                    let payload = data_lines.join("\n");
+                    data_lines.clear();
+                    if let Ok(value) = serde_json::from_str::<Value>(payload.trim())
+                        && value.get("id").and_then(Value::as_u64) == Some(id)
+                    {
+                        return extract_result(value, server_name);
+                    }
+                }
                 continue;
             }
-            let Ok(value) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            if value.get("id").and_then(Value::as_u64) == Some(id) {
-                return extract_result(value, server_name);
+            if let Some(data) = line.strip_prefix("data:") {
+                let data = data.strip_prefix(' ').unwrap_or(data);
+                data_lines.push(data.to_string());
+                // Also support single-line JSON frames that arrive without a
+                // trailing blank line before EOF or next message.
+                if data_lines.len() == 1
+                    && let Ok(value) = serde_json::from_str::<Value>(data.trim())
+                    && value.get("id").and_then(Value::as_u64) == Some(id)
+                {
+                    return extract_result(value, server_name);
+                }
             }
+        }
+    }
+    if !data_lines.is_empty() {
+        let payload = data_lines.join("\n");
+        if let Ok(value) = serde_json::from_str::<Value>(payload.trim())
+            && value.get("id").and_then(Value::as_u64) == Some(id)
+        {
+            return extract_result(value, server_name);
         }
     }
     Err(McpError::Disconnected(server_name.to_string()))

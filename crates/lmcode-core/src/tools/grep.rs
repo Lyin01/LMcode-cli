@@ -112,6 +112,18 @@ impl Tool for GrepTool {
         false
     }
 
+    fn read_only(&self) -> bool {
+        true
+    }
+
+    fn supports_arg_rule(&self) -> bool {
+        true
+    }
+
+    fn matches_rule(&self, arguments: &serde_json::Value, pattern: &str) -> bool {
+        super::path_arg_match(arguments, "path", pattern)
+    }
+
     fn declared_file_accesses(
         &self,
         arguments: &serde_json::Value,
@@ -125,7 +137,12 @@ impl Tool for GrepTool {
             .ok_or("missing `pattern` argument")?
             .to_string();
         let root = match arguments["path"].as_str() {
-            Some(path) => resolve_path(path, cwd),
+            Some(path) => {
+                if let Some(message) = crate::permission::sensitive_file_block(path) {
+                    return Err(message);
+                }
+                resolve_path(path, cwd)
+            }
             None => cwd.to_path_buf(),
         };
         let glob = arguments["glob"].as_str().map(str::to_string);
@@ -344,6 +361,7 @@ fn build_walker(root: &Path) -> ignore::Walk {
                 )
             } else {
                 !crate::permission::is_sensitive_path(&name)
+                    && !crate::permission::is_sensitive_file(&entry.path().to_string_lossy())
             }
         });
     builder.build()

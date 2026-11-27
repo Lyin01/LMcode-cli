@@ -55,7 +55,10 @@ import { pickResultRenderer } from './tool-renderers/registry';
 const MAX_SINGLE_SUBAGENT_TOOL_ROWS = 4;
 const STREAMING_PROGRESS_INTERVAL_MS = 1000;
 const SUBAGENT_ELAPSED_INTERVAL_MS = 1000;
-const PROGRESS_URL_RE = /https?:\/\/\S+/g;
+// Exclude control characters so untrusted progress URLs cannot inject ESC/BEL
+// to break out of OSC 8 hyperlinks.
+const PROGRESS_URL_RE = /https?:\/\/[^\s\p{Cc}]+/gu;
+const STRIP_CONTROL_CHARS_RE = /(?!\t|\n)\p{Cc}/gu;
 
 /**
  * Immutable subagent state snapshot. `AgentGroupComponent` reads one-time
@@ -924,17 +927,18 @@ export class ToolCallComponent extends Container {
     if (this.progressLines.length === 0) return;
     if (this.result !== undefined) return;
     for (const raw of this.progressLines) {
-      if (raw.length === 0) {
+      const sanitized = raw.replace(STRIP_CONTROL_CHARS_RE, '');
+      if (sanitized.length === 0) {
         this.addChild(new Text('', 2, 0));
         continue;
       }
       PROGRESS_URL_RE.lastIndex = 0;
-      const styled = PROGRESS_URL_RE.test(raw)
-        ? raw.replace(PROGRESS_URL_RE, (url) => {
+      const styled = PROGRESS_URL_RE.test(sanitized)
+        ? sanitized.replace(PROGRESS_URL_RE, (url) => {
           const visible = chalk.hex(this.colors.warning).underline(url);
           return `\u001B]8;;${url}\u001B\\${visible}\u001B]8;;\u001B\\`;
         })
-        : chalk.hex(this.colors.textDim)(raw);
+        : chalk.hex(this.colors.textDim)(sanitized);
       PROGRESS_URL_RE.lastIndex = 0;
       this.addChild(new Text(styled, 2, 0));
     }

@@ -57,6 +57,18 @@ impl Tool for GlobTool {
         false
     }
 
+    fn read_only(&self) -> bool {
+        true
+    }
+
+    fn supports_arg_rule(&self) -> bool {
+        true
+    }
+
+    fn matches_rule(&self, arguments: &serde_json::Value, pattern: &str) -> bool {
+        super::path_arg_match(arguments, "path", pattern)
+    }
+
     fn declared_file_accesses(
         &self,
         arguments: &serde_json::Value,
@@ -175,6 +187,7 @@ fn build_walker(root: &Path) -> ignore::Walk {
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .hidden(false)
+        .require_git(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
@@ -182,7 +195,22 @@ fn build_walker(root: &Path) -> ignore::Walk {
         .filter_entry(|entry| {
             if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
                 let name = entry.file_name().to_string_lossy();
-                !matches!(name.as_ref(), ".git" | ".hg" | ".svn")
+                !matches!(
+                    name.as_ref(),
+                    ".git"
+                        | ".hg"
+                        | ".svn"
+                        | "node_modules"
+                        | "target"
+                        | "dist"
+                        | "build"
+                        | ".next"
+                        | ".nuxt"
+                        | ".venv"
+                        | "venv"
+                        | "__pycache__"
+                        | ".cache"
+                )
             } else {
                 true
             }

@@ -181,4 +181,34 @@ describe('InteractionHub', () => {
     hub.detachSurface('renderer')
     expect(() => hub.attachSurface(createSurface('renderer'))).not.toThrow()
   })
+
+  it('isolates throwing surfaces so healthy surfaces deliver and settled approvals still resolve', async () => {
+    const hub = new InteractionHub()
+    const broken: InteractionSurface = {
+      name: 'broken',
+      sendApproval: () => {
+        throw new Error('broken sendApproval')
+      },
+      sendQuestion: () => {
+        throw new Error('broken sendQuestion')
+      },
+      notifySettled: () => {
+        throw new Error('broken notifySettled')
+      },
+    }
+    const healthy = createSurface('healthy')
+    hub.attachSurface(broken)
+    hub.attachSurface(healthy)
+
+    const approval = hub.requestApproval('s1', {
+      toolCallId: 't1',
+      toolName: 'Bash',
+      action: 'echo hi',
+      display: { kind: 'generic', summary: 'echo hi' },
+    })
+    expect(healthy.captured).toHaveLength(1)
+    hub.respondApproval(healthy.captured[0]?.requestId ?? '', { decision: 'approved' })
+    await expect(approval).resolves.toEqual({ decision: 'approved' })
+    expect(hub.hasPendingForSession('s1')).toBe(false)
+  })
 })

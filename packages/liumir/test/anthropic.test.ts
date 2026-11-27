@@ -660,6 +660,27 @@ describe('AnthropicChatProvider', () => {
       expect(msgs[3]!.content[0]!.text).toBe('Now summarize');
     });
 
+    it('merges consecutive assistant turns and anchors leading assistant after compaction', async () => {
+      const provider = createProvider();
+      const history: Message[] = [
+        { role: 'assistant', content: [{ type: 'text', text: '[Compaction summary]' }], toolCalls: [] },
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Continuing...' }],
+          toolCalls: [{ type: 'function', id: 'call_1', name: 'add', arguments: '{"a":1,"b":2}' }],
+        },
+        { role: 'tool', content: [{ type: 'text', text: '3' }], toolCallId: 'call_1', toolCalls: [] },
+      ];
+      const body = await captureRequestBody(provider, '', [ADD_TOOL], history);
+      const msgs = body['messages'] as Array<{ role: string; content: Array<{ type: string; text?: string }> }>;
+      expect(msgs).toHaveLength(3);
+      expect(msgs[0]!.role).toBe('user');
+      expect(msgs[1]!.role).toBe('assistant');
+      expect(msgs[1]!.content.map((b) => b.type)).toEqual(['text', 'text', 'tool_use']);
+      expect(msgs[2]!.role).toBe('user');
+      expect(msgs[2]!.content[0]!.type).toBe('tool_result');
+    });
+
     it('assistant with thinking (has encrypted -> ThinkingBlockParam)', async () => {
       const provider = createProvider();
       const history: Message[] = [

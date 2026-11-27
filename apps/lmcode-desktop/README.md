@@ -2,6 +2,15 @@
 
 LMCODE 的 Electron 桌面客户端。它复用 `@lmcode-cli/lmcode-sdk` 运行 Agent，会话、目标、审批、MCP、记忆和后台任务与 CLI/TUI 使用同一套核心能力。
 
+## 0.9.26
+
+完成第三轮全栈 RSI（桌面端主进程/渲染器未审计子系统、Core/Liumir/CLI·TUI 运行时边界，以及 Rust 重写工作区全部 8 个 crate 的安全与功能对齐），全仓 TypeScript 与 Rust 测试及静态检查零警告全绿。
+
+- **桌面端主进程安全与生命周期加固（`lmcode-desktop`）**：封堵附件路径 Windows `\\?\` 前缀、NTFS ADS（`:stream`）与失效 `realpath` 兜底绕过；修复“清除已保存密钥”被静默还原的问题并覆盖 `customHeaders`/`env`/`vertexai`/清空 `baseUrl` 的凭据复核；加固 Windows 防火墙 PowerShell 全路径调用与 Unicode 智能引号转义；为外链打开补齐符号链接目标校验与 Windows 可执行扩展名（`.lnk`/`.ps1`/`.vbs`/`.msi` 等）拦截；为 ZIP/PDF/OOXML 解析补齐总解压配额、500 页上限与流式 XML 令牌生成避免内存溢出；串行化 `purge` 变更并采用原子写与回滚；修正退出清理顺序（确保 `memoryStore` 在会话关停后关闭）与销毁窗口防护。
+- **桌面端渲染性能、交互与安全修复**：拦截 Markdown URL 中的控制字符绕过（如 `java\tscript:`）；为 `ArtifactPanel` 接入安全链接渲染并拆分 `memo` 段落与独立评论输入组件；将 `AutomationsPanel` 编辑改为先建后删并在切换会话时重置表单；避免会话未加载完成时误清侧边栏折叠状态；以零数组代理对安全切片优化 `tool-pruner` 并延迟未展开工具块裁剪；将 `WorkflowBlock` 1 秒计时器下沉到标题叶节点；预索引 `GitDiffView` 评论并修复 `MemoryBrowser` 重复拉取、`GitReviewPanel` 跨会话竞态与 `history` 用户附件比对。
+- **Core、LLM 协议层与 CLI/TUI 稳健性（`agent-core` / `liumir` / `lmcode`）**：在 `clear()`/`undo()` 同步重置微压缩与会话记忆；封堵插件清单路径穿越、MCP 命令注入与解压炸弹（100 MiB/5,000 文件/250 MiB）并为托管插件安装增加回滚；Windows `cmd.exe` 命令参数元字符转义与控制字符拦截；配置写盘收紧权限 `0600` 并清理已删除可选字段；修复定时任务队列竞态、Computer Use 激活串行化、恢复会话重复摘要、单遍技能参数展开、直接回答触发精度与媒体文件先 `stat` 后读；修复 Anthropic/Google GenAI 压缩后前导及连续 `assistant`/`model` 轮次合并；解耦 `stream-json` 读循环消除审批 AB-BA 死锁，修复 TUI 外链 Windows 命令注入、规范化审批自动匹配键、OSC 8 控制字符过滤与流式重置泄漏。
+- **Rust 重写工作区（`crates/`）7 项 P0 安全漏洞与 TS 对齐修复**：修复带参数 `Allow`/会话规则对无匹配器工具默认放行及 `ExitPlanMode` 二次跳过审批；修复 `AgentTool` 子代理绕过沙箱/手动模式/计划模式（`NullUi` 改为默认拒绝并继承父级实时权限与计划句柄）；将 `McpToolAdapter` 纳入非受限约束、空 `cwd` 沙箱改为拒绝并加入符号链接规范化校验；为 `FetchURL` 补齐 DNS/IPv6 映射/重定向全链路 SSRF 防护与 5 MiB 流式上限；将桌面 LAN 远程配对令牌与 MCP OAuth `state` 升级为 OS CSPRNG 128 位真随机并加入常量时间比对、防暴力破解限流与同源校验；封堵 Windows NTFS ADS 敏感文件/`.git` 绕过与 `Grep` 显式路径绕过；拦截会话 `load`/`delete`/`fork`/`export` 路径穿越；并同步补齐 `Read`/`Grep`/`Glob` 只读标记、微压缩滞回批处理、全流式 UTF-8 跨分片解码、`Retry-After`/529、Anthropic 签名分片拼接与多图支持、记忆合并纯 Jaccard 与 WAL 并发、Windows LSP URI 规范化、MCP `tools/list` 分页与绝对超时，以及 `Bash`/后台任务进程树清理与 `cancel` 陈旧信号修复。
+
 ## 0.9.25
 
 完成第二轮全栈 RSI（桌面端主进程/渲染器、执行环境 `jian`、权限与沙箱安全、会话/MCP/Hook 生命周期与工具 Schema 预算瘦身），实测 7 项真实模型基准全通（7/7），总 Token 首次压至 100 万以内（较基线下降 **37.5%**，耗时缩短 **30.2%**，非 `Bash` 工具错误清零）。

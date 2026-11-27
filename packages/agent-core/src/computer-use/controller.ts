@@ -136,6 +136,18 @@ export class ComputerUseController {
     return detectComputerUseDriver(this.platform, this.env, this.exists);
   }
 
+  private opChain: Promise<void> = Promise.resolve();
+  private activeSettingsKey: string | undefined;
+
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.opChain.then(fn, fn);
+    this.opChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   /**
    * Reserve the provider slot and connect its MCP server.
    *
@@ -144,9 +156,24 @@ export class ComputerUseController {
    * concurrent calls share one attempt.
    */
   async activate(settings: ComputerUseActivationSettings = {}): Promise<ComputerUseStatus> {
-    if (this.inflight !== undefined) return this.inflight;
-    const attempt = this.run(settings).finally(() => {
-      this.inflight = undefined;
+    const settingsKey = JSON.stringify(settings);
+    if (this.inflight !== undefined && this.activeSettingsKey === settingsKey) {
+      return this.inflight;
+    }
+    const attempt = this.runSerialized(async () => {
+      if (
+        this.hold !== undefined &&
+        this.activeSettingsKey !== undefined &&
+        this.activeSettingsKey !== settingsKey
+      ) {
+        await this.deactivateInternal();
+      }
+      this.activeSettingsKey = settingsKey;
+      return this.run(settings);
+    }).finally(() => {
+      if (this.inflight === attempt) {
+        this.inflight = undefined;
+      }
     });
     this.inflight = attempt;
     return attempt;
@@ -159,8 +186,13 @@ export class ComputerUseController {
    * not wait for a workflow to finish; it only waits for its own resources.
    */
   async deactivate(): Promise<void> {
-    if (this.inflight !== undefined) await this.inflight.catch(() => {});
+    return this.runSerialized(() => this.deactivateInternal());
+  }
+
+  private async deactivateInternal(): Promise<void> {
     const hold = this.hold;
+    this.hold = undefined;
+    this.activeSettingsKey = undefined;
     if (hold === undefined) {
       // Disabling also clears a stale failure, so a status card returns to
       // `idle` instead of repeating an error the operator already acted on.
@@ -181,7 +213,6 @@ export class ComputerUseController {
       this.log?.warn('computer use provider teardown failed', { error: describeError(error) });
     });
     hold.release();
-    this.hold = undefined;
     this.lastError = undefined;
     this.notify();
   }

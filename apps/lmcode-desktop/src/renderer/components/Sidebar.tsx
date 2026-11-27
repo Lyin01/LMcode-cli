@@ -511,6 +511,7 @@ export function Sidebar({
   }, [])
 
   useEffect(() => {
+    if (sessions.length === 0) return
     setCollapsedProjects((current) => {
       if (current.size === 0) return current
       const next = new Set([...current].filter((key) => existingGroupKeys.has(key)))
@@ -518,7 +519,7 @@ export function Sidebar({
       setStoredCollapsedProjects(next)
       return next
     })
-  }, [existingGroupKeys])
+  }, [existingGroupKeys, sessions.length])
 
   useEffect(() => {
     if (searchRequestNonce === 0) return

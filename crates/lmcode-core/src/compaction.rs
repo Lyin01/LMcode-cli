@@ -215,13 +215,35 @@ impl CompactionPipeline {
     }
 
     /// Project the message list for the model: advance the micro cutoff when
-    /// the trigger fires, then replace old tool results with markers.
+    /// the trigger fires (with hysteresis batching to preserve KV prompt cache
+    /// prefixes across consecutive turns), then replace old tool results with
+    /// markers.
     ///
     /// Never mutates the stored history — the returned list is what gets sent.
     pub fn apply_micro(&mut self, messages: &[Message]) -> Vec<Message> {
+        const CUTOFF_STEP_BATCH: usize = 16;
+        const CUTOFF_MIN_SAVINGS_TOKENS: u64 = 20_000;
+
         let used = estimate_tokens_for_messages(messages);
         if self.should_micro(used) {
-            self.micro_cutoff = messages.len().saturating_sub(MICRO_KEEP_RECENT);
+            let candidate = messages.len().saturating_sub(MICRO_KEEP_RECENT);
+            if candidate > self.micro_cutoff {
+                let advance = if self.micro_cutoff == 0 {
+                    true
+                } else {
+                    let step_delta = candidate - self.micro_cutoff;
+                    let reclaimable: u64 = messages[self.micro_cutoff..candidate]
+                        .iter()
+                        .filter(|message| message.role == Role::Tool)
+                        .map(estimate_tokens_for_message)
+                        .filter(|tokens| *tokens >= MICRO_MIN_CONTENT_TOKENS)
+                        .sum();
+                    step_delta >= CUTOFF_STEP_BATCH || reclaimable >= CUTOFF_MIN_SAVINGS_TOKENS
+                };
+                if advance {
+                    self.micro_cutoff = candidate;
+                }
+            }
         }
         if self.micro_cutoff == 0 {
             return messages.to_vec();

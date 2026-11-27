@@ -37,7 +37,8 @@ export function isTrustedRendererUrl(candidateUrl: string, rendererUrl: string):
     return (
       candidate.protocol === 'file:' &&
       candidate.host === renderer.host &&
-      candidate.pathname === renderer.pathname
+      candidate.pathname === renderer.pathname &&
+      candidate.search === renderer.search
     )
   }
 

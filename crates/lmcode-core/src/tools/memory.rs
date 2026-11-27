@@ -87,6 +87,10 @@ impl Tool for MemoryLookupTool {
         false
     }
 
+    fn read_only(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, arguments: &serde_json::Value, _cwd: &Path) -> Result<String, String> {
         let query = arguments["query"]
             .as_str()
@@ -189,6 +193,7 @@ fn format_ranked(query: &str, ranked: &[ScoredMemo]) -> String {
             .map(|title| format!(" (from: {title})"))
             .unwrap_or_default();
         lines.push(format!("**{}. {}{source}**", index + 1, memo.user_need));
+        lines.push(format!("  ID: {}", memo.id));
         lines.push(format!("  Score: {:.3}", scored.score));
         if !memo.project_dir.is_empty() {
             lines.push(format!("  Project: {}", memo.project_dir));
@@ -406,6 +411,10 @@ impl Tool for MemoryConsolidatePlanTool {
 
     fn requires_approval(&self) -> bool {
         false
+    }
+
+    fn read_only(&self) -> bool {
+        true
     }
 
     async fn execute(&self, _arguments: &serde_json::Value, _cwd: &Path) -> Result<String, String> {

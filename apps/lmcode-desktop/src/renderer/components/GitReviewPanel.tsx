@@ -229,7 +229,11 @@ export function GitReviewPanel({
     void refresh()
   }, [open, refresh])
 
+  const activeSessionIdRef = useRef(sessionId)
+  activeSessionIdRef.current = sessionId
+
   useEffect(() => {
+    setSelectedPath(null)
     setScope('unstaged')
     setComments([])
     setPendingDestructive(null)
@@ -305,11 +309,12 @@ export function GitReviewPanel({
     setNotice(null)
     try {
       await window.lmcodeAPI.setGitFileStaged(sessionId, selectedPath, staged)
+      if (activeSessionIdRef.current !== sessionId) return
       await finishMutation(staged ? '已暂存所选文件' : '已取消暂存所选文件')
     } catch (reason) {
-      setError(errorMessage(reason))
+      if (activeSessionIdRef.current === sessionId) setError(errorMessage(reason))
     } finally {
-      setMutating(false)
+      if (activeSessionIdRef.current === sessionId) setMutating(false)
     }
   }, [finishMutation, selectedPath, sessionId])
 
@@ -320,11 +325,12 @@ export function GitReviewPanel({
     setNotice(null)
     try {
       await window.lmcodeAPI.setAllGitFilesStaged(sessionId, staged)
+      if (activeSessionIdRef.current !== sessionId) return
       await finishMutation(staged ? '已暂存全部变更' : '已取消暂存全部变更')
     } catch (reason) {
-      setError(errorMessage(reason))
+      if (activeSessionIdRef.current === sessionId) setError(errorMessage(reason))
     } finally {
-      setMutating(false)
+      if (activeSessionIdRef.current === sessionId) setMutating(false)
     }
   }, [finishMutation, sessionId])
 
@@ -339,11 +345,12 @@ export function GitReviewPanel({
     setNotice(null)
     try {
       await window.lmcodeAPI.applyGitHunkAction(sessionId, input)
+      if (activeSessionIdRef.current !== sessionId) return
       await finishMutation(input.action === 'stage' ? '已暂存所选代码块' : '已取消暂存所选代码块')
     } catch (reason) {
-      setError(errorMessage(reason))
+      if (activeSessionIdRef.current === sessionId) setError(errorMessage(reason))
     } finally {
-      setMutating(false)
+      if (activeSessionIdRef.current === sessionId) setMutating(false)
     }
   }, [finishMutation, sessionId])
 
@@ -357,6 +364,7 @@ export function GitReviewPanel({
     try {
       if (action.kind === 'hunk') {
         await window.lmcodeAPI.applyGitHunkAction(sessionId, action.input)
+        if (activeSessionIdRef.current !== sessionId) return
         setComments((current) =>
           current.filter((comment) => comment.filePath !== action.input.filePath))
         await finishMutation('已撤销所选代码块')
@@ -366,18 +374,20 @@ export function GitReviewPanel({
           action.filePath,
           action.scope,
         )
+        if (activeSessionIdRef.current !== sessionId) return
         setComments((current) =>
           current.filter((comment) => comment.filePath !== action.filePath))
         await finishMutation('已撤销所选文件的变更')
       } else {
         await window.lmcodeAPI.discardAllGitChanges(sessionId)
+        if (activeSessionIdRef.current !== sessionId) return
         setComments([])
         await finishMutation('已撤销全部变更')
       }
     } catch (reason) {
-      setError(errorMessage(reason))
+      if (activeSessionIdRef.current === sessionId) setError(errorMessage(reason))
     } finally {
-      setMutating(false)
+      if (activeSessionIdRef.current === sessionId) setMutating(false)
     }
   }, [finishMutation, pendingDestructive, sessionId])
 
@@ -389,14 +399,15 @@ export function GitReviewPanel({
     setNotice(null)
     try {
       const result = await window.lmcodeAPI.commitGitChanges(sessionId, message)
+      if (activeSessionIdRef.current !== sessionId) return
       setCommitMessage('')
       setComments((current) =>
         current.filter((comment) => comment.sectionKind !== 'staged'))
       await finishMutation(`已提交 ${result.oid}`)
     } catch (reason) {
-      setError(errorMessage(reason))
+      if (activeSessionIdRef.current === sessionId) setError(errorMessage(reason))
     } finally {
-      setMutating(false)
+      if (activeSessionIdRef.current === sessionId) setMutating(false)
     }
   }, [commitMessage, finishMutation, sessionId])
 

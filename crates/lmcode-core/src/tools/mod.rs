@@ -75,6 +75,29 @@ pub(crate) fn resolve_path(path: &str, cwd: &Path) -> PathBuf {
     }
 }
 
+/// Match a tool argument against a permission rule glob pattern.
+pub(crate) fn glob_arg_match(pattern: &str, value: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    globset::GlobBuilder::new(pattern)
+        .literal_separator(false)
+        .build()
+        .map(|glob| glob.compile_matcher().is_match(value))
+        .unwrap_or(false)
+}
+
+/// Match a file-path tool argument (normalized to forward slashes) against a
+/// permission rule glob pattern.
+pub(crate) fn path_arg_match(arguments: &serde_json::Value, key: &str, pattern: &str) -> bool {
+    let Some(raw) = arguments.get(key).and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let normalized = raw.replace('\\', "/");
+    let pattern_norm = pattern.replace('\\', "/");
+    glob_arg_match(&pattern_norm, &normalized)
+}
+
 /// A tool the agent can execute.
 #[async_trait]
 pub trait Tool: Send + Sync {
@@ -102,9 +125,20 @@ pub trait Tool: Send + Sync {
             .map(|path| FileAccess::new(path, FileOperation::Write))
             .collect()
     }
-    /// Bash and WolfPack declare no path, so a workspace-write sandbox cannot
-    /// prove they stay inside the cwd.
+    /// Bash, MCP, Agent, and WolfPack declare no proven write boundary, so a
+    /// workspace-write sandbox or plan mode cannot prove they stay confined.
     fn unrestricted(&self) -> bool {
+        false
+    }
+    /// Whether this tool implements argument-level matching for permission rules
+    /// like `Bash(git status)` or `Write(src/*)`. Tools returning `false` cause
+    /// argument-constrained `Allow` rules to fail closed.
+    fn supports_arg_rule(&self) -> bool {
+        false
+    }
+    /// Evaluate whether `arguments` satisfy an argument pattern from a
+    /// permission rule (only consulted when [`Tool::supports_arg_rule`] is true).
+    fn matches_rule(&self, _arguments: &serde_json::Value, _pattern: &str) -> bool {
         false
     }
     /// Current todo rows, when this tool owns the session list.

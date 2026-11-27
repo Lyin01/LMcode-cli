@@ -2,14 +2,19 @@
 //! `WebSearch` (provider-backed; registered only when a provider exists) —
 //! mirrors `tools/builtin/web`.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use super::Tool;
+
+const MAX_FETCH_BYTES: usize = 5 * 1024 * 1024;
+const MAX_REDIRECT_HOPS: usize = 5;
 
 /// How fetched content relates to the original response body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,17 +48,22 @@ pub trait WebSearchProvider: Send + Sync {
 
 /// `FetchURL` — fetch a URL and return its text (verbatim or extracted).
 pub struct FetchUrlTool {
-    client: reqwest::Client,
+    #[cfg(test)]
+    allow_private_for_test: bool,
 }
 
 impl FetchUrlTool {
     pub fn new() -> Self {
         Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .user_agent("lmcode-rust/0.1")
-                .build()
-                .unwrap_or_default(),
+            #[cfg(test)]
+            allow_private_for_test: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_allowing_loopback_for_test() -> Self {
+        Self {
+            allow_private_for_test: true,
         }
     }
 }
@@ -62,6 +72,127 @@ impl Default for FetchUrlTool {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // 0.0.0.0/8 ("this network")
+        || octets[0] == 0
+        // 100.64.0.0/10 (CGNAT / Tailscale / shared address space)
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+        // 198.18.0.0/15 (benchmarking)
+        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+        // 240.0.0.0/4 (reserved)
+        || octets[0] >= 240
+}
+
+fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4(v4);
+    }
+    let segments = ip.segments();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // Unique local addresses (fc00::/7)
+        || (segments[0] & 0xfe00) == 0xfc00
+        // Link-local unicast (fe80::/10)
+        || (segments[0] & 0xffc0) == 0xfe80
+        // Site-local deprecated (fec0::/10)
+        || (segments[0] & 0xffc0) == 0xfec0
+        // Documentation (2001:db8::/32)
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+}
+
+pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    }
+}
+
+fn is_blocked_hostname(host: &str) -> bool {
+    let normalized = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized == "localhost"
+        || normalized.ends_with(".localhost")
+        || normalized.ends_with(".local")
+        || normalized.ends_with(".internal")
+        || normalized == "metadata.google.internal"
+    {
+        return true;
+    }
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        return is_blocked_ip(ip);
+    }
+    false
+}
+
+/// Validate that a URL is public `http(s)` and resolve its DNS addresses while
+/// verifying every resolved IP is globally routable (prevents SSRF against
+/// localhost, RFC1918 LAN services, link-local cloud metadata, and IPv6-mapped
+/// private addresses).
+async fn resolve_public_target(
+    url: &reqwest::Url,
+    allow_private: bool,
+) -> Result<(String, Vec<SocketAddr>), String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("only public http(s) URLs are supported".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("URLs with embedded credentials are not supported".to_string());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL is missing a host".to_string())?;
+    if !allow_private && is_blocked_hostname(host) {
+        return Err(format!(
+            "refusing to fetch private or local host `{host}`"
+        ));
+    }
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "URL is missing a valid port".to_string())?;
+    let clean_host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        if !allow_private && is_blocked_ip(ip) {
+            return Err(format!("refusing to fetch non-public IP `{ip}`"));
+        }
+        return Ok((host.to_string(), vec![SocketAddr::new(ip, port)]));
+    }
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, port))
+        .await
+        .map_err(|error| format!("Failed to resolve host `{host}`: {error}"))?
+        .collect();
+    if resolved.is_empty() {
+        return Err(format!("host `{host}` did not resolve to any address"));
+    }
+    if !allow_private {
+        for addr in &resolved {
+            if is_blocked_ip(addr.ip()) {
+                return Err(format!(
+                    "refusing to fetch `{host}`: resolves to non-public address {}",
+                    addr.ip()
+                ));
+            }
+        }
+    }
+    Ok((host.to_string(), resolved))
 }
 
 #[async_trait]
@@ -93,15 +224,72 @@ impl Tool for FetchUrlTool {
         true
     }
 
+    fn supports_arg_rule(&self) -> bool {
+        true
+    }
+
+    fn matches_rule(&self, arguments: &Value, pattern: &str) -> bool {
+        let Some(url) = arguments["url"].as_str() else {
+            return false;
+        };
+        super::glob_arg_match(pattern, url)
+    }
+
     async fn execute(&self, arguments: &Value, _cwd: &Path) -> Result<String, String> {
-        let url = arguments["url"].as_str().ok_or("missing `url` argument")?;
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err("only public http(s) URLs are supported".to_string());
-        }
-        let response =
-            self.client.get(url).send().await.map_err(|error| {
-                format!("Failed to fetch URL due to network error: {url}. {error}")
-            })?;
+        let raw_url = arguments["url"].as_str().ok_or("missing `url` argument")?;
+        let mut current = reqwest::Url::parse(raw_url)
+            .map_err(|_| "only public http(s) URLs are supported".to_string())?;
+
+        let allow_private = {
+            #[cfg(test)]
+            {
+                self.allow_private_for_test
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        let response = {
+            let mut hops = 0usize;
+            loop {
+                let (host, addrs) = resolve_public_target(&current, allow_private).await?;
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(30))
+                    .user_agent("lmcode-rust/0.1")
+                    .redirect(reqwest::redirect::Policy::none())
+                    .resolve_to_addrs(&host, &addrs)
+                    .build()
+                    .map_err(|error| format!("Failed to initialize HTTP client: {error}"))?;
+                let response = client.get(current.clone()).send().await.map_err(|error| {
+                    format!("Failed to fetch URL due to network error: {current}. {error}")
+                })?;
+                if response.status().is_redirection() {
+                    if hops >= MAX_REDIRECT_HOPS {
+                        return Err(format!(
+                            "Failed to fetch URL: exceeded {MAX_REDIRECT_HOPS} redirects"
+                        ));
+                    }
+                    let Some(location) = response
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|value| value.to_str().ok())
+                    else {
+                        return Err(format!(
+                            "Failed to fetch URL. Status: {} without Location header",
+                            response.status().as_u16()
+                        ));
+                    };
+                    current = current
+                        .join(location)
+                        .map_err(|error| format!("Invalid redirect URL: {error}"))?;
+                    hops += 1;
+                    continue;
+                }
+                break response;
+            }
+        };
+
         let status = response.status();
         if !status.is_success() {
             return Err(format!(
@@ -110,16 +298,33 @@ impl Tool for FetchUrlTool {
                 status.canonical_reason().unwrap_or("")
             ));
         }
+        if let Some(len) = response.content_length()
+            && len as usize > MAX_FETCH_BYTES
+        {
+            return Err(format!(
+                "Response body too large ({len} bytes; max {MAX_FETCH_BYTES} bytes)"
+            ));
+        }
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let body = response
-            .text()
-            .await
-            .map_err(|error| format!("Failed to fetch URL due to network error: {url}. {error}"))?;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| {
+                format!("Failed to fetch URL due to network error: {current}. {error}")
+            })?;
+            if bytes.len().saturating_add(chunk.len()) > MAX_FETCH_BYTES {
+                return Err(format!(
+                    "Response body exceeded maximum allowed size ({MAX_FETCH_BYTES} bytes)"
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8_lossy(&bytes).into_owned();
         if body.trim().is_empty() {
             return Ok("The response body is empty.".to_string());
         }
@@ -366,7 +571,7 @@ mod tests {
             body.len()
         ))
         .await;
-        let tool = FetchUrlTool::new();
+        let tool = FetchUrlTool::new_allowing_loopback_for_test();
         let output = tool
             .execute(&json!({ "url": format!("http://{addr}/") }), Path::new("."))
             .await
@@ -446,5 +651,30 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.starts_with("Search timed out:"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn fetch_url_blocks_private_loopback_metadata_and_non_http() {
+        let tool = FetchUrlTool::new();
+        for blocked in [
+            "file:///etc/passwd",
+            "http://127.0.0.1:8080/secret",
+            "http://[::1]/secret",
+            "http://[::ffff:127.0.0.1]/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal",
+            "http://192.168.1.1/",
+            "http://localhost./api",
+            "http://foo.local/api",
+        ] {
+            let err = tool
+                .execute(&json!({ "url": blocked }), Path::new("."))
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("refusing") || err.contains("only public http(s)"),
+                "expected SSRF block for {blocked}, got: {err}"
+            );
+        }
     }
 }

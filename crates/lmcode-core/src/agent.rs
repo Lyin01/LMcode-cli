@@ -207,14 +207,17 @@ enum ToolExec {
 
 /// Session permission posture consumed by [`decide`](crate::permission_chain::decide).
 #[derive(Debug, Clone)]
-struct PermissionRuntime {
-    mode: PermissionMode,
-    sandbox: FileSandboxMode,
-    rules: Vec<crate::config::StoredPermissionRule>,
-    session_patterns: Vec<String>,
-    wolfpack_active: bool,
-    subagent: bool,
+pub struct PermissionRuntime {
+    pub mode: PermissionMode,
+    pub sandbox: FileSandboxMode,
+    pub rules: Vec<crate::config::StoredPermissionRule>,
+    pub session_patterns: Vec<String>,
+    pub wolfpack_active: bool,
+    pub subagent: bool,
 }
+
+/// Shared live handle to a parent agent's permission posture (read by subagents).
+pub type PermissionHandle = Arc<std::sync::RwLock<PermissionRuntime>>;
 
 impl Default for PermissionRuntime {
     fn default() -> Self {
@@ -256,7 +259,7 @@ pub struct Agent {
     internal_cancel: Arc<tokio::sync::Notify>,
     approvals: SessionApprovals,
     /// Permission posture. The chain reads this on every tool call.
-    permission: PermissionRuntime,
+    permission: PermissionHandle,
     /// Memo database shared with the memory tools. Absent when it failed to open.
     memo_store: Option<Arc<MemoStore>>,
     /// Fingerprint of the history snapshot last scanned by exit extraction.
@@ -302,7 +305,7 @@ impl Agent {
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             internal_cancel: Arc::new(tokio::sync::Notify::new()),
             approvals: SessionApprovals::default(),
-            permission: PermissionRuntime::default(),
+            permission: Arc::new(std::sync::RwLock::new(PermissionRuntime::default())),
             memo_store: None,
             last_exit_fingerprint: None,
             compaction_memo_warning: None,
@@ -452,35 +455,60 @@ impl Agent {
     pub fn clear_history(&mut self) {
         self.history.clear();
         self.approvals.clear();
-        self.permission.session_patterns.clear();
+        self.permission
+            .write()
+            .expect("permission lock")
+            .session_patterns
+            .clear();
         self.last_exit_fingerprint = None;
+    }
+
+    /// Share this agent's live permission posture (used by subagent runners).
+    pub fn permission_handle(&self) -> PermissionHandle {
+        Arc::clone(&self.permission)
+    }
+
+    /// Attach an externally constructed shared permission handle (e.g. shared
+    /// with a [`SubagentRunner`](crate::subagent::SubagentRunner) built before
+    /// the agent).
+    pub fn attach_permission_handle(&mut self, handle: PermissionHandle) {
+        self.permission = handle;
+    }
+
+    /// Replace the permission runtime snapshot (used when initializing subagents).
+    pub fn set_permission_runtime(&mut self, runtime: PermissionRuntime) {
+        *self.permission.write().expect("permission lock") = runtime;
     }
 
     /// Apply `default_permission_mode`, `default_file_sandbox`, and `[permission]`
     /// from a config file. CLI flags override the mode after this.
     pub fn apply_permission_config(&mut self, config: &RawConfig) {
+        let mut guard = self.permission.write().expect("permission lock");
         if let Some(mode) = config.default_permission_mode {
-            self.permission.mode = mode;
+            guard.mode = mode;
         }
         if let Some(sandbox) = config.default_file_sandbox {
-            self.permission.sandbox = sandbox;
+            guard.sandbox = sandbox;
         }
         if let Some(permission) = &config.permission {
-            self.permission.rules = permission.rules.clone();
+            guard.rules = permission.rules.clone();
         }
     }
 
     /// `manual`, `yolo`, or `auto`. Yolo does not bypass the file sandbox.
     pub fn set_permission_mode(&mut self, mode: PermissionMode) {
-        self.permission.mode = mode;
+        self.permission.write().expect("permission lock").mode = mode;
     }
 
     pub fn set_file_sandbox(&mut self, sandbox: FileSandboxMode) {
-        self.permission.sandbox = sandbox;
+        self.permission.write().expect("permission lock").sandbox = sandbox;
     }
 
     pub fn set_wolfpack_active(&mut self, active: bool) {
-        self.permission.wolfpack_active = active;
+        self.permission
+            .write()
+            .expect("permission lock")
+            .wolfpack_active = active;
     }
 
     fn permission_state(
@@ -489,17 +517,18 @@ impl Agent {
         plan_file: Option<String>,
         plan_review: Option<String>,
     ) -> PermissionState {
+        let guard = self.permission.read().expect("permission lock");
         PermissionState {
-            mode: self.permission.mode,
-            sandbox: self.permission.sandbox,
+            mode: guard.mode,
+            sandbox: guard.sandbox,
             cwd: self.cwd.display().to_string(),
-            rules: self.permission.rules.clone(),
-            session_patterns: self.permission.session_patterns.clone(),
+            rules: guard.rules.clone(),
+            session_patterns: guard.session_patterns.clone(),
             plan_active,
             plan_file,
-            wolfpack_active: self.permission.wolfpack_active,
+            wolfpack_active: guard.wolfpack_active,
             plan_review,
-            subagent: self.permission.subagent,
+            subagent: guard.subagent,
             windows_paths: cfg!(windows),
             inside_git_work_tree: self.cwd.join(".git").exists(),
         }
@@ -1411,6 +1440,7 @@ impl Agent {
         } else {
             None
         };
+        let arg_matcher = |pattern: &str| tool.matches_rule(&parsed, pattern);
         let decision = decide(
             &PermissionRequest {
                 tool_name: call.name.as_str(),
@@ -1418,7 +1448,9 @@ impl Agent {
                 unrestricted: tool.unrestricted(),
                 declares_no_approval: !tool.requires_approval(),
                 session_approved,
-                matches_rule: None,
+                matches_rule: tool
+                    .supports_arg_rule()
+                    .then_some(&arg_matcher as &dyn Fn(&str) -> bool),
             },
             &self.permission_state(plan_active, plan_file, plan_review),
         );
@@ -1430,16 +1462,18 @@ impl Agent {
                 return ToolExec::Finished(ToolResult::failure(format!("error: {message}")));
             }
             crate::permission_chain::PermissionOutcome::Ask => {
-                if !session_approved {
-                    let approved = tokio::select! {
-                        biased;
-                        () = self.wait_cancel() => return ToolExec::Interrupted,
-                        () = wait_for_ctrl_c() => return ToolExec::Interrupted,
-                        res = ui.approve(&call.name, arguments) => res,
-                    };
-                    if !approved {
-                        return ToolExec::Finished(ToolResult::failure("error: denied by user"));
-                    }
+                // `decide()` already checks `session_approved` at the exact
+                // precedence after sensitive-file / git-control / outside-cwd /
+                // ExitPlanMode review checks. Reaching `Ask` here always
+                // requires live user confirmation.
+                let approved = tokio::select! {
+                    biased;
+                    () = self.wait_cancel() => return ToolExec::Interrupted,
+                    () = wait_for_ctrl_c() => return ToolExec::Interrupted,
+                    res = ui.approve(&call.name, arguments) => res,
+                };
+                if !approved {
+                    return ToolExec::Finished(ToolResult::failure("error: denied by user"));
                 }
                 self.approvals.record(&call.name, arguments);
             }

@@ -14,6 +14,63 @@ pub struct SseEvent {
     pub data: String,
 }
 
+/// Stateful UTF-8 stream decoder that carries incomplete trailing multi-byte
+/// sequences (1–3 bytes) across chunk boundaries so CJK/emoji characters split
+/// across network reads are never corrupted into `\u{FFFD}`.
+#[derive(Debug, Default)]
+pub struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(error) => {
+                    let valid_up_to = error.valid_up_to();
+                    if valid_up_to > 0 {
+                        out.push_str(
+                            std::str::from_utf8(&self.pending[..valid_up_to])
+                                .expect("valid utf-8 prefix"),
+                        );
+                    }
+                    match error.error_len() {
+                        Some(invalid_len) => {
+                            out.push('\u{FFFD}');
+                            self.pending.drain(..valid_up_to + invalid_len);
+                        }
+                        None => {
+                            self.pending.drain(..valid_up_to);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let tail = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        tail
+    }
+}
+
 /// Incremental parser: feed raw text chunks, receive complete events.
 #[derive(Debug, Default)]
 pub struct SseParser {
@@ -115,6 +172,19 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event.as_deref(), Some("ping"));
         assert_eq!(events[0].data, "pong");
+    }
+
+    #[test]
+    fn utf8_stream_decoder_preserves_multibyte_chars_across_chunks() {
+        let sample = "你好世界🚀done";
+        let raw = sample.as_bytes();
+        let mut decoder = Utf8StreamDecoder::new();
+        let mut out = String::new();
+        for chunk in raw.chunks(2) {
+            out.push_str(&decoder.push(chunk));
+        }
+        out.push_str(&decoder.finish());
+        assert_eq!(out, sample);
     }
 
     #[test]

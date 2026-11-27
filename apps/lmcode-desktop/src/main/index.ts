@@ -232,15 +232,14 @@ function createTray(): void {
 function registerShortcuts(): void {
   // CmdOrCtrl+Shift+L → 显示/聚焦窗口
   globalShortcut.register('CmdOrCtrl+Shift+L', () => {
-    if (mainWindow) {
-      mainWindow.show()
-      mainWindow.focus()
-    }
+    showMainWindow()
   })
 
   // CmdOrCtrl+Shift+M → 最小化窗口
   globalShortcut.register('CmdOrCtrl+Shift+M', () => {
-    mainWindow?.minimize()
+    if (mainWindow !== null && !mainWindow.isDestroyed()) {
+      mainWindow.minimize()
+    }
   })
 }
 
@@ -251,14 +250,13 @@ const SOURCE_GITHUB_URL = `https://github.com/${SOURCE_GITHUB_REPO}`
 const DESKTOP_RELEASES_URL = 'https://github.com/Lyin01/LMcode-desktop/releases'
 
 function showAndFocus(): void {
-  mainWindow?.show()
-  mainWindow?.focus()
+  showMainWindow()
 }
 
 function messageBox(
   options: Electron.MessageBoxOptions,
 ): Promise<Electron.MessageBoxReturnValue> {
-  return mainWindow
+  return mainWindow !== null && !mainWindow.isDestroyed()
     ? dialog.showMessageBox(mainWindow, options)
     : dialog.showMessageBox(options)
 }
@@ -695,17 +693,22 @@ const closeRuntime = onceAsync(async (options?: HarnessCloseOptions): Promise<vo
   harness = null
 
   const errors: unknown[] = []
-  // Handler teardown (HTTP/IPC), remote service shutdown and harness close
-  // (sessions, terminals) are independent; run them concurrently so their
-  // latencies overlap instead of stacking during shutdown.
+  // Close IPC, remote, and harness sessions first so no in-flight memory
+  // lookup or write can hit a closed SQLite handle, then close memoryStore.
   const results = await Promise.allSettled([
     closeHandlerRegistration(),
     remoteManager?.close(),
-    memoryStore?.close(),
     currentHarness?.close(options),
   ])
   for (const result of results) {
     if (result.status === 'rejected') errors.push(result.reason)
+  }
+  if (memoryStore !== null) {
+    try {
+      await memoryStore.close()
+    } catch (error) {
+      errors.push(error)
+    }
   }
   if (errors.length > 0) throw new AggregateError(errors, 'Failed to close desktop runtime')
 })

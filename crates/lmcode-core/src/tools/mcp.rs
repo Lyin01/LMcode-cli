@@ -54,8 +54,12 @@ impl Tool for McpToolAdapter {
             .unwrap_or_else(|| json!({"type": "object"}))
     }
 
-    // MCP tools keep the default approval requirement: a remote server can
-    // perform arbitrary operations, so the user confirms each call.
+    // MCP tools keep the default approval requirement and are treated as
+    // unrestricted: a remote server can perform arbitrary side effects outside
+    // the workspace sandbox and plan mode.
+    fn unrestricted(&self) -> bool {
+        true
+    }
 
     async fn execute(&self, arguments: &serde_json::Value, _cwd: &Path) -> Result<String, String> {
         let mut client = self.client.lock().await;

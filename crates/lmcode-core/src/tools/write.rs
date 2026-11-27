@@ -53,6 +53,14 @@ impl Tool for WriteTool {
             .unwrap_or_default()
     }
 
+    fn supports_arg_rule(&self) -> bool {
+        true
+    }
+
+    fn matches_rule(&self, arguments: &serde_json::Value, pattern: &str) -> bool {
+        super::path_arg_match(arguments, "path", pattern)
+    }
+
     async fn execute(&self, arguments: &serde_json::Value, cwd: &Path) -> Result<String, String> {
         let path = arguments["path"]
             .as_str()

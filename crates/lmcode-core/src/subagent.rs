@@ -103,10 +103,10 @@ impl TurnUi for NullUi {
     async fn think_delta(&mut self, _text: &str) {}
     async fn tool_start(&mut self, _name: &str, _arguments: &str) {}
     async fn tool_end(&mut self, _name: &str, _ok: bool, _result: &str) {}
-    /// Subagents run without interactive approvals; the sensitive-path hard
-    /// boundary in the agent loop still applies.
+    /// Subagents run without interactive approvals; any tool that reaches `Ask`
+    /// fails closed instead of silently approving privileged operations.
     async fn approve(&mut self, _name: &str, _arguments: &str) -> bool {
-        true
+        false
     }
     async fn notice(&mut self, _message: &str) {}
 }
@@ -144,6 +144,10 @@ pub struct SubagentRunner {
     cwd: PathBuf,
     /// Optional shared log of runs (used by the desktop subagent panel).
     log: Option<SubagentLog>,
+    /// Parent permission posture inherited by every subagent turn.
+    permissions: Option<crate::agent::PermissionHandle>,
+    /// Parent plan mode handle inherited by every subagent turn.
+    plan: Option<crate::tools::planning::PlanHandle>,
 }
 
 impl SubagentRunner {
@@ -153,12 +157,27 @@ impl SubagentRunner {
             tools,
             cwd,
             log: None,
+            permissions: None,
+            plan: None,
         }
     }
 
     /// Attach a shared run log so UI surfaces can show subagent activity.
     pub fn with_log(mut self, log: SubagentLog) -> Self {
         self.log = Some(log);
+        self
+    }
+
+    /// Propagate the parent agent's live permission posture and plan handle
+    /// into every spawned subagent so sandbox, deny rules, and plan mode
+    /// cannot be bypassed via delegation.
+    pub fn with_permissions(
+        mut self,
+        permissions: crate::agent::PermissionHandle,
+        plan: Option<crate::tools::planning::PlanHandle>,
+    ) -> Self {
+        self.permissions = Some(permissions);
+        self.plan = plan;
         self
     }
 
@@ -221,6 +240,19 @@ impl SubagentRunner {
             system_prompt,
             self.cwd.clone(),
         );
+        if let Some(permissions) = &self.permissions {
+            let mut inherited = permissions.read().expect("permission lock").clone();
+            inherited.subagent = true;
+            agent.set_permission_runtime(inherited);
+        } else {
+            agent.set_permission_runtime(crate::agent::PermissionRuntime {
+                subagent: true,
+                ..Default::default()
+            });
+        }
+        if let Some(plan) = &self.plan {
+            agent.attach_plan(Arc::clone(plan));
+        }
         agent.set_max_steps(profile.max_steps());
         let mut ui = NullUi;
         let result = agent.run_turn(prompt, &mut ui).await;
@@ -323,5 +355,22 @@ mod tests {
             SubagentProfile::Coder
         );
         assert_eq!(SubagentProfile::Explore.name(), "explore");
+    }
+
+    #[tokio::test]
+    async fn null_ui_fails_closed_and_readonly_profiles_allow_builtin_read_tools() {
+        let mut ui = NullUi;
+        assert!(
+            !ui.approve("Bash", r#"{"command":"rm -rf /"}"#).await,
+            "headless NullUi must fail closed on Ask"
+        );
+        let read = crate::tools::ReadTool;
+        let grep = crate::tools::GrepTool;
+        let glob = crate::tools::GlobTool;
+        assert!(SubagentProfile::Explore.allows(&read));
+        assert!(SubagentProfile::Explore.allows(&grep));
+        assert!(SubagentProfile::Explore.allows(&glob));
+        assert!(SubagentProfile::Plan.allows(&read));
+        assert!(SubagentProfile::Verify.allows(&read));
     }
 }

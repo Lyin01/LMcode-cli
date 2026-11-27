@@ -55,6 +55,7 @@ impl LspClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .map_err(|error| format!("failed to start `{program}`: {error}"))?;
         let stdin = child.stdin.take().ok_or("LSP server has no stdin")?;
@@ -161,10 +162,10 @@ impl LspClient {
 
     /// Diagnostics for a file, waiting briefly for the server to publish.
     pub async fn diagnostics(&mut self, path: &Path) -> Result<Vec<LspDiagnostic>, String> {
-        let uri = path_to_uri(path);
+        let key = canonical_uri_key(&path_to_uri(path));
         let deadline = std::time::Instant::now() + DIAGNOSTICS_TIMEOUT;
         loop {
-            if let Some(items) = self.diagnostics.lock().await.get(&uri) {
+            if let Some(items) = self.diagnostics.lock().await.get(&key) {
                 return Ok(items.clone());
             }
             if std::time::Instant::now() >= deadline {
@@ -176,8 +177,12 @@ impl LspClient {
 
     /// Graceful shutdown, then a hard kill if the server does not exit.
     pub async fn stop(&mut self) {
-        let _ = self.notify("shutdown", json!({})).await;
-        let _ = self.notify("exit", json!({})).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.request("shutdown", Value::Null),
+        )
+        .await;
+        let _ = self.notify("exit", Value::Null).await;
         if let Some(child) = &mut self.child
             && tokio::time::timeout(Duration::from_secs(2), child.wait())
                 .await
@@ -274,7 +279,9 @@ fn spawn_reader(
                 if trimmed.is_empty() {
                     break;
                 }
-                if let Some(value) = trimmed.strip_prefix("Content-Length:") {
+                if let Some((name, value)) = trimmed.split_once(':')
+                    && name.trim().eq_ignore_ascii_case("content-length")
+                {
                     content_length = value.trim().parse().ok();
                 }
             }
@@ -303,15 +310,15 @@ fn spawn_reader(
                 let uri = params
                     .get("uri")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
+                    .unwrap_or_default();
+                let key = canonical_uri_key(uri);
                 let items = params
                     .get("diagnostics")
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
                 let parsed: Vec<LspDiagnostic> = items.iter().map(parse_diagnostic).collect();
-                diagnostics.lock().await.insert(uri, parsed);
+                diagnostics.lock().await.insert(key, parsed);
             }
         }
     });
@@ -380,9 +387,26 @@ fn parse_diagnostic(item: &Value) -> LspDiagnostic {
     }
 }
 
+/// Canonicalize a `file://` URI into a stable map key across Windows servers
+/// (`file:///C:/x` vs `file:///c%3A/x` vs `file:///\\?\C:/x`).
+pub(crate) fn canonical_uri_key(uri: &str) -> String {
+    let path = uri_to_path(uri).replace('\\', "/");
+    let stripped = path.strip_prefix("//?/").unwrap_or(&path);
+    if stripped.len() >= 2 && stripped.as_bytes()[1] == b':' {
+        let mut chars = stripped.chars();
+        let drive = chars.next().unwrap_or_default().to_ascii_lowercase();
+        let rest: String = chars.collect();
+        format!("{drive}{rest}")
+    } else {
+        stripped.to_string()
+    }
+}
+
 /// `file://` URI for a path (Windows drive letters become `/C:/…`).
 pub fn path_to_uri(path: &Path) -> String {
-    let normalized = path.to_string_lossy().replace('\\', "/");
+    let raw = path.to_string_lossy();
+    let without_verbatim = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let normalized = without_verbatim.replace('\\', "/");
     let normalized = if normalized.starts_with('/') {
         normalized
     } else {
@@ -403,14 +427,18 @@ pub fn path_to_uri(path: &Path) -> String {
 /// Best-effort URI → path conversion.
 pub fn uri_to_path(uri: &str) -> String {
     let stripped = uri.strip_prefix("file://").unwrap_or(uri);
-    let mut path = stripped.to_string();
-    // Windows drive form: /C:/x → C:/x
+    let mut path = stripped
+        .replace("%3A", ":")
+        .replace("%3a", ":")
+        .replace("%20", " ")
+        .replace("%23", "#")
+        .replace("%3F", "?")
+        .replace("%3f", "?");
+    // Windows drive form: /C:/x or /c:/x → C:/x or c:/x
     if path.len() >= 3 && path.starts_with('/') && path.as_bytes()[2] == b':' {
         path.remove(0);
     }
-    path.replace("%20", " ")
-        .replace("%23", "#")
-        .replace("%3F", "?")
+    path
 }
 
 #[cfg(test)]
@@ -427,6 +455,11 @@ mod tests {
         // Windows drive form.
         assert_eq!(path_to_uri(Path::new("C:/x/y.rs")), "file:///C:/x/y.rs");
         assert_eq!(uri_to_path("file:///C:/x/y.rs"), "C:/x/y.rs");
+        assert_eq!(uri_to_path("file:///c%3A/x/y.rs"), "c:/x/y.rs");
+        assert_eq!(
+            canonical_uri_key("file:///C:/x/y.rs"),
+            canonical_uri_key("file:///c%3A/x/y.rs")
+        );
     }
 
     #[test]

@@ -466,33 +466,13 @@ export async function runStreamJson(opts: StreamJsonOptions): Promise<void> {
     await harness.ensureConfigFile();
     const config = await harness.getConfig();
 
-    // ── Read stdin messages in a loop ──────────────────────────────────
-    for await (const msg of readStdinMessages()) {
-      if (msg.type === "control_response") {
-        const pending = pendingApprovals.get(msg.response.request_id);
-        if (pending) {
-          pendingApprovals.delete(msg.response.request_id);
-          const behavior = msg.response.response.behavior;
-          pending.resolve({
-            decision: behavior === "allow" ? "approved" : "rejected",
-            scope: behavior === "allow" ? "session" : undefined,
-            feedback: msg.response.response.message,
-          });
-        } else {
-          log.warn("stream-json: control_response for unknown request_id", {
-            requestId: msg.response.request_id,
-          });
-        }
-        continue;
-      }
+    // Serialize user turns on an async queue while keeping the stdin reader
+    // loop free so `control_response` messages can resolve in-flight tool
+    // approvals without AB-BA deadlock.
+    let turnQueue: Promise<void> = Promise.resolve();
+    const NON_FATAL_BACKGROUND_ERRORS = new Set<string>(["mcp.startup_failed"]);
 
-      // msg.type === "user"
-      const userText = extractUserText(msg);
-      if (!userText) {
-        log.warn("stream-json: empty user message, skipping");
-        continue;
-      }
-
+    const runUserTurn = async (userText: string): Promise<void> => {
       // ── Create or reuse session ──────────────────────────────────────
       // One channel = one session.  Use --resume if cc-connect passes one,
       // otherwise fall back to the deterministic key.
@@ -614,11 +594,9 @@ export async function runStreamJson(opts: StreamJsonOptions): Promise<void> {
         }
         session.setQuestionHandler(() => null);
       }
-      let resolve: () => void;
-      let reject: (error: Error) => void;
-      const turnPromise = new Promise<void>((res, rej) => {
-        resolve = res;
-        reject = rej;
+      let resolveTurn!: () => void;
+      const turnPromise = new Promise<void>((res) => {
+        resolveTurn = res;
       });
       let activeTurnId: number | undefined;
       let activeAgentId: string | undefined;
@@ -631,16 +609,16 @@ export async function runStreamJson(opts: StreamJsonOptions): Promise<void> {
         unsubscribe?.();
         if (error) {
           writer.emitResult("error", error.message);
-          reject(error);
         } else {
           writer.emitResult("success", "");
-          resolve();
         }
+        resolveTurn();
       };
 
       unsubscribe = session!.onEvent((event) => {
         if (event.type === "error") {
           if (event.agentId !== "main") return;
+          if (NON_FATAL_BACKGROUND_ERRORS.has(event.code)) return;
           finish(new Error(`${event.code}: ${event.message}`));
           return;
         }
@@ -738,7 +716,45 @@ export async function runStreamJson(opts: StreamJsonOptions): Promise<void> {
       });
 
       await turnPromise;
+    };
+
+    // ── Read stdin messages in a loop ──────────────────────────────────
+    for await (const msg of readStdinMessages()) {
+      if (msg.type === "control_response") {
+        const pending = pendingApprovals.get(msg.response.request_id);
+        if (pending) {
+          pendingApprovals.delete(msg.response.request_id);
+          const behavior = msg.response.response.behavior;
+          pending.resolve({
+            decision: behavior === "allow" ? "approved" : "rejected",
+            scope: behavior === "allow" ? "session" : undefined,
+            feedback: msg.response.response.message,
+          });
+        } else {
+          log.warn("stream-json: control_response for unknown request_id", {
+            requestId: msg.response.request_id,
+          });
+        }
+        continue;
+      }
+
+      // msg.type === "user"
+      const userText = extractUserText(msg);
+      if (!userText) {
+        log.warn("stream-json: empty user message, skipping");
+        continue;
+      }
+
+      turnQueue = turnQueue
+        .then(() => runUserTurn(userText))
+        .catch((error: unknown) => {
+          log.error("stream-json: turn failed", { error });
+          writer.emitResult("error", error instanceof Error ? error.message : String(error));
+        });
     }
+
+    // Drain any in-flight turns before shutting down after stdin closes.
+    await turnQueue;
   } catch (error) {
     log.error("stream-json: fatal", { error });
     writer.emitResult("error", error instanceof Error ? error.message : String(error));

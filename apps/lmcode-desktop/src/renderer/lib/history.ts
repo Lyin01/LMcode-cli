@@ -232,8 +232,21 @@ export function historyToMessages(history: unknown[]): Message[] {
   return out
 }
 
+function sameAttachments(a: Message['attachments'], b: Message['attachments']): boolean {
+  const left = a ?? []
+  const right = b ?? []
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i]?.name !== right[i]?.name || left[i]?.kind !== right[i]?.kind) return false
+  }
+  return true
+}
+
 function messagesOverlap(historic: Message, live: Message): boolean {
   if (historic.role !== live.role) return false
+  if (historic.role === 'user') {
+    return historic.content === live.content && sameAttachments(historic.attachments, live.attachments)
+  }
   if (historic.content === live.content) return true
   // Live may still be an empty/partial assistant bubble while disk already
   // persisted the finished turn.

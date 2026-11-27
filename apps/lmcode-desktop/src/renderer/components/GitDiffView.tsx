@@ -84,16 +84,85 @@ function commentTargetForLine(line: ParsedDiffLine): CommentTarget | null {
   return null
 }
 
-function sameCommentTarget(
-  comment: GitReviewComment,
+function commentTargetKey(
   filePath: string,
   sectionKind: GitDiffSection['kind'],
-  target: CommentTarget,
-): boolean {
-  return comment.filePath === filePath &&
-    comment.sectionKind === sectionKind &&
-    comment.line === target.line &&
-    comment.side === target.side
+  line: number,
+  side: CommentTarget['side'],
+): string {
+  return `${filePath}\0${sectionKind}\0${side}\0${line}`
+}
+
+function InlineCommentEditor({
+  filePath,
+  target,
+  initialBody,
+  onCancel,
+  onSave,
+}: {
+  filePath: string
+  target: CommentTarget
+  initialBody: string
+  onCancel: () => void
+  onSave: (body: string) => void
+}) {
+  const [draft, setDraft] = useState(initialBody)
+  const submit = (): void => {
+    const body = draft.trim()
+    if (!body) return
+    onSave(body)
+  }
+  return (
+    <div className="ml-[6.5rem] mr-3 my-1.5 max-w-2xl rounded-lg border border-[var(--lm-accent)] bg-[var(--lm-bg-elevated)] p-2 shadow-[var(--lm-shadow-soft)]">
+      <div className="mb-1.5 flex items-center gap-2 font-sans text-[10px] text-[var(--lm-text-muted)]">
+        评论 {filePath}:{target.line}
+        <button
+          type="button"
+          onClick={onCancel}
+          className="ml-auto rounded p-0.5 hover:bg-[var(--lm-bg-hover)]"
+          aria-label="关闭评论编辑器"
+        >
+          <X size={11} />
+        </button>
+      </div>
+      <textarea
+        value={draft}
+        onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={(event) => {
+          if (
+            event.key === 'Enter' &&
+            (event.ctrlKey || event.metaKey) &&
+            !isImeConfirmKey(event)
+          ) {
+            event.preventDefault()
+            submit()
+          }
+        }}
+        autoFocus
+        rows={3}
+        maxLength={2_000}
+        placeholder="说明这里需要修改什么…"
+        className="block w-full resize-y rounded-md border border-[var(--lm-border-strong)] bg-[var(--lm-bg-base)] px-2 py-1.5 font-sans text-[11px] text-[var(--lm-text-primary)] outline-none placeholder:text-[var(--lm-text-muted)] focus:border-[var(--lm-accent)]"
+      />
+      <div className="mt-2 flex justify-end gap-1.5 font-sans">
+        <button
+          type="button"
+          onClick={onCancel}
+          className="rounded-md px-2 py-1 text-[10px] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-bg-hover)]"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          onClick={submit}
+          disabled={!draft.trim()}
+          className="rounded-md bg-[var(--lm-accent)] px-2 py-1 text-[10px] font-medium text-[var(--lm-accent-fg)] hover:bg-[var(--lm-accent-hover)] disabled:opacity-40"
+        >
+          保存评论
+        </button>
+      </div>
+    </div>
+  )
 }
 
 export function GitDiffView({
@@ -107,27 +176,31 @@ export function GitDiffView({
 }: GitDiffViewProps) {
   const parsed = useMemo(() => parseGitDiff(section.patch), [section.patch])
   const [commentTarget, setCommentTarget] = useState<CommentTarget | null>(null)
-  const [commentDraft, setCommentDraft] = useState('')
+  const commentsByKey = useMemo(() => {
+    const map = new Map<string, GitReviewComment[]>()
+    for (const comment of comments) {
+      if (comment.filePath !== filePath || comment.sectionKind !== section.kind) continue
+      const key = commentTargetKey(filePath, section.kind, comment.line, comment.side)
+      const list = map.get(key)
+      if (list) list.push(comment)
+      else map.set(key, [comment])
+    }
+    return map
+  }, [comments, filePath, section.kind])
 
   const openComment = (target: CommentTarget): void => {
-    const existing = comments.find((comment) =>
-      sameCommentTarget(comment, filePath, section.kind, target))
     setCommentTarget(target)
-    setCommentDraft(existing?.body ?? '')
   }
 
-  const saveComment = (): void => {
-    const body = commentDraft.trim()
-    if (!commentTarget || !body) return
+  const saveComment = (target: CommentTarget, body: string): void => {
     onSaveComment({
       filePath,
       sectionKind: section.kind,
-      line: commentTarget.line,
-      side: commentTarget.side,
+      line: target.line,
+      side: target.side,
       body,
     })
     setCommentTarget(null)
-    setCommentDraft('')
   }
 
   const actionInput = (
@@ -219,8 +292,9 @@ export function GitDiffView({
             {hunk.lines.map((line) => {
               const target = commentTargetForLine(line)
               const lineComments = target
-                ? comments.filter((comment) =>
-                    sameCommentTarget(comment, filePath, section.kind, target))
+                ? (commentsByKey.get(
+                    commentTargetKey(filePath, section.kind, target.line, target.side),
+                  ) ?? [])
                 : []
               const editorOpen = target !== null && commentTarget?.lineId === target.lineId
               return (
@@ -271,55 +345,14 @@ export function GitDiffView({
                   ))}
 
                   {editorOpen && target && (
-                    <div className="ml-[6.5rem] mr-3 my-1.5 max-w-2xl rounded-lg border border-[var(--lm-accent)] bg-[var(--lm-bg-elevated)] p-2 shadow-[var(--lm-shadow-soft)]">
-                      <div className="mb-1.5 flex items-center gap-2 font-sans text-[10px] text-[var(--lm-text-muted)]">
-                        评论 {filePath}:{target.line}
-                        <button
-                          type="button"
-                          onClick={() => setCommentTarget(null)}
-                          className="ml-auto rounded p-0.5 hover:bg-[var(--lm-bg-hover)]"
-                          aria-label="关闭评论编辑器"
-                        >
-                          <X size={11} />
-                        </button>
-                      </div>
-                      <textarea
-                        value={commentDraft}
-                        onChange={(event) => setCommentDraft(event.target.value)}
-                        onKeyDown={(event) => {
-                          if (
-                            event.key === 'Enter' &&
-                            (event.ctrlKey || event.metaKey) &&
-                            !isImeConfirmKey(event)
-                          ) {
-                            event.preventDefault()
-                            saveComment()
-                          }
-                        }}
-                        autoFocus
-                        rows={3}
-                        maxLength={2_000}
-                        placeholder="说明这里需要修改什么…"
-                        className="block w-full resize-y rounded-md border border-[var(--lm-border-strong)] bg-[var(--lm-bg-base)] px-2 py-1.5 font-sans text-[11px] text-[var(--lm-text-primary)] outline-none placeholder:text-[var(--lm-text-muted)] focus:border-[var(--lm-accent)]"
-                      />
-                      <div className="mt-2 flex justify-end gap-1.5 font-sans">
-                        <button
-                          type="button"
-                          onClick={() => setCommentTarget(null)}
-                          className="rounded-md px-2 py-1 text-[10px] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-bg-hover)]"
-                        >
-                          取消
-                        </button>
-                        <button
-                          type="button"
-                          onClick={saveComment}
-                          disabled={!commentDraft.trim()}
-                          className="rounded-md bg-[var(--lm-accent)] px-2 py-1 text-[10px] font-medium text-[var(--lm-accent-fg)] hover:bg-[var(--lm-accent-hover)] disabled:opacity-40"
-                        >
-                          保存评论
-                        </button>
-                      </div>
-                    </div>
+                    <InlineCommentEditor
+                      key={target.lineId}
+                      filePath={filePath}
+                      target={target}
+                      initialBody={lineComments[0]?.body ?? ''}
+                      onCancel={() => setCommentTarget(null)}
+                      onSave={(body) => saveComment(target, body)}
+                    />
                   )}
                 </div>
               )

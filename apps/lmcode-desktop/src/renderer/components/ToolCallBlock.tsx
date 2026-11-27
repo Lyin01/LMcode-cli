@@ -124,9 +124,9 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolCall, workDir }: 
   }, [toolCall.toolName, toolCall.args, toolCall.result, isCompleted, isFailed])
 
   const prunedResult = useMemo(() => {
-    if (!toolCall.result) return null
+    if (!expanded || !toolCall.result) return null
     return pruneToolOutputCached(toolCall.result)
-  }, [toolCall.result])
+  }, [expanded, toolCall.result])
 
   // Tool-result images (computer-use screenshots, read_media, …) render as
   // real images beside the text instead of inside it.

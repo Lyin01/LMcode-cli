@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::MemoryError;
 use crate::memo::{MemoKind, MemoryMemo, now_millis};
-use crate::scoring::score_memo;
+use crate::scoring::{extract_keywords, jaccard};
 use crate::store::MemoStore;
 use crate::tags::normalize_tags;
 
@@ -158,6 +158,23 @@ pub fn apply_consolidation(
         let Some(newest) = group.memos.iter().max_by_key(|memo| memo.recorded_at) else {
             continue;
         };
+        // Pre-verify every source memo is still live with the same `recorded_at`
+        // before inserting a replacement, so replayed/stale plans cannot create
+        // phantom duplicate records.
+        let mut all_live = true;
+        for memo in &group.memos {
+            match store.find_by_id(&memo.id)? {
+                Some(live) if live.recorded_at == memo.recorded_at => {}
+                _ => {
+                    all_live = false;
+                    break;
+                }
+            }
+        }
+        if !all_live {
+            result.skipped += group.memos.len();
+            continue;
+        }
         // Inherit project scope / kind only when every original shares it.
         let first_project = &group.memos[0].project_dir;
         let shared_project = group
@@ -215,31 +232,43 @@ pub fn apply_consolidation(
     Ok(result)
 }
 
+fn memo_similarity_keywords(memo: &MemoryMemo) -> Vec<String> {
+    extract_keywords(&format!("{} {}", memo.user_need, memo.approach))
+}
+
 fn find_duplicate_groups(memos: &[MemoryMemo]) -> Vec<DuplicateGroup> {
     let mut used: HashSet<String> = HashSet::new();
     let mut groups = Vec::new();
+    let keyword_cache: Vec<Vec<String>> = memos.iter().map(memo_similarity_keywords).collect();
 
     for (index, first) in memos.iter().enumerate() {
         if used.contains(&first.id) {
             continue;
         }
-        let mut cluster = vec![first.clone()];
-        for candidate in memos.iter().skip(index + 1) {
-            if used.contains(&candidate.id) {
+        let mut cluster_indices = vec![index];
+        for candidate_idx in (index + 1)..memos.len() {
+            if used.contains(&memos[candidate_idx].id) {
                 continue;
             }
-            let is_similar = cluster.iter().any(|member| {
-                let query = format!("{} {}", member.user_need, member.approach);
-                score_memo(candidate, &query, None, None) >= SIMILARITY_THRESHOLD
+            // Use pure keyword Jaccard (no recency/project inflation) so fresh
+            // unrelated memos are never merged together and older duplicates
+            // still cluster reliably.
+            let is_similar = cluster_indices.iter().any(|&member_idx| {
+                jaccard(&keyword_cache[member_idx], &keyword_cache[candidate_idx])
+                    >= SIMILARITY_THRESHOLD
             });
             if is_similar {
-                cluster.push(candidate.clone());
+                cluster_indices.push(candidate_idx);
             }
         }
-        if cluster.len() > 1 {
-            for member in &cluster {
-                used.insert(member.id.clone());
-            }
+        if cluster_indices.len() > 1 {
+            let cluster: Vec<MemoryMemo> = cluster_indices
+                .into_iter()
+                .map(|i| {
+                    used.insert(memos[i].id.clone());
+                    memos[i].clone()
+                })
+                .collect();
             groups.push(build_duplicate_group(cluster));
         }
     }
@@ -251,10 +280,10 @@ fn build_duplicate_group(cluster: Vec<MemoryMemo>) -> DuplicateGroup {
     sorted.sort_by_key(|memo| std::cmp::Reverse(memo.recorded_at));
     let newest = sorted[0].clone();
 
-    // Newer half by median time: contradictory older claims are dropped when
-    // a newer memo states the opposite.
+    // Newer half by median time: keep all newer claims verbatim and only drop
+    // older claims that directly contradict a newer memo.
     let mid = sorted.len().div_ceil(2);
-    let newer: Vec<&MemoryMemo> = sorted.iter().take(mid).collect();
+    let (newer, older) = sorted.split_at(mid);
     let newer_failed: HashSet<String> = newer
         .iter()
         .flat_map(|memo| split_claims(&memo.what_failed))
@@ -266,7 +295,15 @@ fn build_duplicate_group(cluster: Vec<MemoryMemo>) -> DuplicateGroup {
 
     let mut failures: Vec<String> = Vec::new();
     let mut successes: Vec<String> = Vec::new();
-    for memo in &cluster {
+    for memo in newer {
+        for claim in split_claims(&memo.what_failed) {
+            push_unique(&mut failures, claim);
+        }
+        for claim in split_claims(&memo.what_worked) {
+            push_unique(&mut successes, claim);
+        }
+    }
+    for memo in older {
         for claim in split_claims(&memo.what_failed) {
             if !claims_overlap(&claim, &newer_worked) {
                 push_unique(&mut failures, claim);
@@ -405,15 +442,22 @@ fn split_claims(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether `claim` shares significant words with any claim in `others`.
+/// Whether `claim` shares enough significant words with any claim in `others`
+/// to constitute a real contradiction (requires >= 2 overlapping words when the
+/// claim has multiple words, avoiding false positives on a single generic word).
 fn claims_overlap(claim: &str, others: &HashSet<String>) -> bool {
     let claim_words = significant_words(claim);
     if claim_words.is_empty() {
         return false;
     }
+    let required = claim_words.len().min(2);
     others.iter().any(|other| {
         let other_words = significant_words(other);
-        claim_words.iter().any(|word| other_words.contains(word))
+        let shared = claim_words
+            .iter()
+            .filter(|word| other_words.contains(*word))
+            .count();
+        shared >= required
     })
 }
 

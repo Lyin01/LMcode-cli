@@ -16,6 +16,7 @@
  *   LMCODE_EVAL_BASE_URL  optional base URL override (e.g. self-hosted gateway).
  *   LMCODE_EVAL_MAX_CONTEXT  required model context window. Unset → skip.
  *   LMCODE_EVAL_MAX_OUTPUT   optional max output/completion tokens (caps max_tokens).
+ *   LMCODE_EVAL_HEADERS_JSON optional JSON object of extra HTTP headers for the provider.
  */
 
 import type { LmcodeConfigPatch } from '@lmcode-cli/lmcode-sdk';
@@ -109,12 +110,34 @@ export function resolveRealModel(env: NodeJS.ProcessEnv = process.env): RealMode
     }
   }
 
+  const headersRaw = env['LMCODE_EVAL_HEADERS_JSON']?.trim();
+  let customHeaders: Record<string, string> | undefined;
+  if (headersRaw) {
+    try {
+      const parsed: unknown = JSON.parse(headersRaw);
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        return { skipReason: 'invalid LMCODE_EVAL_HEADERS_JSON: expected a JSON object' };
+      }
+      const entries: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v !== 'string') {
+          return { skipReason: `invalid LMCODE_EVAL_HEADERS_JSON: header "${k}" must be a string` };
+        }
+        entries[k] = v;
+      }
+      if (Object.keys(entries).length > 0) customHeaders = entries;
+    } catch {
+      return { skipReason: 'invalid LMCODE_EVAL_HEADERS_JSON: malformed JSON' };
+    }
+  }
+
   const config: LmcodeConfigPatch = {
     providers: {
       eval: {
         type: providerType,
         apiKey,
         ...(baseUrl ? { baseUrl } : {}),
+        ...(customHeaders !== undefined ? { customHeaders } : {}),
       },
     },
     models: {

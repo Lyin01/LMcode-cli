@@ -136,6 +136,16 @@ impl BackgroundTaskManager {
         let mut cmd = {
             let mut cmd = tokio::process::Command::new("sh");
             cmd.args(["-c", command]);
+            // Place the background shell in its own process group so
+            // `kill -9 -<pid>` actually terminates its process tree.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc_setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
             cmd
         };
         cmd.current_dir(cwd)
@@ -229,36 +239,44 @@ impl BackgroundTaskManager {
     /// Stop a running task and record why. Already-terminal tasks are an error;
     /// the caller reports their current state instead.
     pub fn stop(&self, id: &str, reason: &str) -> Result<BackgroundTaskInfo, String> {
-        let mut tasks = self.tasks.lock().expect("background tasks lock");
-        let entry = tasks
-            .get_mut(id)
-            .ok_or_else(|| format!("unknown background task `{id}`"))?;
-        if entry.status != BackgroundStatus::Running {
-            return Err(format!("task `{id}` is not running"));
-        }
-        if let Some(pid) = entry.pid {
+        let (pid, info) = {
+            let mut tasks = self.tasks.lock().expect("background tasks lock");
+            let entry = tasks
+                .get_mut(id)
+                .ok_or_else(|| format!("unknown background task `{id}`"))?;
+            if entry.status != BackgroundStatus::Running {
+                return Err(format!("task `{id}` is not running"));
+            }
+            let pid = entry.pid;
+            entry.status = BackgroundStatus::Killed;
+            entry.stop_reason = Some(reason.to_string());
+            entry.finished_at = Some(now_millis());
+            (pid, entry.info(id))
+        };
+        if let Some(pid) = pid {
             kill_process_tree(pid);
         }
-        entry.status = BackgroundStatus::Killed;
-        entry.stop_reason = Some(reason.to_string());
-        entry.finished_at = Some(now_millis());
-        Ok(entry.info(id))
+        Ok(info)
     }
 
     /// Kill a running task (process tree included).
     pub fn kill(&self, id: &str) -> Result<(), String> {
-        let mut tasks = self.tasks.lock().expect("background tasks lock");
-        let entry = tasks
-            .get_mut(id)
-            .ok_or_else(|| format!("unknown background task `{id}`"))?;
-        if entry.status != BackgroundStatus::Running {
-            return Err(format!("task `{id}` is not running"));
-        }
-        if let Some(pid) = entry.pid {
+        let pid = {
+            let mut tasks = self.tasks.lock().expect("background tasks lock");
+            let entry = tasks
+                .get_mut(id)
+                .ok_or_else(|| format!("unknown background task `{id}`"))?;
+            if entry.status != BackgroundStatus::Running {
+                return Err(format!("task `{id}` is not running"));
+            }
+            let pid = entry.pid;
+            entry.status = BackgroundStatus::Killed;
+            entry.finished_at = Some(now_millis());
+            pid
+        };
+        if let Some(pid) = pid {
             kill_process_tree(pid);
         }
-        entry.status = BackgroundStatus::Killed;
-        entry.finished_at = Some(now_millis());
         Ok(())
     }
 }
@@ -281,28 +299,22 @@ fn spawn_reader<R>(
             .await
             .ok();
         let mut buffer = [0u8; 4096];
+        let mut pending_utf8: Vec<u8> = Vec::new();
         loop {
             let read = match stream.read(&mut buffer).await {
                 Ok(0) | Err(_) => break,
                 Ok(read) => read,
             };
-            let chunk = String::from_utf8_lossy(&buffer[..read]).to_string();
-            {
-                let mut tasks = manager.tasks.lock().expect("background tasks lock");
-                if let Some(entry) = tasks.get_mut(&id) {
-                    entry.output.push_str(&chunk);
-                    if entry.output.len() > TAIL_BYTES {
-                        let excess = entry.output.len() - TAIL_BYTES;
-                        let cut = (excess..entry.output.len())
-                            .find(|index| entry.output.is_char_boundary(*index))
-                            .unwrap_or(entry.output.len());
-                        entry.output.drain(..cut);
-                    }
-                }
+            pending_utf8.extend_from_slice(&buffer[..read]);
+            let chunk = drain_valid_utf8(&mut pending_utf8);
+            if chunk.is_empty() {
+                continue;
             }
-            if let Some(file) = file.as_mut() {
-                let _ = file.write_all(chunk.as_bytes()).await;
-            }
+            append_chunk(&manager, &id, &chunk, &mut file).await;
+        }
+        if !pending_utf8.is_empty() {
+            let tail = String::from_utf8_lossy(&pending_utf8).into_owned();
+            append_chunk(&manager, &id, &tail, &mut file).await;
         }
         if let Some(file) = file.as_mut() {
             let _ = file.flush().await;
@@ -310,8 +322,70 @@ fn spawn_reader<R>(
     });
 }
 
+async fn append_chunk(
+    manager: &Arc<BackgroundTaskManager>,
+    id: &str,
+    chunk: &str,
+    file: &mut Option<tokio::fs::File>,
+) {
+    {
+        let mut tasks = manager.tasks.lock().expect("background tasks lock");
+        if let Some(entry) = tasks.get_mut(id) {
+            entry.output.push_str(chunk);
+            if entry.output.len() > TAIL_BYTES {
+                let excess = entry.output.len() - TAIL_BYTES;
+                let cut = (excess..entry.output.len())
+                    .find(|index| entry.output.is_char_boundary(*index))
+                    .unwrap_or(entry.output.len());
+                entry.output.drain(..cut);
+            }
+        }
+    }
+    if let Some(file) = file.as_mut() {
+        let _ = file.write_all(chunk.as_bytes()).await;
+    }
+}
+
+fn drain_valid_utf8(pending: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                out.push_str(valid);
+                pending.clear();
+                break;
+            }
+            Err(error) => {
+                let valid_up_to = error.valid_up_to();
+                if valid_up_to > 0 {
+                    out.push_str(
+                        std::str::from_utf8(&pending[..valid_up_to]).expect("valid utf-8 prefix"),
+                    );
+                }
+                match error.error_len() {
+                    Some(invalid_len) => {
+                        out.push('\u{FFFD}');
+                        pending.drain(..valid_up_to + invalid_len);
+                    }
+                    None => {
+                        pending.drain(..valid_up_to);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "setpgid"]
+    fn libc_setpgid(pid: i32, pgid: i32) -> i32;
+}
+
 /// Kill a process tree (best effort, platform specific).
-fn kill_process_tree(pid: u32) {
+pub(crate) fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("taskkill")

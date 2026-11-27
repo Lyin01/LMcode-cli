@@ -11,6 +11,7 @@
  * 不触碰审批、沙箱、工具权限等宿主安全开关。
  */
 
+import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -103,9 +104,19 @@ export function resolvePurgePaths(options: PurgeServiceOptions): PurgePaths {
 
 export class PurgeService {
   private readonly options: PurgeServiceOptions
+  private mutationQueue: Promise<void> = Promise.resolve()
 
   constructor(options: PurgeServiceOptions) {
     this.options = options
+  }
+
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.mutationQueue.then(fn, fn)
+    this.mutationQueue = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
   }
 
   private get paths(): PurgePaths {
@@ -159,11 +170,13 @@ export class PurgeService {
     return readTextOr(this.paths.prompt, '')
   }
 
-  async savePrompt(text: string): Promise<PurgeStatus> {
-    const paths = this.paths
-    await mkdir(paths.purge, { recursive: true })
-    await writeFileAtomic(paths.prompt, normaliseToLf(text))
-    return this.status()
+  savePrompt(text: string): Promise<PurgeStatus> {
+    return this.runSerialized(async () => {
+      const paths = this.paths
+      await mkdir(paths.purge, { recursive: true })
+      await writeFileAtomic(paths.prompt, normaliseToLf(text))
+      return this.status()
+    })
   }
 
   /** 重置为只带说明注释的模板（等价于清空）。 */
@@ -173,116 +186,120 @@ export class PurgeService {
 
   // ── 应用 / 还原 ───────────────────────────────────────────────
 
-  async apply(): Promise<PurgeApplyResult> {
-    const paths = this.paths
-    const state = await this.readState()
-    const block = await this.buildBlock()
-    const current = await this.readTarget()
-    const eol = current.includes('\r\n') ? '\r\n' : '\n'
-    const stripped = stripBlock(toLf(current))
+  apply(): Promise<PurgeApplyResult> {
+    return this.runSerialized(async () => {
+      const paths = this.paths
+      const state = await this.readState()
+      const block = await this.buildBlock()
+      const current = await this.readTarget()
+      const eol = current.includes('\r\n') ? '\r\n' : '\n'
+      const stripped = stripBlock(toLf(current))
 
-    if (block === null) {
-      if (!stripped.removed) {
+      if (block === null) {
+        if (!stripped.removed) {
+          return {
+            changed: false,
+            message: '提示词与已启用规则都是空的，没有内容可注入。',
+            status: await this.status(),
+          }
+        }
+        const backupPath = await this.backup(current)
+        await writeFileAtomic(paths.target, toEol(stripped.text, eol))
+        await this.writeState({ ...state, appliedAt: null, appliedHash: null, blockBytes: 0 })
         return {
-          changed: false,
-          message: '提示词与已启用规则都是空的，没有内容可注入。',
+          changed: true,
+          message: '内容为空，已移除覆盖段。',
+          backupPath,
           status: await this.status(),
         }
       }
+
+      const base = stripped.text.length > 0 ? `${stripped.text.replace(/\s*$/, '')}\n\n` : ''
+      const next = toEol(`${base}${block}`, eol)
+
+      if (next === current) {
+        if (state.appliedAt === null) {
+          await this.writeState({ ...state, appliedAt: this.now().toISOString() })
+        }
+        return {
+          changed: false,
+          message: '已是最新：AGENTS.md 的覆盖段与当前配置一致。',
+          status: await this.status(),
+        }
+      }
+
       const backupPath = await this.backup(current)
-      await writeFileAtomic(paths.target, toEol(stripped.text, eol))
-      await this.writeState({ ...state, appliedAt: null, appliedHash: null, blockBytes: 0 })
+      await writeFileAtomic(paths.target, next)
+      await this.writeState({
+        ...state,
+        appliedAt: this.now().toISOString(),
+        appliedHash: hash(block),
+        blockBytes: Buffer.byteLength(block, 'utf8'),
+      })
       return {
         changed: true,
-        message: '内容为空，已移除覆盖段。',
+        message: `已写入覆盖段（${Buffer.byteLength(block, 'utf8')} 字节）。新会话生效，无需重启。`,
         backupPath,
         status: await this.status(),
       }
-    }
-
-    const base = stripped.text.length > 0 ? `${stripped.text.replace(/\s*$/, '')}\n\n` : ''
-    const next = toEol(`${base}${block}`, eol)
-
-    if (next === current) {
-      if (state.appliedAt === null) {
-        await this.writeState({ ...state, appliedAt: this.now().toISOString() })
-      }
-      return {
-        changed: false,
-        message: '已是最新：AGENTS.md 的覆盖段与当前配置一致。',
-        status: await this.status(),
-      }
-    }
-
-    const backupPath = await this.backup(current)
-    await writeFileAtomic(paths.target, next)
-    await this.writeState({
-      ...state,
-      appliedAt: this.now().toISOString(),
-      appliedHash: hash(block),
-      blockBytes: Buffer.byteLength(block, 'utf8'),
     })
-    return {
-      changed: true,
-      message: `已写入覆盖段（${Buffer.byteLength(block, 'utf8')} 字节）。新会话生效，无需重启。`,
-      backupPath,
-      status: await this.status(),
-    }
   }
 
-  async revert(input: { restore: boolean }): Promise<PurgeApplyResult> {
-    const paths = this.paths
-    const current = await this.readTarget()
-    const eol = current.includes('\r\n') ? '\r\n' : '\n'
+  revert(input: { restore: boolean }): Promise<PurgeApplyResult> {
+    return this.runSerialized(async () => {
+      const paths = this.paths
+      const current = await this.readTarget()
+      const eol = current.includes('\r\n') ? '\r\n' : '\n'
 
-    if (input.restore) {
-      const backups = await this.listBackups()
-      const latest = backups[backups.length - 1]
-      if (latest === undefined) {
-        throw new Error('没有可用备份：请改用「移除覆盖段」。')
-      }
-      const content = await readFile(join(paths.backup, latest), 'utf8')
-      if (content === current) {
+      if (input.restore) {
+        const backups = await this.listBackups()
+        const latest = backups[backups.length - 1]
+        if (latest === undefined) {
+          throw new Error('没有可用备份：请改用「移除覆盖段」。')
+        }
+        const content = await readFile(join(paths.backup, latest), 'utf8')
+        if (content === current) {
+          return {
+            changed: false,
+            message: `AGENTS.md 已与最近备份一致：${latest}`,
+            status: await this.status(),
+          }
+        }
+        // 还原本身也是一次覆盖：先把当前内容存成备份，还原错了还能再退回来。
+        const backupPath = current.length > 0 ? await this.backup(current) : undefined
+        await writeFileAtomic(paths.target, content)
+        const state = await this.readState()
+        await this.writeState({ ...EMPTY_STATE, enabledRules: state.enabledRules })
         return {
-          changed: false,
-          message: `AGENTS.md 已与最近备份一致：${latest}`,
+          changed: true,
+          message: `已从备份还原：${latest}`,
+          ...(backupPath === undefined ? {} : { backupPath }),
           status: await this.status(),
         }
       }
-      // 还原本身也是一次覆盖：先把当前内容存成备份，还原错了还能再退回来。
-      const backupPath = current.length > 0 ? await this.backup(current) : undefined
-      await writeFileAtomic(paths.target, content)
+
+      const stripped = stripBlock(toLf(current))
+      if (!stripped.removed) {
+        return {
+          changed: false,
+          message: '没有找到覆盖段，AGENTS.md 未改动。',
+          status: await this.status(),
+        }
+      }
+
+      const backupPath = await this.backup(current)
+      await writeFileAtomic(paths.target, toEol(stripped.text, eol))
       const state = await this.readState()
       await this.writeState({ ...EMPTY_STATE, enabledRules: state.enabledRules })
       return {
         changed: true,
-        message: `已从备份还原：${latest}`,
-        ...(backupPath === undefined ? {} : { backupPath }),
+        message: stripped.unterminated
+          ? '覆盖段缺少结束标记，已按"截到文件末尾"处理。'
+          : '已移除覆盖段，你自己的内容保留。',
+        backupPath,
         status: await this.status(),
       }
-    }
-
-    const stripped = stripBlock(toLf(current))
-    if (!stripped.removed) {
-      return {
-        changed: false,
-        message: '没有找到覆盖段，AGENTS.md 未改动。',
-        status: await this.status(),
-      }
-    }
-
-    const backupPath = await this.backup(current)
-    await writeFileAtomic(paths.target, toEol(stripped.text, eol))
-    const state = await this.readState()
-    await this.writeState({ ...EMPTY_STATE, enabledRules: state.enabledRules })
-    return {
-      changed: true,
-      message: stripped.unterminated
-        ? '覆盖段缺少结束标记，已按"截到文件末尾"处理。'
-        : '已移除覆盖段，你自己的内容保留。',
-      backupPath,
-      status: await this.status(),
-    }
+    })
   }
 
   // ── 规则库 ────────────────────────────────────────────────────
@@ -306,38 +323,44 @@ export class PurgeService {
     return rules.sort((a, b) => a.id.localeCompare(b.id))
   }
 
-  async saveRule(id: string, body: string): Promise<PurgeStatus> {
-    assertRuleId(id)
-    if (body.trim().length === 0) throw new Error('规则内容不能为空')
-    const paths = this.paths
-    await mkdir(paths.rules, { recursive: true })
-    await writeFileAtomic(join(paths.rules, `${id}.md`), normaliseToLf(body))
-    return this.status()
-  }
-
-  async setRuleEnabled(id: string, enabled: boolean): Promise<PurgeStatus> {
-    assertRuleId(id)
-    const paths = this.paths
-    if (enabled && !existsSync(join(paths.rules, `${id}.md`))) {
-      throw new Error(`规则 "${id}" 不存在`)
-    }
-    const state = await this.readState()
-    const next = new Set(state.enabledRules)
-    if (enabled) next.add(id)
-    else next.delete(id)
-    await this.writeState({ ...state, enabledRules: [...next].sort((a, b) => a.localeCompare(b)) })
-    return this.status()
-  }
-
-  async deleteRule(id: string): Promise<PurgeStatus> {
-    assertRuleId(id)
-    const state = await this.readState()
-    await rm(join(this.paths.rules, `${id}.md`), { force: true })
-    await this.writeState({
-      ...state,
-      enabledRules: state.enabledRules.filter((rule) => rule !== id),
+  saveRule(id: string, body: string): Promise<PurgeStatus> {
+    return this.runSerialized(async () => {
+      assertRuleId(id)
+      if (body.trim().length === 0) throw new Error('规则内容不能为空')
+      const paths = this.paths
+      await mkdir(paths.rules, { recursive: true })
+      await writeFileAtomic(join(paths.rules, `${id}.md`), normaliseToLf(body))
+      return this.status()
     })
-    return this.status()
+  }
+
+  setRuleEnabled(id: string, enabled: boolean): Promise<PurgeStatus> {
+    return this.runSerialized(async () => {
+      assertRuleId(id)
+      const paths = this.paths
+      if (enabled && !existsSync(join(paths.rules, `${id}.md`))) {
+        throw new Error(`规则 "${id}" 不存在`)
+      }
+      const state = await this.readState()
+      const next = new Set(state.enabledRules)
+      if (enabled) next.add(id)
+      else next.delete(id)
+      await this.writeState({ ...state, enabledRules: [...next].sort((a, b) => a.localeCompare(b)) })
+      return this.status()
+    })
+  }
+
+  deleteRule(id: string): Promise<PurgeStatus> {
+    return this.runSerialized(async () => {
+      assertRuleId(id)
+      const state = await this.readState()
+      await rm(join(this.paths.rules, `${id}.md`), { force: true })
+      await this.writeState({
+        ...state,
+        enabledRules: state.enabledRules.filter((rule) => rule !== id),
+      })
+      return this.status()
+    })
   }
 
   // ── 技能 ──────────────────────────────────────────────────────
@@ -346,45 +369,60 @@ export class PurgeService {
     return readSkillDirs(this.paths.skills)
   }
 
-  async importSkill(sourceDir: string): Promise<PurgeStatus> {
-    const paths = this.paths
-    const source = resolve(sourceDir)
-    const info = await stat(source)
-    if (!info.isDirectory()) throw new Error(`不是目录：${source}`)
-    if (!existsSync(join(source, 'SKILL.md'))) {
-      throw new Error(`目录里没有 SKILL.md：${source}`)
-    }
-    const id = assertSkillId(source.split(/[\\/]/).pop() ?? '')
-    const dest = join(paths.skills, id)
-    assertInside(paths.skills, dest)
-    // 导入会先清掉同名目标再复制。来源与目标重叠时（最常见：直接选中了
-    // 技能目录里已有的那个技能），清目标就等于删来源，复制随后必然失败，
-    // 技能就没了。重叠一律拒绝，不动磁盘。
-    if (pathsOverlap(source, dest)) {
-      throw new Error(`该技能已在技能目录内，无需导入：${source}`)
-    }
-    await mkdir(paths.skills, { recursive: true })
-    // 先完整复制到临时目录，成功后再替换：复制中途失败不会留下半个技能，
-    // 也不会先把旧版本删掉。
-    const staging = join(paths.skills, `.${id}.importing-${process.pid}-${Date.now()}`)
-    try {
-      await cp(source, staging, { recursive: true })
-      await rm(dest, { recursive: true, force: true })
-      await rename(staging, dest)
-    } catch (error) {
-      await rm(staging, { recursive: true, force: true })
-      throw error
-    }
-    return this.status()
+  importSkill(sourceDir: string): Promise<PurgeStatus> {
+    return this.runSerialized(async () => {
+      const paths = this.paths
+      const source = resolve(sourceDir)
+      const info = await stat(source)
+      if (!info.isDirectory()) throw new Error(`不是目录：${source}`)
+      if (!existsSync(join(source, 'SKILL.md'))) {
+        throw new Error(`目录里没有 SKILL.md：${source}`)
+      }
+      const id = assertSkillId(source.split(/[\\/]/).pop() ?? '')
+      const dest = join(paths.skills, id)
+      assertInside(paths.skills, dest)
+      // 导入会先清掉同名目标再复制。来源与目标重叠时（最常见：直接选中了
+      // 技能目录里已有的那个技能），清目标就等于删来源，复制随后必然失败，
+      // 技能就没了。重叠一律拒绝，不动磁盘。
+      if (pathsOverlap(source, dest)) {
+        throw new Error(`该技能已在技能目录内，无需导入：${source}`)
+      }
+      await mkdir(paths.skills, { recursive: true })
+      // 先完整复制到临时目录，成功后再把旧目录挪到备份位再替换，失败时回滚旧版本。
+      const nonce = `${process.pid}-${randomUUID()}`
+      const staging = join(paths.skills, `.${id}.importing-${nonce}`)
+      const backup = join(paths.skills, `.${id}.backup-${nonce}`)
+      let movedOldToBackup = false
+      try {
+        await cp(source, staging, { recursive: true })
+        if (existsSync(dest)) {
+          await rename(dest, backup)
+          movedOldToBackup = true
+        }
+        await rename(staging, dest)
+        if (movedOldToBackup) {
+          await rm(backup, { recursive: true, force: true }).catch(() => undefined)
+        }
+      } catch (error) {
+        if (movedOldToBackup && !existsSync(dest) && existsSync(backup)) {
+          await rename(backup, dest).catch(() => undefined)
+        }
+        await rm(staging, { recursive: true, force: true }).catch(() => undefined)
+        throw error
+      }
+      return this.status()
+    })
   }
 
-  async deleteSkill(id: string): Promise<PurgeStatus> {
-    const paths = this.paths
-    const dest = join(paths.skills, assertSkillId(id))
-    assertInside(paths.skills, dest)
-    if (!existsSync(dest)) throw new Error(`技能不存在：${id}`)
-    await rm(dest, { recursive: true, force: true })
-    return this.status()
+  deleteSkill(id: string): Promise<PurgeStatus> {
+    return this.runSerialized(async () => {
+      const paths = this.paths
+      const dest = join(paths.skills, assertSkillId(id))
+      assertInside(paths.skills, dest)
+      if (!existsSync(dest)) throw new Error(`技能不存在：${id}`)
+      await rm(dest, { recursive: true, force: true })
+      return this.status()
+    })
   }
 
   // ── 内部 ──────────────────────────────────────────────────────
@@ -424,7 +462,8 @@ export class PurgeService {
     const sections: string[] = []
     if (promptText.length > 0) sections.push(promptText)
     for (const id of state.enabledRules) {
-      const body = (await readTextOr(join(this.paths.rules, `${id}.md`), '')).trim()
+      const rawBody = await readTextOr(join(this.paths.rules, `${id}.md`), '')
+      const body = stripPurgeMarkers(rawBody).trim()
       if (body.length === 0) continue
       sections.push(`### 规则：${id}\n\n${body}`)
     }
@@ -495,6 +534,10 @@ export function stripBlock(text: string): {
 
 export function stripHtmlComments(text: string): string {
   return text.replace(/<!--[\s\S]*?-->/g, '')
+}
+
+function stripPurgeMarkers(text: string): string {
+  return text.replaceAll(PURGE_BEGIN, '').replaceAll(PURGE_END, '')
 }
 
 function assertRuleId(id: string): void {
@@ -598,9 +641,14 @@ async function readTextOr(file: string, fallback: string): Promise<string> {
 
 async function writeFileAtomic(file: string, text: string): Promise<void> {
   await mkdir(dirname(file), { recursive: true })
-  const temp = `${file}.tmp-${process.pid}-${Date.now()}`
-  await writeFile(temp, text, 'utf8')
-  await rename(temp, file)
+  const temp = `${file}.tmp-${process.pid}-${randomUUID()}`
+  try {
+    await writeFile(temp, text, 'utf8')
+    await rename(temp, file)
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => undefined)
+    throw error
+  }
 }
 
 async function readSkillDirs(root: string): Promise<readonly PurgeSkill[]> {
@@ -608,7 +656,7 @@ async function readSkillDirs(root: string): Promise<readonly PurgeSkill[]> {
   const entries = await readdir(root, { withFileTypes: true })
   const skills: PurgeSkill[] = []
   for (const entry of entries.slice(0, SKILL_SCAN_LIMIT)) {
-    if (!entry.isDirectory()) continue
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue
     const skillMd = join(root, entry.name, 'SKILL.md')
     if (!existsSync(skillMd)) continue
     const head = (await readTextOr(skillMd, '')).slice(0, 4000)

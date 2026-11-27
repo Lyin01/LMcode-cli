@@ -115,11 +115,29 @@ export function openZipArchive(
     if (end > buffer.length) throw new Error('ZIP 条目数据越界')
     const raw = buffer.subarray(start, end)
 
+    const remainingTotal = totalUncompressedLimit - totalUncompressedBytes
+    if (remainingTotal < 0 || entry.uncompressedSize > remainingTotal) {
+      throw new Error('ZIP 累计解压后过大')
+    }
+
     let content: Buffer
     if (entry.method === 0) {
       content = raw
     } else if (entry.method === 8) {
-      content = zlib.inflateRawSync(raw, { maxOutputLength: MAX_ENTRY_UNCOMPRESSED_BYTES })
+      const maxOutputLength = Math.min(MAX_ENTRY_UNCOMPRESSED_BYTES, remainingTotal)
+      try {
+        content = zlib.inflateRawSync(raw, { maxOutputLength })
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') {
+          throw new Error(
+            maxOutputLength < MAX_ENTRY_UNCOMPRESSED_BYTES
+              ? 'ZIP 累计解压后过大'
+              : 'ZIP 条目解压后过大',
+            { cause: error },
+          )
+        }
+        throw error
+      }
     } else {
       throw new Error('不支持的 ZIP 压缩方式')
     }

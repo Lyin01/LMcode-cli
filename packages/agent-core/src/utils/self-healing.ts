@@ -1,6 +1,7 @@
 import { existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import * as vm from 'node:vm';
 import { inflateSync } from 'node:zlib';
 import { parseHTML } from 'linkedom';
@@ -712,7 +713,7 @@ export async function validateHtmlRuntime(
       }
     });
 
-    const fileUrl = `file://${filepath.replace(/\\/g, '/')}`;
+    const fileUrl = pathToFileURL(filepath).href;
     await awaitWithSignal(
       page.goto(fileUrl, { waitUntil: 'load', timeout: 5000 }),
       options.signal,

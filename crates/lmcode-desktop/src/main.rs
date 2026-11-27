@@ -71,7 +71,6 @@ async fn approve_tool(state: tauri::State<'_, AppState>, approved: bool) -> Resu
 #[tauri::command]
 async fn cancel_turn(state: tauri::State<'_, AppState>) -> Result<(), String> {
     state.cancel.notify_waiters();
-    state.cancel.notify_one();
     Ok(())
 }
 
@@ -415,13 +414,21 @@ async fn worktree_list() -> Result<Vec<bridge::WorktreeInfo>, String> {
 /// Create a worktree (optionally on a new branch).
 #[tauri::command]
 async fn worktree_add(path: String, branch: Option<String>) -> Result<String, String> {
+    let path_trimmed = path.trim();
+    if path_trimmed.is_empty() || path_trimmed.starts_with('-') {
+        return Err("invalid worktree path".to_string());
+    }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let mut args: Vec<String> = vec!["worktree".to_string(), "add".to_string()];
-    if let Some(branch) = branch.as_deref().filter(|branch| !branch.trim().is_empty()) {
+    if let Some(branch) = branch.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+        if branch.starts_with('-') {
+            return Err("invalid branch name".to_string());
+        }
         args.push("-b".to_string());
         args.push(branch.to_string());
     }
-    args.push(path);
+    args.push("--".to_string());
+    args.push(path_trimmed.to_string());
     let output = tokio::process::Command::new("git")
         .args(&args)
         .current_dir(&cwd)
@@ -440,9 +447,13 @@ async fn worktree_add(path: String, branch: Option<String>) -> Result<String, St
 /// Remove a worktree by path.
 #[tauri::command]
 async fn worktree_remove(path: String) -> Result<(), String> {
+    let path_trimmed = path.trim();
+    if path_trimmed.is_empty() || path_trimmed.starts_with('-') {
+        return Err("invalid worktree path".to_string());
+    }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let output = tokio::process::Command::new("git")
-        .args(["worktree", "remove", &path])
+        .args(["worktree", "remove", "--", path_trimmed])
         .current_dir(&cwd)
         .output()
         .await

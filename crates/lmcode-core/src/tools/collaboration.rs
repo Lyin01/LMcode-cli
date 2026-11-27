@@ -59,6 +59,10 @@ impl Tool for AgentTool {
         })
     }
 
+    fn unrestricted(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, arguments: &Value, _cwd: &Path) -> Result<String, String> {
         let prompt = arguments["prompt"]
             .as_str()

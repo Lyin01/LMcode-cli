@@ -361,6 +361,7 @@ export class StreamingUIController {
 
   disposeActiveThinkingComponent(): void {
     if (this._activeThinkingComponent !== undefined) {
+      this.host.transcriptController.unmarkPending(this._activeThinkingComponent);
       this._activeThinkingComponent.dispose();
       this._activeThinkingComponent = undefined;
     }
@@ -368,6 +369,7 @@ export class StreamingUIController {
 
   disposeAndClearPendingToolComponents(): void {
     for (const component of this._pendingToolComponents.values()) {
+      this.host.transcriptController.unmarkPending(component);
       if (hasDispose(component)) component.dispose();
     }
     this._pendingToolComponents.clear();
@@ -483,7 +485,12 @@ export class StreamingUIController {
     this.pendingThinkingFlush = false;
     this.clearFlushTimerIfIdle();
     this._assistantDraft = '';
-    this._streamingBlock = null;
+    if (this._streamingBlock !== null) {
+      const { component } = this._streamingBlock;
+      this.host.transcriptController.unmarkPending(component);
+      this.host.state.transcriptContainer.removeChild(component);
+      this._streamingBlock = null;
+    }
     this._thinkingDraft = '';
     this.lastAssistantText = '';
     this.lastThinkingText = '';

@@ -162,12 +162,13 @@ const PROVIDER_ENDPOINT_ENV_KEYS: Readonly<Record<string, readonly string[]>> = 
   lmcode: ['LMCODE_BASE_URL'],
 }
 
-const PROVIDER_API_KEY_ENV_KEYS: Readonly<Record<string, string>> = {
-  anthropic: 'ANTHROPIC_API_KEY',
-  openai: 'OPENAI_API_KEY',
-  openai_responses: 'OPENAI_API_KEY',
-  lmcode: 'LMCODE_API_KEY',
-  'google-genai': 'GOOGLE_API_KEY',
+const PROVIDER_API_KEY_ENV_KEYS: Readonly<Record<string, readonly string[]>> = {
+  anthropic: ['ANTHROPIC_API_KEY'],
+  openai: ['OPENAI_API_KEY'],
+  openai_responses: ['OPENAI_API_KEY'],
+  lmcode: ['LMCODE_API_KEY'],
+  'google-genai': ['GOOGLE_API_KEY'],
+  vertexai: ['VERTEXAI_API_KEY', 'GOOGLE_API_KEY'],
 }
 
 function providerEndpointChanged(
@@ -193,7 +194,20 @@ function providerEndpointChanged(
     current.env,
     PROVIDER_ENDPOINT_ENV_KEYS[current.type] ?? [],
   )
-  return next !== undefined && next !== previous
+  return next !== previous || (next === undefined && nextType !== current.type)
+}
+
+function reusesStoredRecordValues(
+  patchRecord: Record<string, string> | undefined,
+  currentRecord: Record<string, string> | undefined,
+): boolean {
+  if (currentRecord === undefined) return false
+  for (const [key, storedValue] of Object.entries(currentRecord)) {
+    if (storedValue.length === 0) continue
+    const nextValue = patchRecord?.[key]
+    if (nextValue === undefined || isPreservedRequiredSecret(nextValue)) return true
+  }
+  return false
 }
 
 function reusesStoredSecret(patch: ProviderConfigPatch, current: ProviderConfig): boolean {
@@ -201,14 +215,19 @@ function reusesStoredSecret(patch: ProviderConfigPatch, current: ProviderConfig)
     if (patch.apiKey === undefined || isPreservedSecret(patch.apiKey)) return true
   }
   if (current.oauth !== undefined) {
-    if (patch.oauth === undefined || isPreservedSecret(patch.oauth.key)) return true
+    if (patch.oauth === undefined || isPreservedRequiredSecret(patch.oauth.key)) return true
   }
-  const envKey = PROVIDER_API_KEY_ENV_KEYS[current.type]
-  if (envKey !== undefined) {
+  if (reusesStoredRecordValues(patch.customHeaders, current.customHeaders)) return true
+  if (reusesStoredRecordValues(patch.env, current.env)) return true
+  const envKeys = new Set([
+    ...(PROVIDER_API_KEY_ENV_KEYS[current.type] ?? []),
+    ...(PROVIDER_API_KEY_ENV_KEYS[patch.type ?? current.type] ?? []),
+  ])
+  for (const envKey of envKeys) {
     const storedEnvSecret = current.env?.[envKey]
     if (storedEnvSecret !== undefined && storedEnvSecret.length > 0) {
       const nextValue = patch.env?.[envKey]
-      if (nextValue === undefined || isPreservedSecret(nextValue)) return true
+      if (nextValue === undefined || isPreservedRequiredSecret(nextValue)) return true
     }
   }
   return false
@@ -222,14 +241,14 @@ function reusesStoredServiceSecret(
     if (patch.apiKey === undefined || isPreservedSecret(patch.apiKey)) return true
   }
   if (current.oauth !== undefined) {
-    if (patch.oauth === undefined || isPreservedSecret(patch.oauth.key)) return true
+    if (patch.oauth === undefined || isPreservedRequiredSecret(patch.oauth.key)) return true
   }
+  if (reusesStoredRecordValues(patch.customHeaders, current.customHeaders)) return true
   return false
 }
 
 function baseUrlChanged(nextValue: string | undefined, currentValue: string | undefined): boolean {
-  const next = nonEmptyValue(nextValue)
-  return next !== undefined && next !== nonEmptyValue(currentValue)
+  return nonEmptyValue(nextValue) !== nonEmptyValue(currentValue)
 }
 
 function resolveEffectiveBaseUrl(
@@ -256,6 +275,10 @@ function maskSecret(value: string | undefined): string | undefined {
 }
 
 function isPreservedSecret(value: string | undefined): boolean {
+  return value === REDACTED_SECRET_VALUE
+}
+
+function isPreservedRequiredSecret(value: string | undefined): boolean {
   return value === REDACTED_SECRET_VALUE || (typeof value === 'string' && value.trim() === '')
 }
 
@@ -265,7 +288,7 @@ function restoreSecret(
 ): string | undefined {
   if (value === undefined) return undefined
   if (isPreservedSecret(value)) {
-    if (value === REDACTED_SECRET_VALUE && current === undefined) {
+    if (current === undefined) {
       throw new Error('Cannot restore a redacted secret without a stored value')
     }
     return current
@@ -277,7 +300,7 @@ function restoreRequiredSecret(
   value: string | undefined,
   current: string | undefined,
 ): string {
-  if (value === undefined || isPreservedSecret(value)) return current ?? ''
+  if (value === undefined || isPreservedRequiredSecret(value)) return current ?? ''
   return value
 }
 

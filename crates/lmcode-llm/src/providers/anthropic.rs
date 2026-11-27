@@ -90,11 +90,12 @@ impl ChatProvider for AnthropicProvider {
         let response = request.send().await?;
         let status = response.status();
         if !status.is_success() {
+            let retry_after_ms = super::parse_retry_after_ms(response.headers());
             let body = response.text().await.unwrap_or_default();
             return Err(LlmError::Api {
                 status: status.as_u16(),
                 message: extract_error_message(&body),
-                retry_after_ms: None,
+                retry_after_ms,
             });
         }
 
@@ -106,6 +107,7 @@ impl ChatProvider for AnthropicProvider {
 
 struct StreamState {
     byte_stream: BoxStream<Result<bytes::Bytes, reqwest::Error>>,
+    utf8: crate::sse::Utf8StreamDecoder,
     parser: SseParser,
     pending: VecDeque<Result<StreamedMessagePart, LlmError>>,
     finished: bool,
@@ -118,6 +120,7 @@ fn build_parts_stream(
 ) -> BoxStream<Result<StreamedMessagePart, LlmError>> {
     let state = StreamState {
         byte_stream: Box::pin(response.bytes_stream()),
+        utf8: crate::sse::Utf8StreamDecoder::new(),
         parser: SseParser::new(),
         pending: VecDeque::new(),
         finished: false,
@@ -133,13 +136,25 @@ fn build_parts_stream(
                 return None;
             }
             match state.byte_stream.next().await {
-                None => return None,
+                None => {
+                    let tail = state.utf8.finish();
+                    if !tail.is_empty() {
+                        for event in state.parser.push(&tail) {
+                            handle_sse_event(&mut state, &event);
+                        }
+                        if let Some(item) = state.pending.pop_front() {
+                            state.finished = true;
+                            return Some((item, state));
+                        }
+                    }
+                    return None;
+                }
                 Some(Err(error)) => {
                     state.finished = true;
                     return Some((Err(LlmError::Http(error)), state));
                 }
                 Some(Ok(bytes)) => {
-                    let text = String::from_utf8_lossy(&bytes);
+                    let text = state.utf8.push(&bytes);
                     for event in state.parser.push(&text) {
                         handle_sse_event(&mut state, &event);
                         if state.finished {
@@ -305,45 +320,87 @@ fn build_request_body(
 
 fn build_messages(history: &[Message]) -> Vec<Value> {
     let mut messages: Vec<Value> = Vec::new();
-    let mut last_was_tool_results = false;
-    for message in history {
-        if message.role == Role::Tool {
-            let block = json!({
-                "type": "tool_result",
-                "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
-                "content": message.text(),
-            });
-            // Consecutive tool results collapse into one user message.
-            if last_was_tool_results
-                && let Some(content) = messages
-                    .last_mut()
-                    .and_then(|last| last["content"].as_array_mut())
-            {
-                content.push(block);
-            } else {
-                messages.push(json!({ "role": "user", "content": [block] }));
-                last_was_tool_results = true;
-            }
-            continue;
+    let push_blocks = |messages: &mut Vec<Value>, role: &str, mut blocks: Vec<Value>| {
+        if blocks.is_empty() {
+            return;
         }
-        last_was_tool_results = false;
+        if let Some(last) = messages.last_mut()
+            && last["role"].as_str() == Some(role)
+            && let Some(arr) = last["content"].as_array_mut()
+        {
+            arr.append(&mut blocks);
+            return;
+        }
+        messages.push(json!({ "role": role, "content": blocks }));
+    };
+
+    for message in history {
         match message.role {
+            Role::Tool => {
+                let block = json!({
+                    "type": "tool_result",
+                    "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
+                    "content": message.text(),
+                });
+                push_blocks(&mut messages, "user", vec![block]);
+            }
             Role::User => {
-                let blocks = user_blocks(message);
-                if !blocks.is_empty() {
-                    messages.push(json!({ "role": "user", "content": blocks }));
-                }
+                push_blocks(&mut messages, "user", user_blocks(message));
             }
             Role::Assistant => {
-                let blocks = assistant_blocks(message);
-                if !blocks.is_empty() {
-                    messages.push(json!({ "role": "assistant", "content": blocks }));
+                push_blocks(&mut messages, "assistant", assistant_blocks(message));
+            }
+            Role::System => {
+                let text = message.text();
+                if !text.is_empty() {
+                    push_blocks(
+                        &mut messages,
+                        "user",
+                        vec![json!({ "type": "text", "text": format!("<system>{text}</system>") })],
+                    );
                 }
             }
-            _ => {}
         }
     }
+    if messages
+        .first()
+        .and_then(|msg| msg["role"].as_str())
+        == Some("assistant")
+    {
+        messages.insert(
+            0,
+            json!({
+                "role": "user",
+                "content": [{ "type": "text", "text": "[Conversation context compacted]" }],
+            }),
+        );
+    }
     messages
+}
+
+fn image_url_to_anthropic_block(url: &str) -> Option<Value> {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (meta, data) = rest.split_once(',')?;
+        let media_type = meta.split(';').next().filter(|m| !m.is_empty())?;
+        return Some(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": data,
+            }
+        }));
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return Some(json!({
+            "type": "image",
+            "source": {
+                "type": "url",
+                "url": url,
+            }
+        }));
+    }
+    None
 }
 
 fn user_blocks(message: &Message) -> Vec<Value> {
@@ -351,8 +408,10 @@ fn user_blocks(message: &Message) -> Vec<Value> {
         .content
         .iter()
         .filter_map(|part| match part {
-            ContentPart::Text { text } => Some(json!({ "type": "text", "text": text })),
-            // Images land in a later batch (needs media-type handling).
+            ContentPart::Text { text } if !text.is_empty() => {
+                Some(json!({ "type": "text", "text": text }))
+            }
+            ContentPart::ImageUrl { image_url } => image_url_to_anthropic_block(&image_url.url),
             _ => None,
         })
         .collect()

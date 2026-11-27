@@ -80,9 +80,10 @@ fn apply_edits(
         }
         let count = content.matches(&edit.old_string).count();
         if count == 0 {
+            let diag = super::edit::diagnose_old_string_mismatch(&content, &edit.old_string);
             return Err(format!(
                 "{label}: old_string not found in {path}. No edits were applied (the batch is atomic). \
-                 Re-read the file and verify the exact text and whitespace; remember each edit operates on the result of the previous one."
+                 Re-read the file and verify the exact text and whitespace; remember each edit operates on the result of the previous one.{diag}"
             ));
         }
         if !edit.replace_all && count > 1 {
@@ -142,6 +143,14 @@ impl Tool for MultiEditTool {
             .as_str()
             .map(|path| vec![path.to_string()])
             .unwrap_or_default()
+    }
+
+    fn supports_arg_rule(&self) -> bool {
+        true
+    }
+
+    fn matches_rule(&self, arguments: &Value, pattern: &str) -> bool {
+        super::path_arg_match(arguments, "path", pattern)
     }
 
     async fn execute(&self, arguments: &Value, cwd: &Path) -> Result<String, String> {

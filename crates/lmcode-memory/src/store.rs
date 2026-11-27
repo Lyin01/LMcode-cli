@@ -88,8 +88,11 @@ impl MemoStore {
             std::fs::create_dir_all(parent)?;
         }
         let connection = Connection::open(path)?;
-        // Cascade embedding cleanup when memos are deleted.
-        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+        // Share the database safely with the TS runtime and cascade embedding
+        // cleanup when memos are deleted.
+        connection.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;",
+        )?;
         let store = Self {
             conn: Mutex::new(connection),
             path: path.to_path_buf(),

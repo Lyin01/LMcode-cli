@@ -2,7 +2,12 @@ import { ChevronDown, ChevronRight, Loader2, XCircle } from 'lucide-react'
 import { memo, useEffect, useMemo, useState } from 'react'
 import { ThinkingBlock } from '@/components/ThinkingBlock'
 import { ToolCallList } from '@/components/ToolCallList'
-import { projectWorkflowSegment, type WorkSegment, type WorkflowRow } from '@/lib/workflow'
+import {
+  formatWorkflowHeaderLabel,
+  projectWorkflowSegment,
+  type WorkSegment,
+  type WorkflowRow,
+} from '@/lib/workflow'
 import { cn } from '@/lib/utils'
 import type { ToolCallInfo } from '@/types'
 
@@ -105,6 +110,34 @@ const WorkflowRowItem = memo(function WorkflowRowItem({
   )
 })
 
+const WorkflowHeaderLabel = memo(function WorkflowHeaderLabel({
+  segment,
+  toolCallsById,
+  isActiveSegment,
+  isRunning,
+  fallbackLabel,
+}: {
+  segment: WorkSegment
+  toolCallsById: ReadonlyMap<string, ToolCallInfo>
+  isActiveSegment: boolean
+  isRunning: boolean
+  fallbackLabel: string
+}) {
+  const [now, setNow] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (!isActiveSegment || !isRunning) return undefined
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [isActiveSegment, isRunning])
+
+  const label = isActiveSegment && isRunning
+    ? formatWorkflowHeaderLabel(segment, toolCallsById, { isActiveSegment, now })
+    : fallbackLabel
+
+  return <span>{label}</span>
+})
+
 export const WorkflowBlock = memo(function WorkflowBlock({
   segment,
   toolCallsById,
@@ -112,17 +145,10 @@ export const WorkflowBlock = memo(function WorkflowBlock({
   isActiveSegment = false,
 }: WorkflowBlockProps) {
   const [headerExpanded, setHeaderExpanded] = useState(true)
-  const [now, setNow] = useState(() => Date.now())
-
-  useEffect(() => {
-    if (!isActiveSegment) return undefined
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [isActiveSegment])
 
   const projection = useMemo(
-    () => projectWorkflowSegment(segment, toolCallsById, { isActiveSegment, now }),
-    [segment, toolCallsById, isActiveSegment, now],
+    () => projectWorkflowSegment(segment, toolCallsById, { isActiveSegment }),
+    [segment, toolCallsById, isActiveSegment],
   )
 
   return (
@@ -141,7 +167,13 @@ export const WorkflowBlock = memo(function WorkflowBlock({
           {projection.isRunning && (
             <Loader2 size={12} className="shrink-0 text-[var(--lm-accent-text)] lm-spin" />
           )}
-          <span>{projection.headerLabel}</span>
+          <WorkflowHeaderLabel
+            segment={segment}
+            toolCallsById={toolCallsById}
+            isActiveSegment={isActiveSegment}
+            isRunning={projection.isRunning}
+            fallbackLabel={projection.headerLabel}
+          />
           {headerExpanded ? (
             <ChevronDown size={13} className="shrink-0 opacity-75" />
           ) : (

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import * as path from 'node:path'
 import type { RemoteFirewallStatus } from '../../shared/remote-types.js'
 
 /**
@@ -9,9 +10,13 @@ import type { RemoteFirewallStatus } from '../../shared/remote-types.js'
  */
 export const REMOTE_FIREWALL_RULE_NAME = 'LMCODE Desktop Remote (LAN)'
 
-const POWER_SHELL = 'powershell.exe'
 const STATUS_TIMEOUT_MS = 20_000
 const REPAIR_TIMEOUT_MS = 180_000
+
+function resolvePowerShellExecutable(): string {
+  const systemRoot = process.env['SystemRoot']?.trim() || 'C:\\Windows'
+  return path.win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+}
 
 interface PowerShellResult {
   readonly code: number | null
@@ -19,8 +24,13 @@ interface PowerShellResult {
   readonly stderr: string
 }
 
+/**
+ * PowerShell 5.1 lexes ASCII `'` and Unicode smart single quotes (U+2018–U+201B)
+ * identically as single-quoted string delimiters. Double every one of them so
+ * user-profile paths with smart apostrophes cannot break out of an elevated literal.
+ */
 function escapePowerShellLiteral(value: string): string {
-  return value.replaceAll("'", "''")
+  return value.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')
 }
 
 /** Script printing the program path of every rule named `ruleName`. */
@@ -48,10 +58,11 @@ export function buildFirewallRepairScript(ruleName: string, execPath: string): s
  */
 export function buildFirewallRepairLaunchScript(ruleName: string, execPath: string): string {
   const inner = escapePowerShellLiteral(buildFirewallRepairScript(ruleName, execPath))
+  const powerShellPath = escapePowerShellLiteral(resolvePowerShellExecutable())
   return [
     `$inner = '${inner}'`,
     `$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))`,
-    `Start-Process -FilePath '${POWER_SHELL}' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand',$encoded`,
+    `Start-Process -FilePath '${powerShellPath}' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand',$encoded`,
   ].join('; ')
 }
 
@@ -88,9 +99,13 @@ function describeLaunchFailure(result: PowerShellResult): string {
 
 function runPowerShell(script: string, timeoutMs: number): Promise<PowerShellResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn(POWER_SHELL, ['-NoProfile', '-NonInteractive', '-Command', script], {
-      windowsHide: true,
-    })
+    const child = spawn(
+      resolvePowerShellExecutable(),
+      ['-NoProfile', '-NonInteractive', '-Command', script],
+      {
+        windowsHide: true,
+      },
+    )
     let stdout = ''
     let stderr = ''
     const timer = setTimeout(() => {

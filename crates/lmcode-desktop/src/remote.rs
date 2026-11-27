@@ -4,10 +4,11 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
@@ -17,6 +18,44 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::bridge::AgentCommand;
+
+const MAX_AUTH_FAILURES: u32 = 20;
+const AUTH_LOCKOUT_WINDOW: Duration = Duration::from_secs(60);
+
+struct AuthLimiter {
+    failures: u32,
+    window_start: Instant,
+}
+
+impl AuthLimiter {
+    fn new() -> Self {
+        Self {
+            failures: 0,
+            window_start: Instant::now(),
+        }
+    }
+
+    fn is_locked(&mut self) -> bool {
+        if self.window_start.elapsed() >= AUTH_LOCKOUT_WINDOW {
+            self.failures = 0;
+            self.window_start = Instant::now();
+            return false;
+        }
+        self.failures >= MAX_AUTH_FAILURES
+    }
+
+    fn record_failure(&mut self) {
+        if self.window_start.elapsed() >= AUTH_LOCKOUT_WINDOW {
+            self.failures = 0;
+            self.window_start = Instant::now();
+        }
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    fn record_success(&mut self) {
+        self.failures = 0;
+    }
+}
 
 /// Public state of the remote service (for the connect panel).
 #[derive(Debug, Clone, serde::Serialize)]
@@ -35,6 +74,7 @@ struct RemoteContext {
     approval: Arc<tokio::sync::Mutex<Option<oneshot::Sender<bool>>>>,
     events: broadcast::Sender<String>,
     status: Arc<Mutex<Option<crate::bridge::StatusPayload>>>,
+    auth_limiter: std::sync::Mutex<AuthLimiter>,
 }
 
 /// A running remote service.
@@ -58,6 +98,7 @@ impl RemoteService {
             approval,
             events,
             status,
+            auth_limiter: std::sync::Mutex::new(AuthLimiter::new()),
         });
 
         let app = Router::new()
@@ -109,23 +150,44 @@ impl Drop for RemoteService {
     }
 }
 
-/// 32-hex pairing token.
+/// 32-hex pairing token generated from the OS CSPRNG (128 bits of entropy).
 pub fn generate_token() -> String {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mixed =
-        nanos ^ (nanos >> 37) ^ ((std::process::id() as u128) << 19) ^ ((counter as u128) << 43);
-    format!(
-        "{:016x}{:016x}",
-        (mixed & 0xffff_ffff_ffff_ffff) as u64,
-        (mixed >> 64) as u64
-    )
+    let mut buf = [0u8; 16];
+    getrandom::getrandom(&mut buf).expect("OS CSPRNG unavailable for remote pairing token");
+    let mut out = String::with_capacity(32);
+    for byte in buf {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Constant-time byte comparison to prevent timing side channels on pairing tokens.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Reject cross-origin browser requests to mutating endpoints when an `Origin`
+/// header is present and does not match the request's `Host` header.
+fn same_origin_allowed(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(host) = headers.get("host").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let origin_host = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .map(|rest| rest.split('/').next().unwrap_or(""))
+        .unwrap_or("");
+    origin_host.eq_ignore_ascii_case(host)
 }
 
 /// LAN URLs for the pairing panel (best-effort; falls back to localhost).
@@ -155,8 +217,37 @@ struct TokenQuery {
     token: Option<String>,
 }
 
-fn authorized(context: &RemoteContext, token: Option<&str>) -> bool {
-    token.map(str::trim) == Some(context.token.as_str())
+enum AuthCheck {
+    Ok,
+    Unauthorized,
+    LockedOut,
+}
+
+fn check_auth(context: &RemoteContext, token: Option<&str>) -> AuthCheck {
+    let mut limiter = context.auth_limiter.lock().expect("auth limiter lock");
+    if limiter.is_locked() {
+        return AuthCheck::LockedOut;
+    }
+    let ok = token
+        .map(str::trim)
+        .is_some_and(|candidate| constant_time_eq(candidate.as_bytes(), context.token.as_bytes()));
+    if ok {
+        limiter.record_success();
+        AuthCheck::Ok
+    } else {
+        limiter.record_failure();
+        AuthCheck::Unauthorized
+    }
+}
+
+fn auth_rejection(check: AuthCheck) -> Option<axum::response::Response> {
+    match check {
+        AuthCheck::Ok => None,
+        AuthCheck::Unauthorized => Some((StatusCode::UNAUTHORIZED, "unauthorized").into_response()),
+        AuthCheck::LockedOut => {
+            Some((StatusCode::TOO_MANY_REQUESTS, "too many authentication failures").into_response())
+        }
+    }
 }
 
 async fn remote_page() -> Html<&'static str> {
@@ -167,8 +258,8 @@ async fn api_state(
     State(context): State<Arc<RemoteContext>>,
     Query(query): Query<TokenQuery>,
 ) -> impl IntoResponse {
-    if !authorized(&context, query.token.as_deref()) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    if let Some(resp) = auth_rejection(check_auth(&context, query.token.as_deref())) {
+        return resp;
     }
     let status = context.status.lock().await.clone();
     let payload = serde_json::json!({
@@ -182,8 +273,8 @@ async fn api_events(
     State(context): State<Arc<RemoteContext>>,
     Query(query): Query<TokenQuery>,
 ) -> impl IntoResponse {
-    if !authorized(&context, query.token.as_deref()) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    if let Some(resp) = auth_rejection(check_auth(&context, query.token.as_deref())) {
+        return resp;
     }
     let receiver = context.events.subscribe();
     let stream = BroadcastStream::new(receiver).filter_map(|message| match message {
@@ -203,10 +294,14 @@ struct MessageBody {
 
 async fn api_message(
     State(context): State<Arc<RemoteContext>>,
+    headers: HeaderMap,
     axum::Json(body): axum::Json<MessageBody>,
 ) -> impl IntoResponse {
-    if !authorized(&context, Some(&body.token)) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    if !same_origin_allowed(&headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
+    }
+    if let Some(resp) = auth_rejection(check_auth(&context, Some(&body.token))) {
+        return resp;
     }
     if body.text.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "empty message").into_response();
@@ -232,10 +327,14 @@ struct ApproveBody {
 
 async fn api_approve(
     State(context): State<Arc<RemoteContext>>,
+    headers: HeaderMap,
     axum::Json(body): axum::Json<ApproveBody>,
 ) -> impl IntoResponse {
-    if !authorized(&context, Some(&body.token)) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    if !same_origin_allowed(&headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
+    }
+    if let Some(resp) = auth_rejection(check_auth(&context, Some(&body.token))) {
+        return resp;
     }
     let mut slot = context.approval.lock().await;
     if let Some(respond) = slot.take() {
@@ -359,6 +458,8 @@ mod tests {
         assert_eq!(first.len(), 32);
         assert!(first.chars().all(|ch| ch.is_ascii_hexdigit()));
         assert_ne!(first, second);
+        // Full 128-bit CSPRNG entropy: upper 64 bits must not be zeroed out.
+        assert_ne!(&first[16..], "0000000000000000");
     }
 
     #[test]
@@ -369,10 +470,11 @@ mod tests {
             approval: Arc::new(Mutex::new(None)),
             events: broadcast::channel(1).0,
             status: Arc::new(Mutex::new(None)),
+            auth_limiter: std::sync::Mutex::new(AuthLimiter::new()),
         };
-        assert!(authorized(&context, Some("abc123")));
-        assert!(authorized(&context, Some(" abc123 ")));
-        assert!(!authorized(&context, Some("abc")));
-        assert!(!authorized(&context, None));
+        assert!(matches!(check_auth(&context, Some("abc123")), AuthCheck::Ok));
+        assert!(matches!(check_auth(&context, Some(" abc123 ")), AuthCheck::Ok));
+        assert!(matches!(check_auth(&context, Some("abc")), AuthCheck::Unauthorized));
+        assert!(matches!(check_auth(&context, None), AuthCheck::Unauthorized));
     }
 }

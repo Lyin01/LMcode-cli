@@ -31,6 +31,22 @@ const XML_TOKENS = /<[^>]*>|[^<]+/g
 const XML_ENTITY_PATTERN = /&(?:#x([0-9a-fA-F]+)|#([0-9]+)|(amp|lt|gt|quot|apos));/g
 /** Excel ECMA-376 hard limit: columns A (0) through XFD (16383). */
 const MAX_XLSX_COLUMNS = 16_384
+/** Bounds on xl/sharedStrings.xml to prevent crafted XML from exhausting heap. */
+const MAX_SHARED_STRINGS = 200_000
+const MAX_SHARED_STRING_CHARS = 8 * 1024 * 1024
+
+/**
+ * Incrementally yield XML tags and text runs without allocating an array of
+ * millions of tokens upfront via `String.prototype.match()`.
+ */
+function* iterateXmlTokens(xml: string): Generator<string> {
+  const pattern = new RegExp(XML_TOKENS.source, 'g')
+  for (;;) {
+    const match = pattern.exec(xml)
+    if (match === null) break
+    yield match[0]
+  }
+}
 
 // ── Shared XML helpers ────────────────────────────────────────────────
 
@@ -123,7 +139,7 @@ export function extractDocxText(
     if (last !== '' && last !== '\n') budget.append('\n')
   }
 
-  for (const token of part.toString('utf8').match(XML_TOKENS) ?? []) {
+  for (const token of iterateXmlTokens(part.toString('utf8'))) {
     if (budget.isFull) break
     if (token.charCodeAt(0) === 0x3c) {
       const tag = parseTag(token)
@@ -281,13 +297,16 @@ function parseSharedStrings(archive: ZipArchive): string[] {
   let inItem = false
   let phoneticDepth = 0
   let current = ''
-  for (const token of part.toString('utf8').match(XML_TOKENS) ?? []) {
+  let totalChars = 0
+  for (const token of iterateXmlTokens(part.toString('utf8'))) {
+    if (strings.length >= MAX_SHARED_STRINGS || totalChars >= MAX_SHARED_STRING_CHARS) break
     if (token.charCodeAt(0) === 0x3c) {
       const tag = parseTag(token)
       switch (tag.name) {
         case 'si':
           if (tag.closing || tag.selfClosing) {
             strings.push(current)
+            totalChars += current.length
             current = ''
             inItem = false
           } else {
@@ -306,7 +325,11 @@ function parseSharedStrings(archive: ZipArchive): string[] {
           break
       }
     } else if (capturing) {
-      current += decodeXmlEntities(token)
+      const decoded = decodeXmlEntities(token)
+      const remaining = MAX_SHARED_STRING_CHARS - totalChars - current.length
+      if (remaining > 0) {
+        current += decoded.length > remaining ? decoded.slice(0, remaining) : decoded
+      }
     }
   }
   return strings
@@ -453,7 +476,7 @@ function appendSheetRows(
     if (column > maxColumn) maxColumn = column
   }
 
-  for (const token of xml.match(XML_TOKENS) ?? []) {
+  for (const token of iterateXmlTokens(xml)) {
     if (budget.isFull) break
     if (token.charCodeAt(0) === 0x3c) {
       const tag = parseTag(token)

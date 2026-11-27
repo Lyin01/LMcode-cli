@@ -282,9 +282,14 @@ function runPromptTurn(
     resolve();
   };
 
+  const NON_FATAL_BACKGROUND_ERROR_CODES = new Set<string>(['mcp.startup_failed']);
+
   unsubscribe = session.onEvent((event) => {
     if (event.type === 'error') {
       if (event.agentId !== PROMPT_MAIN_AGENT_ID) {
+        return;
+      }
+      if (NON_FATAL_BACKGROUND_ERROR_CODES.has(event.code)) {
         return;
       }
       finish(new Error(`${event.code}: ${event.message}`));

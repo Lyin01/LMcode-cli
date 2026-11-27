@@ -249,6 +249,43 @@ function summarizeHeader(input: {
   return isRunning ? '正在思考' : '思考过程'
 }
 
+export function formatWorkflowHeaderLabel(
+  segment: WorkSegment,
+  toolCallsById: ReadonlyMap<string, ToolCallInfo>,
+  options: {
+    readonly isActiveSegment?: boolean
+    readonly now?: number
+  } = {},
+): string {
+  const thinkingEntries: ThinkingWorkEntry[] = []
+  const toolCalls: ToolCallInfo[] = []
+
+  for (const entry of segment.entries) {
+    if (entry.kind === 'thinking') {
+      if (entry.text.trim().length > 0 || entry.state === 'streaming') {
+        thinkingEntries.push(entry)
+      }
+    } else {
+      const tc = toolCallsById.get(entry.toolCallId)
+      if (tc !== undefined) toolCalls.push(tc)
+    }
+  }
+
+  const hasActiveTool = toolCalls.some((call) => call.status === 'running' || call.status === 'pending')
+  const hasStreamingThinking = thinkingEntries.some((entry) => entry.state === 'streaming')
+  const isActiveSegment = options.isActiveSegment === true
+  const isRunning = isActiveSegment && (hasActiveTool || hasStreamingThinking)
+
+  return summarizeHeader({
+    segment,
+    toolCalls,
+    thinkingEntries,
+    isRunning,
+    isActiveSegment,
+    now: options.now ?? Date.now(),
+  })
+}
+
 /**
  * Project one chronological `WorkSegment` into an Antigravity-style workflow header
  * and clickable phase/command summary rows (`›`).

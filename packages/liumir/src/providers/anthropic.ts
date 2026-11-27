@@ -380,23 +380,6 @@ function injectCacheControlOnPenultimateMessage(messages: MessageParam[]): void 
   injectCacheControlOnLastBlock(messages, messages.length - 2);
 }
 
-/**
- * Check whether a MessageParam is a user message whose content consists
- * entirely of `tool_result` blocks.
- *
- * Used to detect adjacent tool-result-only messages that must be merged
- * before hitting the Anthropic wire. Per the Messages API parallel-tool-use
- * spec, all `tool_result` blocks answering parallel `tool_use` calls must
- * live in a single user message — splitting them across consecutive user
- * messages fails on strict Anthropic-compatible backends (HTTP 400) and
- * silently degrades parallel tool use on api.anthropic.com.
- */
-function isToolResultOnly(message: MessageParam): boolean {
-  if (message.role !== 'user') return false;
-  const content = message.content;
-  if (!Array.isArray(content) || content.length === 0) return false;
-  return content.every((block) => block.type === 'tool_result');
-}
 interface AnthropicImageBlock {
   type: 'image';
   source: { type: 'base64'; data: string; media_type: string } | { type: 'url'; url: string };
@@ -1048,21 +1031,38 @@ export class AnthropicChatProvider implements ChatProvider {
         ]
       : undefined;
 
-    // Convert messages, merging consecutive tool-result-only user messages
-    // into a single user message (Anthropic parallel-tool-use spec).
+    // Convert messages, merging consecutive tool-result user blocks (parallel
+    // tool calls) and consecutive assistant messages (e.g. `[compaction_summary,
+    // assistant(toolCalls)]` after mid-turn compaction), while anchoring a
+    // leading `assistant` summary with a synthetic `user` turn so Anthropic's
+    // alternation rules always hold.
+    const isToolResultOnly = (m: MessageParam): boolean =>
+      m.role === 'user' &&
+      Array.isArray(m.content) &&
+      m.content.length > 0 &&
+      m.content.every((b) => typeof b === 'object' && b.type === 'tool_result');
+    const toBlocks = (content: MessageParam['content']): ContentBlockParam[] =>
+      typeof content === 'string' ? [{ type: 'text', text: content }] : [...content];
     const normalizedHistory = normalizeToolCallIdsForProvider(history, ANTHROPIC_TOOL_CALL_ID_POLICY);
     const messages: MessageParam[] = [];
     for (const msg of normalizedHistory) {
       const converted = convertMessage(msg);
       const last = messages.at(-1);
-      if (last !== undefined && isToolResultOnly(last) && isToolResultOnly(converted)) {
-        last.content = [
-          ...(last.content as ContentBlockParam[]),
-          ...(converted.content as ContentBlockParam[]),
-        ];
+      if (
+        last !== undefined &&
+        ((isToolResultOnly(last) && isToolResultOnly(converted)) ||
+          (last.role === 'assistant' && converted.role === 'assistant'))
+      ) {
+        last.content = [...toBlocks(last.content), ...toBlocks(converted.content)];
       } else {
         messages.push(converted);
       }
+    }
+    if (messages[0]?.role === 'assistant') {
+      messages.unshift({
+        role: 'user',
+        content: [{ type: 'text', text: '[Conversation context compacted]' }],
+      });
     }
 
     // Inject cache_control on the last content block of the penultimate and

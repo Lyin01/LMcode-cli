@@ -246,6 +246,23 @@ impl Default for SessionStore {
     }
 }
 
+/// Validate that a session id is a single safe path segment with no traversal
+/// (`..`, `.`), separators (`/`, `\`), drive/ADS colons (`:`), or NUL bytes.
+pub fn validate_session_id(id: &str) -> Result<(), CoreError> {
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains(['/', '\\', ':', '\0'])
+    {
+        return Err(CoreError::Session(format!("invalid session id `{id}`")));
+    }
+    let mut components = Path::new(id).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err(CoreError::Session(format!("invalid session id `{id}`"))),
+    }
+}
+
 impl SessionStore {
     /// Store rooted at `~/.lmcode/rust-sessions`.
     pub fn new() -> Self {
@@ -299,6 +316,7 @@ impl SessionStore {
 
     /// Load a session by id.
     pub fn load(&self, work_dir: &Path, id: &str) -> Result<Session, CoreError> {
+        validate_session_id(id)?;
         let dir = self.bucket_dir(work_dir).join(id);
         let state_path = dir.join(STATE_FILE);
         let state_text = std::fs::read_to_string(&state_path).map_err(|error| {
@@ -359,6 +377,7 @@ impl SessionStore {
 
     /// Remove the session directory. A session that is already gone is success.
     pub fn delete(&self, work_dir: &Path, id: &str) -> Result<(), CoreError> {
+        validate_session_id(id)?;
         let dir = self.bucket_dir(work_dir).join(id);
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => Ok(()),
@@ -415,6 +434,8 @@ impl SessionStore {
         if target_id.trim().is_empty() {
             return Err(CoreError::Session("Session id cannot be empty".to_string()));
         }
+        validate_session_id(source_id)?;
+        validate_session_id(target_id)?;
         let source = self.load(source_work_dir, source_id)?;
         let dir = self.bucket_dir(target_work_dir).join(target_id);
         if dir.exists() {
@@ -744,5 +765,22 @@ mod tests {
         assert!(legacy.state.permission.is_none());
         assert!(!legacy.state.plan_mode);
         assert!(legacy.state.desktop_worktree.is_none());
+    }
+
+    #[test]
+    fn rejects_path_traversal_session_ids() {
+        let root = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::with_root(root.path());
+        for bad in ["", ".", "..", "../../important", "a/b", r"a\b", "a:b", "id\0x"] {
+            assert!(store.load(work_dir.path(), bad).is_err(), "load `{bad}`");
+            assert!(store.delete(work_dir.path(), bad).is_err(), "delete `{bad}`");
+            assert!(
+                store
+                    .fork_into(work_dir.path(), "valid", work_dir.path(), bad, None, None)
+                    .is_err(),
+                "fork target `{bad}`"
+            );
+        }
     }
 }

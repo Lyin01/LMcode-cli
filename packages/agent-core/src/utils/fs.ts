@@ -121,17 +121,26 @@ async function renameWithWindowsRetry(
  * @param _syncOverride — test seam: override the fsync implementation for
  *   fault injection. Production callers must never supply this.
  */
+export interface AtomicWriteOptions {
+  readonly mode?: number;
+}
+
 export async function atomicWrite(
   filePath: string,
   content: string | Uint8Array,
   _syncOverride?: (fd: number) => Promise<void>,
+  options?: AtomicWriteOptions,
 ): Promise<void> {
   const hex = randomBytes(4).toString('hex');
   const tmpPath = `${filePath}.tmp.${process.pid}.${hex}`;
   let renamed = false;
   try {
-    const fh = await open(tmpPath, 'w');
+    const fh =
+      options?.mode !== undefined ? await open(tmpPath, 'w', options.mode) : await open(tmpPath, 'w');
     try {
+      if (options?.mode !== undefined && process.platform !== 'win32') {
+        await fh.chmod(options.mode);
+      }
       await fh.writeFile(content);
       await (_syncOverride ?? syncFd)(fh.fd);
     } finally {

@@ -62,4 +62,13 @@ describe('checkShellOpenTarget', () => {
 
     expect(check.ok).toBe(false)
   })
+
+  it('blocks extensionless paths when a sibling .lnk or .ps1 exists on Windows', async () => {
+    const dir = await makeTempDir()
+    await writeFile(join(dir, 'run'), 'text')
+    await writeFile(join(dir, 'run.lnk'), 'stub')
+
+    const check = await checkShellOpenTarget(join(dir, 'run'), 'win32')
+    expect(check.ok).toBe(false)
+  })
 })

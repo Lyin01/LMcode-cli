@@ -217,7 +217,11 @@ export class Session {
       await this.bootstrapAgentProfile(main, profile, await prepareAgentContext(main));
     }
     if (main !== undefined && this.metadata.custom?.['recap']) {
-      main.context.appendSystemReminder(this.metadata.custom['recap'] as string, {
+      const recap = this.metadata.custom['recap'] as string;
+      // Consume once so subsequent resumes do not duplicate the stale recap
+      // into context and wire.jsonl.
+      delete this.metadata.custom['recap'];
+      main.context.appendSystemReminder(recap, {
         kind: 'injection',
         variant: 'recap',
       });

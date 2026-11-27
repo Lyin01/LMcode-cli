@@ -131,7 +131,7 @@ function MarkdownCode({ className, children }: { className?: string; children?: 
 }
 
 /** 对话里的链接：本地文件单击打开、右键资源管理器；https 交给系统浏览器。 */
-function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
+export function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
   const workDir = useContext(OpenTargetBaseDirContext)
   const fileMenu = useFileContextMenu()
   const localTarget = href === undefined ? null : resolveHrefOpenTarget(href, workDir)

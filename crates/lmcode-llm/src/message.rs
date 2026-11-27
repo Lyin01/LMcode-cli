@@ -266,7 +266,17 @@ pub fn merge_in_place(target: &mut StreamedMessagePart, source: &StreamedMessage
                 encrypted: source_encrypted,
             }),
         ) => {
-            if encrypted.is_some() {
+            if let Some(existing) = encrypted {
+                // Allow streaming `signature_delta` chunks (empty `think`,
+                // non-empty `encrypted`) to concatenate onto the same thinking
+                // block without splitting it into duplicate blocks. Still
+                // refuse new thinking text once a signature is sealed.
+                if source_think.is_empty()
+                    && let Some(sig_part) = source_encrypted
+                {
+                    existing.push_str(sig_part);
+                    return true;
+                }
                 return false;
             }
             think.push_str(source_think);

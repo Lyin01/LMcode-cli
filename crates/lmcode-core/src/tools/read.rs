@@ -11,6 +11,7 @@ use super::resolve_path;
 const DEFAULT_LIMIT: u64 = 2000;
 const MAX_LIMIT: u64 = 5000;
 const MAX_LINE_CHARS: usize = 2000;
+const MAX_TEXT_READ_BYTES: u64 = 16 * 1024 * 1024;
 
 pub struct ReadTool;
 
@@ -49,6 +50,18 @@ impl Tool for ReadTool {
         false
     }
 
+    fn read_only(&self) -> bool {
+        true
+    }
+
+    fn supports_arg_rule(&self) -> bool {
+        true
+    }
+
+    fn matches_rule(&self, arguments: &serde_json::Value, pattern: &str) -> bool {
+        super::path_arg_match(arguments, "path", pattern)
+    }
+
     fn declared_file_accesses(
         &self,
         arguments: &serde_json::Value,
@@ -64,6 +77,18 @@ impl Tool for ReadTool {
             return Err(message);
         }
         let resolved = resolve_path(path, cwd);
+        let meta = tokio::fs::metadata(&resolved)
+            .await
+            .map_err(|error| format!("failed to read `{}`: {error}", resolved.display()))?;
+        if meta.len() > MAX_TEXT_READ_BYTES {
+            return Err(format!(
+                "file `{}` is too large to read into memory ({} bytes; max {} bytes). \
+                 Use Grep or Bash (e.g. head/tail/sed) to inspect slices.",
+                resolved.display(),
+                meta.len(),
+                MAX_TEXT_READ_BYTES
+            ));
+        }
         let text = tokio::fs::read_to_string(&resolved)
             .await
             .map_err(|error| format!("failed to read `{}`: {error}", resolved.display()))?;

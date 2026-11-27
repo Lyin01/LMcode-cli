@@ -250,6 +250,13 @@ fn plan_mode_guard(
             )));
         }
     }
+    if request.unrestricted {
+        return Some(PermissionDecision::deny(format!(
+            "{} is not available in plan mode because its side effects cannot be confined to \
+             the plan file. Call ExitPlanMode first.",
+            request.tool_name
+        )));
+    }
     if request.tool_name == "TaskStop" {
         return Some(PermissionDecision::deny(
             "TaskStop is not available in plan mode. Call ExitPlanMode to exit plan mode \
@@ -289,14 +296,16 @@ fn file_sandbox(
         ));
     }
     if state.cwd.is_empty() {
-        return None;
+        return Some(PermissionDecision::deny(
+            "File writes are disabled by the workspace-write file sandbox when the workspace \
+             directory is unknown.",
+        ));
     }
+    let base = canonicalize_for_containment(&state.cwd);
     let outside = writes.iter().any(|access| {
-        !is_within_directory(
-            &resolve_against(&access.path, &state.cwd),
-            &state.cwd,
-            state.windows_paths,
-        )
+        let resolved = resolve_against(&access.path, &state.cwd);
+        let candidate = canonicalize_for_containment(&resolved);
+        !is_within_directory(&candidate, &base, state.windows_paths)
     });
     if outside {
         return Some(PermissionDecision::deny(
@@ -304,6 +313,46 @@ fn file_sandbox(
         ));
     }
     None
+}
+
+/// Resolve symlinks on `path` (or its nearest existing ancestor when creating a
+/// new file) so a symlink inside `cwd` pointing outside cannot escape the
+/// workspace sandbox. Falls back to the raw string when neither the path nor
+/// any ancestor exists on disk (e.g. virtual paths in unit tests).
+fn canonicalize_for_containment(path: &str) -> String {
+    let candidate = std::path::Path::new(path);
+    if let Ok(canon) = std::fs::canonicalize(candidate) {
+        return strip_windows_verbatim(&canon.to_string_lossy());
+    }
+    let mut current = candidate;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(name) = current.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for segment in tail.iter().rev() {
+                canon.push(segment);
+            }
+            return strip_windows_verbatim(&canon.to_string_lossy());
+        }
+        current = parent;
+    }
+    path.to_string()
+}
+
+fn strip_windows_verbatim(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
 }
 
 fn sensitive_file_ask(request: &PermissionRequest<'_>) -> Option<PermissionDecision> {
@@ -323,7 +372,9 @@ fn git_control_ask(request: &PermissionRequest<'_>) -> Option<PermissionDecision
             .path
             .replace('\\', "/")
             .split('/')
-            .any(|segment| segment.eq_ignore_ascii_case(".git"))
+            .any(|segment| {
+                crate::permission::canonical_segment(segment).eq_ignore_ascii_case(".git")
+            })
     });
     if hit {
         return Some(PermissionDecision::ask());
@@ -481,7 +532,14 @@ fn rule_matches(rule: &StoredPermissionRule, request: &PermissionRequest<'_>) ->
         return true;
     };
     match request.matches_rule {
-        None => true,
+        None => {
+            // Fail closed: Allow and SessionRuntime rules with an argument
+            // constraint must NEVER auto-approve when the tool provides no
+            // argument matcher. Deny and Ask rules fail closed by still
+            // matching on the tool name.
+            !matches!(rule.decision, RuleDecision::Allow)
+                && !matches!(rule.scope, RuleScope::SessionRuntime)
+        }
         Some(matcher) => matcher(&arg),
     }
 }
@@ -672,12 +730,68 @@ mod tests {
 
         let mut empty_cwd = state(PermissionMode::Manual, FileSandboxMode::WorkspaceWrite);
         empty_cwd.cwd.clear();
-        let skipped = decide(&request("Write", &outside, false), &empty_cwd);
-        assert_eq!(skipped.kind, PermissionOutcome::Ask);
+        let denied_empty_cwd = decide(&request("Write", &outside, false), &empty_cwd);
+        assert_eq!(denied_empty_cwd.kind, PermissionOutcome::Deny);
 
         let shared_prefix = [write("/workspace-evil/a.ts")];
         let prefix = decide(&request("Write", &shared_prefix, false), &workspace);
         assert_eq!(prefix.kind, PermissionOutcome::Deny);
+    }
+
+    #[test]
+    fn argument_allow_and_session_rules_fail_closed_without_matcher() {
+        let mut allow_state = state(PermissionMode::Manual, FileSandboxMode::FullAccess);
+        allow_state.rules.push(StoredPermissionRule {
+            decision: RuleDecision::Allow,
+            scope: RuleScope::User,
+            pattern: "Bash(git status)".to_string(),
+            reason: None,
+        });
+        // Without a tool arg matcher, an Allow rule with an arg pattern MUST NOT auto-approve.
+        assert_eq!(
+            decide(&request("Bash", &[], true), &allow_state).kind,
+            PermissionOutcome::Ask
+        );
+
+        let mut session_state = state(PermissionMode::Manual, FileSandboxMode::FullAccess);
+        session_state.session_patterns.push("Bash(git status)".to_string());
+        assert_eq!(
+            decide(&request("Bash", &[], true), &session_state).kind,
+            PermissionOutcome::Ask
+        );
+
+        // With a matcher that approves, it allows; with one that rejects, it asks.
+        let ok = |arg: &str| arg == "git status";
+        let mut req = request("Bash", &[], true);
+        req.matches_rule = Some(&ok);
+        assert_eq!(decide(&req, &allow_state).kind, PermissionOutcome::Approve);
+        let nope = |_arg: &str| false;
+        req.matches_rule = Some(&nope);
+        assert_eq!(decide(&req, &allow_state).kind, PermissionOutcome::Ask);
+    }
+
+    #[test]
+    fn plan_mode_blocks_unrestricted_tools_and_git_control_catches_ads() {
+        let mut plan = state(PermissionMode::Yolo, FileSandboxMode::FullAccess);
+        plan.plan_active = true;
+        assert_eq!(
+            decide(&request("Bash", &[], true), &plan).kind,
+            PermissionOutcome::Deny
+        );
+        assert_eq!(
+            decide(&request("mcp__srv__exec", &[], true), &plan).kind,
+            PermissionOutcome::Deny
+        );
+
+        let manual = state(PermissionMode::Manual, FileSandboxMode::FullAccess);
+        assert_eq!(
+            decide(&request("Read", &[read("repo/.git::$DATA/config")], false), &manual).kind,
+            PermissionOutcome::Ask
+        );
+        assert_eq!(
+            decide(&request("Read", &[read("repo/.git./config")], false), &manual).kind,
+            PermissionOutcome::Ask
+        );
     }
 
     #[test]

@@ -178,33 +178,54 @@ export function expandSkillParameters(
   context: SkillExpandContext,
 ): string {
   const tokens = tokenizeArgs(rawArgs);
-  let content = body;
-
+  const namedValues = new Map<string, string>();
+  const namedAlts: string[] = [];
   for (let index = 0; index < (context.argumentNames?.length ?? 0); index++) {
     const name = context.argumentNames?.[index];
     if (name === undefined) continue;
-    const escaped = regexpEscape(name);
-    content = content.replaceAll(
-      new RegExp(`\\$${escaped}(?![\\[\\w])`, 'g'),
-      tokens[index] ?? '',
-    );
+    if (!namedValues.has(name)) {
+      namedValues.set(name, tokens[index] ?? '');
+      namedAlts.push(regexpEscape(name));
+    }
   }
+  // Longer names first so `$foo_bar` wins over `$foo`.
+  namedAlts.sort((a, b) => b.length - a.length);
 
-  content = content
-    .replaceAll(/\$ARGUMENTS\[(\d+)\]/g, (_match, indexText: string) => {
-      const index = Number.parseInt(indexText, 10);
-      return tokens[index] ?? '';
-    })
-    .replaceAll(/\$(\d+)(?!\w)/g, (_match, indexText: string) => {
-      const index = Number.parseInt(indexText, 10);
-      return tokens[index] ?? '';
-    })
-    .replaceAll('$ARGUMENTS', rawArgs);
+  // Single-pass substitution prevents JS `$&`/`$'` replacement interpretation
+  // and ensures substituted argument text is never re-expanded by later passes.
+  const argParts = [
+    '\\$ARGUMENTS\\[(\\d+)\\]',
+    '\\$ARGUMENTS',
+    '\\$(\\d+)(?!\\w)',
+    ...(namedAlts.length > 0 ? [`\\$(${namedAlts.join('|')})(?![\\[\\w])`] : []),
+  ];
+  const combinedPattern = new RegExp(
+    `(${argParts.join('|')})|\\$\\{LMCODE_SKILL_DIR\\}|\\$\\{LMCODE_SESSION_ID\\}`,
+    'g',
+  );
 
-  const hasArgumentPlaceholder = content !== body;
-  content = content
-    .replaceAll('${LMCODE_SKILL_DIR}', context.skillDir)
-    .replaceAll('${LMCODE_SESSION_ID}', context.sessionId ?? '');
+  let hasArgumentPlaceholder = false;
+  const content = body.replace(
+    combinedPattern,
+    (match, _argGroup, bracketIndex: string | undefined, posIndex: string | undefined, namedKey: string | undefined) => {
+      if (match === '${LMCODE_SKILL_DIR}') return context.skillDir;
+      if (match === '${LMCODE_SESSION_ID}') return context.sessionId ?? '';
+      hasArgumentPlaceholder = true;
+      if (bracketIndex !== undefined) {
+        return tokens[Number.parseInt(bracketIndex, 10)] ?? '';
+      }
+      if (match === '$ARGUMENTS') {
+        return rawArgs;
+      }
+      if (posIndex !== undefined) {
+        return tokens[Number.parseInt(posIndex, 10)] ?? '';
+      }
+      if (namedKey !== undefined) {
+        return namedValues.get(namedKey) ?? '';
+      }
+      return match;
+    },
+  );
 
   if (!hasArgumentPlaceholder && rawArgs.length > 0) {
     return `${content}\n\nARGUMENTS: ${rawArgs}`;

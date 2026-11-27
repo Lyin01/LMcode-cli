@@ -1523,7 +1523,8 @@ function hasDirectAnswerRequirementFidelityTrigger(text: string): boolean {
   if (DIRECT_ANSWER_CODING_TASK_PATTERN.test(text)) return false;
   return (
     DIRECT_ANSWER_OBSERVABLE_OR_CONTROL_PATTERN.test(text) &&
-    DIRECT_ANSWER_GUARANTEE_PATTERN.test(text)
+    DIRECT_ANSWER_GUARANTEE_PATTERN.test(text) &&
+    DIRECT_ANSWER_DRAWING_OR_SAMPLING_PATTERN.test(text)
   );
 }
 

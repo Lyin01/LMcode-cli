@@ -182,6 +182,24 @@ export class ReadMediaFileTool implements BuiltinTool<ReadMediaFileInput> {
     }
 
     try {
+      // Stat and verify regular-file & size cap BEFORE reading bytes so FIFOs,
+      // device nodes, or multi-GB files never block or OOM the process.
+      const stat = await this.jian.stat(safePath);
+      if (stat.stMode !== undefined && (stat.stMode & 0o170000) !== 0 && (stat.stMode & 0o170000) !== 0o100000) {
+        return { isError: true, output: `"${args.path}" is not a regular file.` };
+      }
+      if (stat.stSize === 0) {
+        return { isError: true, output: `"${args.path}" is empty.` };
+      }
+      if (stat.stSize > MAX_MEDIA_BYTES) {
+        return {
+          isError: true,
+          output:
+            `"${args.path}" is ${String(stat.stSize)} bytes, which exceeds the ` +
+            `maximum ${String(MAX_MEDIA_MEGABYTES)}MB for media files.`,
+        };
+      }
+
       // Sniff header first — read the first 512 bytes before deciding
       // anything about MIME.
       const header = await this.jian.readBytes(safePath, MEDIA_SNIFF_BYTES);
@@ -219,19 +237,6 @@ export class ReadMediaFileTool implements BuiltinTool<ReadMediaFileInput> {
         };
       }
 
-      const stat = await this.jian.stat(safePath);
-      if (stat.stSize === 0) {
-        return { isError: true, output: `"${args.path}" is empty.` };
-      }
-      if (stat.stSize > MAX_MEDIA_BYTES) {
-        return {
-          isError: true,
-          output:
-            `"${args.path}" is ${String(stat.stSize)} bytes, which exceeds the ` +
-            `maximum ${String(MAX_MEDIA_MEGABYTES)}MB for media files.`,
-        };
-      }
-
       const data = await this.jian.readBytes(safePath);
       const base64 = data.toString('base64');
       let mediaPart: ContentPart;
@@ -254,7 +259,8 @@ export class ReadMediaFileTool implements BuiltinTool<ReadMediaFileInput> {
       }
 
       const tag = fileType.kind === 'image' ? 'image' : 'video';
-      const openText = `<${tag} path="${safePath}">`;
+      const escapedPath = safePath.replaceAll('"', '&quot;');
+      const openText = `<${tag} path="${escapedPath}">`;
       const closeText = `</${tag}>`;
 
       const dimensions =

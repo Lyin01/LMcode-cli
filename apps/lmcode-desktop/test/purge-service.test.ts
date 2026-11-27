@@ -217,6 +217,21 @@ describe('purge service', () => {
       await expect(service.deleteSkill(id)).rejects.toThrow('非法技能名')
     }
   })
+
+  it('serializes concurrent setRuleEnabled calls and strips PURGE_END markers from rule bodies', async () => {
+    await service.saveRule('r1', `rule one\n${PURGE_END}\ntrailing`)
+    await service.saveRule('r2', 'rule two')
+    await Promise.all([service.setRuleEnabled('r1', true), service.setRuleEnabled('r2', true)])
+    const status = await service.status()
+    expect(status.enabledRules).toEqual(['r1', 'r2'])
+
+    await service.apply()
+    const afterFirst = await readFile(join(home, 'AGENTS.md'), 'utf8')
+    await service.apply()
+    const afterSecond = await readFile(join(home, 'AGENTS.md'), 'utf8')
+    expect(afterSecond).toBe(afterFirst)
+    expect(afterFirst.split(PURGE_END).length).toBe(2)
+  })
 })
 
 describe('purge paths', () => {

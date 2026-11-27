@@ -2710,6 +2710,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "getrandom 0.2.17",
  "lmcode-core",
  "lmcode-llm",
  "lmcode-mcp",
@@ -2744,6 +2745,7 @@ version = "0.1.0"
 dependencies = [
  "dirs 6.0.0",
  "futures-util",
+ "getrandom 0.2.17",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

@@ -167,11 +167,12 @@ impl ChatProvider for VertexProvider {
         let response = request.send().await?;
         let status = response.status();
         if !status.is_success() {
+            let retry_after_ms = super::parse_retry_after_ms(response.headers());
             let body = response.text().await.unwrap_or_default();
             return Err(LlmError::Api {
                 status: status.as_u16(),
                 message: genai::extract_error_message(&body),
-                retry_after_ms: None,
+                retry_after_ms,
             });
         }
 

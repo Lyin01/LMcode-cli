@@ -530,12 +530,19 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&cron_handle),
     )));
     // Subagents: `Agent` (one) and `WolfPack` (parallel over items). The
-    // runner snapshots the startup provider and the current tool set.
-    let subagent_runner = Arc::new(lmcode_core::subagent::SubagentRunner::new(
-        Arc::clone(&provider),
-        tools.clone(),
-        cwd.clone(),
+    // runner shares the parent's live permission posture and plan handle so
+    // sandbox, deny rules, and plan mode cannot be bypassed via delegation.
+    let permission_handle: lmcode_core::agent::PermissionHandle = Arc::new(std::sync::RwLock::new(
+        lmcode_core::agent::PermissionRuntime::default(),
     ));
+    let subagent_runner = Arc::new(
+        lmcode_core::subagent::SubagentRunner::new(
+            Arc::clone(&provider),
+            tools.clone(),
+            cwd.clone(),
+        )
+        .with_permissions(Arc::clone(&permission_handle), Some(Arc::clone(&plan_handle))),
+    );
     tools.push(Arc::new(lmcode_core::tools::collaboration::AgentTool::new(
         Arc::clone(&subagent_runner),
     )));
@@ -614,6 +621,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let mut agent = Agent::new(provider, tools, system_prompt, cwd.clone());
+    agent.attach_permission_handle(permission_handle);
     agent.apply_permission_config(&config);
     if cli.yolo_requested() {
         agent.set_permission_mode(PermissionMode::Yolo);

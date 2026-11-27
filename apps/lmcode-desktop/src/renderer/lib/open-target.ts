@@ -139,11 +139,14 @@ export function isSafeExternalHref(href: string): boolean {
 export function markdownUrlTransform(value: string): string {
   const trimmed = value.trim()
   if (trimmed.length === 0) return ''
-  const lower = trimmed.toLowerCase()
+  // WHATWG URL parsing strips ASCII C0 controls (including tabs/CR/LF) before
+  // resolving schemes; strip them here so `java\tscript:` or `\x01data:` cannot
+  // bypass the scheme blocklist.
+  const schemeNormalized = trimmed.replace(/\p{Cc}+/gu, '').toLowerCase()
   if (
-    lower.startsWith('javascript:') ||
-    lower.startsWith('vbscript:') ||
-    lower.startsWith('data:')
+    schemeNormalized.startsWith('javascript:') ||
+    schemeNormalized.startsWith('vbscript:') ||
+    schemeNormalized.startsWith('data:')
   ) {
     return ''
   }

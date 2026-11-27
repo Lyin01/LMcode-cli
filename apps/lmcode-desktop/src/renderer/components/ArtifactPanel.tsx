@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import Markdown from 'react-markdown'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import Markdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeHighlight from 'rehype-highlight'
 import { FileText, MessageSquarePlus, Send, Trash2, X } from 'lucide-react'
@@ -9,6 +9,7 @@ import { blockExcerpt, splitMarkdownBlocks } from '@/lib/markdown-blocks'
 import { formatArtifactComments } from '@/lib/artifact-comments'
 import { formatSessionActivity } from '@/lib/session-list'
 import { markdownUrlTransform } from '@/lib/open-target'
+import { MarkdownLink } from './MessageItem'
 import {
   activeCommentCount,
   useArtifactsStore,
@@ -20,6 +21,71 @@ import {
 // and re-instantiate the markdown pipeline on every render.
 const REMARK_PLUGINS = [remarkGfm]
 const REHYPE_PLUGINS = [rehypeHighlight]
+const ARTIFACT_MARKDOWN_COMPONENTS: Components = {
+  a: MarkdownLink,
+}
+
+const ArtifactMarkdownBlock = memo(function ArtifactMarkdownBlock({ block }: { block: string }) {
+  return (
+    <div className="lm-markdown">
+      <Markdown
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
+        urlTransform={markdownUrlTransform}
+        components={ARTIFACT_MARKDOWN_COMPONENTS}
+      >
+        {block}
+      </Markdown>
+    </div>
+  )
+})
+
+function ArtifactCommentEditor({
+  blockIndex,
+  onCancel,
+  onSubmit,
+}: {
+  blockIndex: number
+  onCancel: () => void
+  onSubmit: (text: string) => void
+}) {
+  const [draft, setDraft] = useState('')
+  const submit = (): void => {
+    const text = draft.trim()
+    if (text.length === 0) return
+    onSubmit(text)
+    setDraft('')
+  }
+  return (
+    <div className="mt-1.5 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-bg-surface)] p-2">
+      <textarea
+        aria-label={`第 ${blockIndex + 1} 段评论`}
+        placeholder="写下对这一段的意见…"
+        value={draft}
+        onChange={(event) => setDraft(event.target.value)}
+        rows={3}
+        className="w-full resize-y rounded-md border border-[var(--lm-border)] bg-[var(--lm-bg-base)] px-2 py-1.5 text-[12px] text-[var(--lm-text-primary)] outline-none placeholder:text-[var(--lm-text-muted)] focus:border-[var(--lm-accent-text)]"
+      />
+      <div className="mt-1.5 flex justify-end gap-1.5">
+        <button
+          type="button"
+          onClick={onCancel}
+          className="rounded-md px-2.5 py-1 text-[11.5px] text-[var(--lm-text-secondary)] transition-colors hover:bg-[var(--lm-bg-hover)]"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          disabled={draft.trim().length === 0}
+          onClick={submit}
+          className="rounded-md bg-[var(--lm-accent-soft)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--lm-accent-text)] transition-colors hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          提交评论
+        </button>
+      </div>
+    </div>
+  )
+}
 
 const KIND_LABEL: Record<Artifact['kind'], string> = {
   plan: '计划',
@@ -93,15 +159,14 @@ export function ArtifactPanel({ onSendFeedback }: ArtifactPanelProps) {
   closeRef.current = closePanel
 
   const [commentingBlock, setCommentingBlock] = useState<number | null>(null)
-  const [draft, setDraft] = useState('')
 
   const open = artifact !== undefined
   const artifactId = artifact?.id ?? null
+  const artifactContent = artifact?.content
 
   // 切换文档时收起未提交的评论输入。
   useEffect(() => {
     setCommentingBlock(null)
-    setDraft('')
   }, [artifactId])
 
   // Modal lifecycle: initial focus, Escape closes, Tab rings inside the
@@ -113,21 +178,22 @@ export function ArtifactPanel({ onSendFeedback }: ArtifactPanelProps) {
 
   // 与 store 重锚逻辑共用同一份切分，保证渲染块序号 == 评论锚点 blockIndex。
   const blocks = useMemo(
-    () => (artifact ? splitMarkdownBlocks(artifact.content) : []),
-    [artifact],
+    () => (artifactContent !== undefined ? splitMarkdownBlocks(artifactContent) : []),
+    [artifactContent],
+  )
+
+  const submitComment = useCallback(
+    (blockIndex: number, text: string): void => {
+      if (artifactId === null) return
+      const block = blocks[blockIndex]
+      if (block === undefined) return
+      addComment(artifactId, { blockIndex, excerpt: blockExcerpt(block) }, text)
+      setCommentingBlock(null)
+    },
+    [addComment, artifactId, blocks],
   )
 
   if (!open || !artifact) return null
-
-  const submitComment = (): void => {
-    const text = draft.trim()
-    if (commentingBlock === null || text.length === 0) return
-    const block = blocks[commentingBlock]
-    if (block === undefined) return
-    addComment(artifact.id, { blockIndex: commentingBlock, excerpt: blockExcerpt(block) }, text)
-    setCommentingBlock(null)
-    setDraft('')
-  }
 
   const sendFeedback = (): void => {
     if (activeCommentCount(artifact) === 0) return
@@ -191,23 +257,12 @@ export function ArtifactPanel({ onSendFeedback }: ArtifactPanelProps) {
                   data-lm-artifact-block={index}
                   className="group relative rounded-md px-2 py-1 transition-colors hover:bg-[var(--lm-bg-hover)]/50"
                 >
-                  <div className="lm-markdown">
-                    <Markdown
-                      remarkPlugins={REMARK_PLUGINS}
-                      rehypePlugins={REHYPE_PLUGINS}
-                      urlTransform={markdownUrlTransform}
-                    >
-                      {block}
-                    </Markdown>
-                  </div>
+                  <ArtifactMarkdownBlock block={block} />
                   <button
                     type="button"
                     aria-label={`评论第 ${index + 1} 段`}
                     title={`评论第 ${index + 1} 段`}
-                    onClick={() => {
-                      setCommentingBlock(index)
-                      setDraft('')
-                    }}
+                    onClick={() => setCommentingBlock(index)}
                     className="absolute right-1 top-1 rounded-md p-1 text-[var(--lm-text-muted)] opacity-0 transition-all hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-accent-text)] focus-visible:opacity-100 group-hover:opacity-100"
                   >
                     <MessageSquarePlus size={14} />
@@ -219,36 +274,12 @@ export function ArtifactPanel({ onSendFeedback }: ArtifactPanelProps) {
                   )}
 
                   {commentingBlock === index && (
-                    <div className="mt-1.5 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-bg-surface)] p-2">
-                      <textarea
-                        aria-label={`第 ${index + 1} 段评论`}
-                        placeholder="写下对这一段的意见…"
-                        value={draft}
-                        onChange={(event) => setDraft(event.target.value)}
-                        rows={3}
-                        className="w-full resize-y rounded-md border border-[var(--lm-border)] bg-[var(--lm-bg-base)] px-2 py-1.5 text-[12px] text-[var(--lm-text-primary)] outline-none placeholder:text-[var(--lm-text-muted)] focus:border-[var(--lm-accent-text)]"
-                      />
-                      <div className="mt-1.5 flex justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setCommentingBlock(null)
-                            setDraft('')
-                          }}
-                          className="rounded-md px-2.5 py-1 text-[11.5px] text-[var(--lm-text-secondary)] transition-colors hover:bg-[var(--lm-bg-hover)]"
-                        >
-                          取消
-                        </button>
-                        <button
-                          type="button"
-                          disabled={draft.trim().length === 0}
-                          onClick={submitComment}
-                          className="rounded-md bg-[var(--lm-accent-soft)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--lm-accent-text)] transition-colors hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
-                        >
-                          提交评论
-                        </button>
-                      </div>
-                    </div>
+                    <ArtifactCommentEditor
+                      key={index}
+                      blockIndex={index}
+                      onCancel={() => setCommentingBlock(null)}
+                      onSubmit={(text) => submitComment(index, text)}
+                    />
                   )}
                 </div>
               )

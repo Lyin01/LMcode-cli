@@ -299,6 +299,7 @@ export function createCronScheduler(opts: CronSchedulerOptions): CronScheduler {
     // against re-entry handled by the `inFlight.has(id)` skip below.
     try {
       for (const task of tasks) {
+        if (isKilled?.() === true || !isIdle()) break;
         try {
           if (inFlight.has(task.id)) continue;
 

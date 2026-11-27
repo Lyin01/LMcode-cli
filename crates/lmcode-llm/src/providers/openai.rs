@@ -90,11 +90,12 @@ impl ChatProvider for OpenAiChatProvider {
         let response = request.send().await?;
         let status = response.status();
         if !status.is_success() {
+            let retry_after_ms = super::parse_retry_after_ms(response.headers());
             let body = response.text().await.unwrap_or_default();
             return Err(LlmError::Api {
                 status: status.as_u16(),
                 message: extract_error_message(&body),
-                retry_after_ms: None,
+                retry_after_ms,
             });
         }
 
@@ -107,6 +108,7 @@ impl ChatProvider for OpenAiChatProvider {
 /// State threaded through the `unfold` stream adapter.
 struct StreamState {
     byte_stream: BoxStream<Result<bytes::Bytes, reqwest::Error>>,
+    utf8: crate::sse::Utf8StreamDecoder,
     parser: SseParser,
     pending: VecDeque<Result<StreamedMessagePart, LlmError>>,
     /// Argument fragments that arrived before their tool call was named,
@@ -123,6 +125,7 @@ pub(crate) fn build_parts_stream(
 ) -> BoxStream<Result<StreamedMessagePart, LlmError>> {
     let state = StreamState {
         byte_stream: Box::pin(response.bytes_stream()),
+        utf8: crate::sse::Utf8StreamDecoder::new(),
         parser: SseParser::new(),
         pending: VecDeque::new(),
         buffered_tool_args: HashMap::new(),
@@ -141,6 +144,16 @@ pub(crate) fn build_parts_stream(
             }
             match state.byte_stream.next().await {
                 None => {
+                    let tail = state.utf8.finish();
+                    if !tail.is_empty() {
+                        for event in state.parser.push(&tail) {
+                            handle_sse_data(&mut state, &event.data);
+                        }
+                        if let Some(item) = state.pending.pop_front() {
+                            state.finished = true;
+                            return Some((item, state));
+                        }
+                    }
                     // Stream ended without [DONE]; the state is dropped here.
                     return None;
                 }
@@ -149,7 +162,7 @@ pub(crate) fn build_parts_stream(
                     return Some((Err(LlmError::Http(error)), state));
                 }
                 Some(Ok(bytes)) => {
-                    let text = String::from_utf8_lossy(&bytes);
+                    let text = state.utf8.push(&bytes);
                     for event in state.parser.push(&text) {
                         handle_sse_data(&mut state, &event.data);
                         if state.finished {
@@ -172,6 +185,16 @@ fn handle_sse_data(state: &mut StreamState, data: &str) {
         // Ignore frames we cannot parse (keep-alive noise, vendor extensions).
         Err(_) => return,
     };
+    if let Some(error) = chunk.error {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| error.to_string());
+        state.pending.push_back(Err(LlmError::Stream(message)));
+        state.finished = true;
+        return;
+    }
 
     if let Some(id) = chunk.id.filter(|id| !id.is_empty()) {
         state.summary.lock().unwrap().id = Some(id);
@@ -472,6 +495,8 @@ struct ChatCompletionChunk {
     choices: Vec<ChunkChoice>,
     #[serde(default)]
     usage: Option<WireUsage>,
+    #[serde(default)]
+    error: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -63,6 +63,8 @@ describe('output file open targets', () => {
     expect(markdownUrlTransform('file:///C:/repo/notes.md')).toBe('file:///C:/repo/notes.md')
     expect(markdownUrlTransform('C:\\repo\\notes.md')).toBe('C:\\repo\\notes.md')
     expect(markdownUrlTransform('javascript:alert(1)')).toBe('')
+    expect(markdownUrlTransform('java\tscript:alert(1)')).toBe('')
+    expect(markdownUrlTransform('\x01data:text/html,hi')).toBe('')
     expect(markdownUrlTransform('DATA:text/html,hi')).toBe('')
   })
 

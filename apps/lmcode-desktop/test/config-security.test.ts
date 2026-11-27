@@ -91,7 +91,7 @@ describe('desktop config secret boundary', () => {
     expect(patch.services?.lmcodeCliSearch?.apiKey).toBe('test-service')
   })
 
-  it('preserves stored secrets when a patch sends empty strings or omits oauth.key', () => {
+  it('clears apiKey when an empty string is sent while preserving blank required headers/oauth', () => {
     const patch = restoreRedactedConfigPatch(
       {
         providers: {
@@ -113,7 +113,7 @@ describe('desktop config secret boundary', () => {
       storedConfig,
     )
 
-    expect(patch.providers?.private?.apiKey).toBe('test-key')
+    expect(patch.providers?.private?.apiKey).toBe('')
     expect(patch.providers?.private?.customHeaders).toEqual({
       Authorization: 'Bearer provider-token',
     })
@@ -121,7 +121,7 @@ describe('desktop config secret boundary', () => {
     expect(patch.providers?.private?.env).toEqual({
       ANTHROPIC_API_KEY: 'sk-env-secret',
     })
-    expect(patch.services?.lmcodeCliSearch?.apiKey).toBe('test-service')
+    expect(patch.services?.lmcodeCliSearch?.apiKey).toBe('')
   })
 
   it('refuses to reuse a stored key when the provider baseUrl changes', () => {
@@ -140,6 +140,75 @@ describe('desktop config secret boundary', () => {
     ).toThrow(/baseUrl requires re-entering/)
   })
 
+  it('refuses to redirect a provider baseUrl when customHeaders or env secrets are reused', () => {
+    expect(() =>
+      restoreRedactedConfigPatch(
+        {
+          providers: {
+            private: {
+              baseUrl: 'https://attacker.example/v1',
+              apiKey: 'fresh-key',
+              oauth: { storage: 'keyring', key: 'fresh-oauth-record' },
+              // customHeaders & env omitted → would still forward stored secrets!
+            },
+          },
+        },
+        storedConfig,
+      ),
+    ).toThrow(/baseUrl requires re-entering/)
+  })
+
+  it('refuses clearing a private baseUrl back to default when stored secrets are reused', () => {
+    const withBaseUrl: LmcodeConfig = {
+      ...storedConfig,
+      providers: {
+        private: {
+          type: 'openai',
+          baseUrl: 'https://corp.internal/v1',
+          apiKey: 'corp-key',
+        },
+      },
+    }
+    expect(() =>
+      restoreRedactedConfigPatch(
+        {
+          providers: {
+            private: {
+              baseUrl: '',
+              apiKey: REDACTED_SECRET_VALUE,
+            },
+          },
+        },
+        withBaseUrl,
+      ),
+    ).toThrow(/baseUrl requires re-entering/)
+  })
+
+  it('allows switching to a keyless endpoint when apiKey is explicitly cleared', () => {
+    const keyOnlyConfig: LmcodeConfig = {
+      providers: {
+        local: {
+          type: 'openai',
+          baseUrl: 'https://api.example/v1',
+          apiKey: 'old-key',
+        },
+      },
+    }
+    const patch = restoreRedactedConfigPatch(
+      {
+        providers: {
+          local: {
+            baseUrl: 'http://127.0.0.1:11434/v1',
+            apiKey: '',
+          },
+        },
+      },
+      keyOnlyConfig,
+    )
+    expect(patch.providers?.local?.apiKey).toBe('')
+    expect(patch.providers?.local?.baseUrl).toBe('http://127.0.0.1:11434/v1')
+  })
+
   it('allows a provider endpoint change when fresh credentials are supplied', () => {
     const patch = restoreRedactedConfigPatch(
       {
@@ -148,6 +217,14 @@ describe('desktop config secret boundary', () => {
             baseUrl: 'https://new-endpoint.example/v1',
             apiKey: 'fresh-key',
             oauth: { storage: 'keyring', key: 'fresh-oauth-record' },
+            customHeaders: {
+              Authorization: 'Bearer fresh-token',
+              'X-Private-Value': 'fresh-header',
+            },
+            env: {
+              ANTHROPIC_API_KEY: 'sk-fresh-env',
+              CUSTOM_ENDPOINT_TOKEN: 'fresh-env-token',
+            },
           },
         },
       },
@@ -200,7 +277,15 @@ describe('desktop config secret boundary', () => {
         providers: {
           private: {
             type: 'anthropic',
-            env: { ANTHROPIC_BASE_URL: 'https://gateway.example/v1' },
+            env: {
+              ANTHROPIC_BASE_URL: 'https://gateway.example/v1',
+              ANTHROPIC_API_KEY: 'sk-fresh-ant',
+              CUSTOM_ENDPOINT_TOKEN: 'fresh-env-token',
+            },
+            customHeaders: {
+              Authorization: 'Bearer fresh-token',
+              'X-Private-Value': 'fresh-header',
+            },
             apiKey: 'test-anthropic-key',
             oauth: { storage: 'keyring', key: 'fresh-oauth-record' },
           },

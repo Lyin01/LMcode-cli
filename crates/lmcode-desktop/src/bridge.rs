@@ -553,13 +553,17 @@ pub async fn start_agent(
     tools.push(Arc::new(lmcode_core::tools::lsp::LspTool::new(
         lsp_registry,
     )));
+    let permission_handle: lmcode_core::agent::PermissionHandle = Arc::new(std::sync::RwLock::new(
+        lmcode_core::agent::PermissionRuntime::default(),
+    ));
     let subagent_runner = Arc::new(
         lmcode_core::subagent::SubagentRunner::new(
             Arc::clone(&provider),
             tools.clone(),
             cwd.clone(),
         )
-        .with_log(subagents),
+        .with_log(subagents)
+        .with_permissions(Arc::clone(&permission_handle), Some(Arc::clone(&plan_handle))),
     );
     tools.push(Arc::new(lmcode_core::tools::collaboration::AgentTool::new(
         Arc::clone(&subagent_runner),
@@ -570,6 +574,7 @@ pub async fn start_agent(
     tools.push(Arc::new(AskUserQuestionTool::new()));
 
     let mut agent = Agent::new(provider, tools, system_prompt, cwd.clone());
+    agent.attach_permission_handle(permission_handle);
     agent.apply_permission_config(&config);
     agent.set_compaction_limits(
         max_context_size.unwrap_or(0),

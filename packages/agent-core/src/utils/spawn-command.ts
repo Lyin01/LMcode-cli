@@ -38,12 +38,26 @@ export function platformFromOsKind(osKind: string): NodeJS.Platform {
   return osKind === 'Windows' ? 'win32' : 'linux';
 }
 
+const CMD_METACHAR_RE = /[&|<>^%()!]/g;
+
+function hasUnsafeControlChar(value: string): boolean {
+  return value.includes('\r') || value.includes('\n') || value.includes('\0');
+}
+
+function escapeCmdArg(value: string): string {
+  if (hasUnsafeControlChar(value)) {
+    throw new Error('Windows command argument contains disallowed control character');
+  }
+  return CMD_METACHAR_RE.test(value) ? value.replace(CMD_METACHAR_RE, '^$&') : value;
+}
+
 /**
  * Adapt a command + args for spawning on Windows.
  *
- * Args are forwarded to `cmd.exe` without metacharacter escaping (`&`, `|`,
- * `<`, `>`, `^`); this mirrors common MCP-client behavior and is safe for the
- * usual command / flag / path arguments found in server configs.
+ * Non-`.exe` targets (npm `.cmd`/`.bat` shims like `npx` or LSP binaries) go
+ * through `cmd.exe /c` so `PATHEXT` resolution runs. Shell metacharacters are
+ * caret-escaped and CR/LF/NUL rejected so untrusted MCP/LSP configs or URL
+ * query strings containing `&` cannot inject commands into `cmd.exe`.
  */
 export function adaptSpawnCommandForWindows(
   command: string,
@@ -55,7 +69,10 @@ export function adaptSpawnCommandForWindows(
     return { command, args: argv };
   }
   const comspec = process.env['ComSpec'] ?? 'cmd.exe';
-  return { command: comspec, args: ['/c', command, ...argv] };
+  return {
+    command: comspec,
+    args: ['/c', escapeCmdArg(command), ...argv.map(escapeCmdArg)],
+  };
 }
 
 /**

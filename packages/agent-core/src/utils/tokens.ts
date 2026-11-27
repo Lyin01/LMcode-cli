@@ -53,11 +53,20 @@ export function estimateTokensForMessage(message: Message): number {
   return total;
 }
 
+// Conservative token estimates for inline media parts so micro-compaction and
+// pending-token accounting never treat screenshots/videos as zero-cost.
+const ESTIMATED_IMAGE_TOKENS = 1_000;
+const ESTIMATED_AUDIO_VIDEO_TOKENS = 2_000;
+
 export function estimateTokensForContentPart(part: ContentPart): number {
   if (part.type === 'text') {
     return estimateTokens(part.text);
   } else if (part.type === 'think') {
     return estimateTokens(part.think);
+  } else if (part.type === 'image_url') {
+    return ESTIMATED_IMAGE_TOKENS;
+  } else if (part.type === 'audio_url' || part.type === 'video_url') {
+    return ESTIMATED_AUDIO_VIDEO_TOKENS;
   }
   return 0;
 }

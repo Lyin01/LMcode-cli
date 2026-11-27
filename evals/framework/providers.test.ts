@@ -54,4 +54,25 @@ describe('resolveRealModel', () => {
     expect(bad.setup).toBeUndefined();
     expect(bad.skipReason).toMatch(/LMCODE_EVAL_MAX_OUTPUT/);
   });
+
+  it('forwards optional LMCODE_EVAL_HEADERS_JSON and rejects invalid JSON', () => {
+    const ok = resolveRealModel({
+      LMCODE_EVAL_MODEL: 'deepseek-v4.1-flash',
+      LMCODE_EVAL_API_KEY: 'sk-test',
+      LMCODE_EVAL_PROVIDER: 'openai',
+      LMCODE_EVAL_MAX_CONTEXT: '1000000',
+      LMCODE_EVAL_HEADERS_JSON: '{"x-custom":"val"}',
+    });
+    expect(ok.setup?.config.providers?.['eval']?.customHeaders).toEqual({ 'x-custom': 'val' });
+
+    const bad = resolveRealModel({
+      LMCODE_EVAL_MODEL: 'deepseek-v4.1-flash',
+      LMCODE_EVAL_API_KEY: 'sk-test',
+      LMCODE_EVAL_PROVIDER: 'openai',
+      LMCODE_EVAL_MAX_CONTEXT: '1000000',
+      LMCODE_EVAL_HEADERS_JSON: 'not-json',
+    });
+    expect(bad.setup).toBeUndefined();
+    expect(bad.skipReason).toMatch(/LMCODE_EVAL_HEADERS_JSON/);
+  });
 });

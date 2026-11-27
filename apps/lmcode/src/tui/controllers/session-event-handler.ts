@@ -559,9 +559,13 @@ export class SessionEventHandler {
   }
 
   private handleSessionError(event: ErrorEvent): void {
-    this.host.streamingUI.flushNow();
-    this.host.streamingUI.resetToolUi();
-    this.host.streamingUI.finalizeLiveTextBuffers('idle');
+    const isNonTurnBackgroundError =
+      event.code === 'mcp.startup_failed' || event.code === 'compaction.failed';
+    if (!isNonTurnBackgroundError) {
+      this.host.streamingUI.flushNow();
+      this.host.streamingUI.resetToolUi();
+      this.host.streamingUI.finalizeLiveTextBuffers('idle');
+    }
     this.host.showError(`[${event.code}] ${event.message}`);
   }
 

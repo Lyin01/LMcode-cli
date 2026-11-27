@@ -107,15 +107,34 @@ impl StdioMcpClient {
         Ok(result)
     }
 
-    /// Fetch the server's tool list.
+    /// Fetch the server's tool list (paginating across `nextCursor`, capped at 50 pages).
     pub async fn list_tools(&mut self) -> Result<Vec<McpToolDefinition>, McpError> {
-        let result = self.request("tools/list", json!({})).await?;
-        let tools = result
-            .get("tools")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(vec![]));
-        serde_json::from_value(tools)
-            .map_err(|error| McpError::Protocol(format!("invalid tools list: {error}")))
+        const MAX_PAGES: usize = 50;
+        let mut all_tools: Vec<McpToolDefinition> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let params = match &cursor {
+                Some(token) => json!({ "cursor": token }),
+                None => json!({}),
+            };
+            let result = self.request("tools/list", params).await?;
+            let tools = result
+                .get("tools")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(vec![]));
+            let page: Vec<McpToolDefinition> = serde_json::from_value(tools)
+                .map_err(|error| McpError::Protocol(format!("invalid tools list: {error}")))?;
+            all_tools.extend(page);
+            cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(all_tools)
     }
 
     /// Invoke a tool and render its result to plain text.
@@ -140,10 +159,14 @@ impl StdioMcpClient {
         }))
         .await?;
 
-        // Read until the matching response arrives; skip notifications and
-        // responses to other (already-handled) requests.
+        // Enforce an absolute deadline covering all incoming notifications so a
+        // chatty server cannot keep resetting the timeout indefinitely.
+        let deadline = tokio::time::Instant::now() + self.tool_timeout;
         loop {
-            let line = self.read_line().await?;
+            let line = self.read_line_until(deadline).await?;
+            if line.trim().is_empty() {
+                continue;
+            }
             let value: Value = serde_json::from_str(&line).map_err(|error| {
                 McpError::Protocol(format!("invalid JSON from server: {error}"))
             })?;
@@ -178,9 +201,9 @@ impl StdioMcpClient {
         Ok(())
     }
 
-    async fn read_line(&mut self) -> Result<String, McpError> {
+    async fn read_line_until(&mut self, deadline: tokio::time::Instant) -> Result<String, McpError> {
         let mut line = String::new();
-        match tokio::time::timeout(self.tool_timeout, self.stdout.read_line(&mut line)).await {
+        match tokio::time::timeout_at(deadline, self.stdout.read_line(&mut line)).await {
             Ok(Ok(0)) => Err(McpError::Disconnected(self.server_name.clone())),
             Ok(Ok(_)) => Ok(line),
             Ok(Err(error)) => Err(McpError::Io(error.to_string())),

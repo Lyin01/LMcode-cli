@@ -90,11 +90,12 @@ impl ChatProvider for ResponsesProvider {
         let response = request.send().await?;
         let status = response.status();
         if !status.is_success() {
+            let retry_after_ms = super::parse_retry_after_ms(response.headers());
             let body = response.text().await.unwrap_or_default();
             return Err(LlmError::Api {
                 status: status.as_u16(),
                 message: extract_error_message(&body),
-                retry_after_ms: None,
+                retry_after_ms,
             });
         }
 
@@ -106,6 +107,7 @@ impl ChatProvider for ResponsesProvider {
 
 struct StreamState {
     byte_stream: BoxStream<Result<bytes::Bytes, reqwest::Error>>,
+    utf8: crate::sse::Utf8StreamDecoder,
     parser: SseParser,
     pending: VecDeque<Result<StreamedMessagePart, LlmError>>,
     finished: bool,
@@ -118,6 +120,7 @@ fn build_parts_stream(
 ) -> BoxStream<Result<StreamedMessagePart, LlmError>> {
     let state = StreamState {
         byte_stream: Box::pin(response.bytes_stream()),
+        utf8: crate::sse::Utf8StreamDecoder::new(),
         parser: SseParser::new(),
         pending: VecDeque::new(),
         finished: false,
@@ -133,13 +136,25 @@ fn build_parts_stream(
                 return None;
             }
             match state.byte_stream.next().await {
-                None => return None,
+                None => {
+                    let tail = state.utf8.finish();
+                    if !tail.is_empty() {
+                        for event in state.parser.push(&tail) {
+                            handle_sse_event(&mut state, &event);
+                        }
+                        if let Some(item) = state.pending.pop_front() {
+                            state.finished = true;
+                            return Some((item, state));
+                        }
+                    }
+                    return None;
+                }
                 Some(Err(error)) => {
                     state.finished = true;
                     return Some((Err(LlmError::Http(error)), state));
                 }
                 Some(Ok(bytes)) => {
-                    let text = String::from_utf8_lossy(&bytes);
+                    let text = state.utf8.push(&bytes);
                     for event in state.parser.push(&text) {
                         handle_sse_event(&mut state, &event);
                         if state.finished {

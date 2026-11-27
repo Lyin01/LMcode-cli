@@ -16,6 +16,7 @@ pub fn export_session_archive(
     output_path: &Path,
     no_include_global_log: bool,
 ) -> Result<(), String> {
+    lmcode_core::session::validate_session_id(session_id).map_err(|error| error.to_string())?;
     let session_dir = sessions_root()
         .join(encode_workdir_key(cwd))
         .join(session_id);

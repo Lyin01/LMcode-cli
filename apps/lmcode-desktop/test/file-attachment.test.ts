@@ -296,4 +296,14 @@ describe('sensitive attachment path denylist', () => {
     expect(isSensitiveAttachmentPath(inHome('project', 'src', 'index.ts'))).toBe(false)
     expect(isSensitiveAttachmentPath(inHome('project', 'env.example'))).toBe(false)
   })
+
+  it('blocks Windows extended paths and NTFS ADS variants of sensitive files', () => {
+    expect(isSensitiveAttachmentPath(inHome('project', '.env::$DATA'))).toBe(true)
+    expect(isSensitiveAttachmentPath(inHome('project', 'secret.pem::$DATA'))).toBe(true)
+    expect(isSensitiveAttachmentPath(inHome('.lmcode', 'mcp.json::$DATA'))).toBe(true)
+    if (process.platform === 'win32') {
+      expect(isSensitiveAttachmentPath(`\\\\?\\${inHome('.ssh', 'id_rsa')}`)).toBe(true)
+      expect(isSensitiveAttachmentPath(`\\\\?\\${inHome('.lmcode', 'config.toml')}`)).toBe(true)
+    }
+  })
 })

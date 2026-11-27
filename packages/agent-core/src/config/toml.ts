@@ -280,7 +280,9 @@ export async function writeConfigFile(filePath: string, config: LmcodeConfig): P
   // stripEnvModelConfig / the getConfig -> setConfig round-trip).
   const validated = validateConfig(stripEnvModelConfig(config));
   await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
-  await atomicWrite(filePath, `${stringifyToml(configToTomlData(validated))}\n`);
+  await atomicWrite(filePath, `${stringifyToml(configToTomlData(validated))}\n`, undefined, {
+    mode: 0o600,
+  });
 }
 
 export function configToTomlData(config: LmcodeConfig): Record<string, unknown> {
@@ -371,8 +373,21 @@ function setSection<T>(
   }
 }
 
+const PROVIDER_OPTIONAL_TOML_KEYS = [
+  'api_key',
+  'base_url',
+  'default_model',
+  'oauth',
+  'env',
+  'custom_headers',
+  'enabled',
+] as const;
+
 function providerToToml(provider: ProviderConfig, rawProvider: unknown): Record<string, unknown> {
   const out = cloneRecord(rawProvider);
+  // Clear known optional keys first so removing a secret/field (e.g. switching
+  // from apiKey to oauth) never silently resurrects the stale value from raw.
+  for (const key of PROVIDER_OPTIONAL_TOML_KEYS) delete out[key];
   for (const [key, value] of Object.entries(provider)) {
     if (key === 'oauth' && value !== undefined) {
       out[camelToSnake(key)] = oauthToToml(value as OAuthRef);
@@ -385,8 +400,18 @@ function providerToToml(provider: ProviderConfig, rawProvider: unknown): Record<
   return out;
 }
 
+const MODEL_OPTIONAL_TOML_KEYS = [
+  'max_output_size',
+  'capabilities',
+  'display_name',
+  'reasoning_key',
+  'pricing',
+  'adaptive_thinking',
+] as const;
+
 function modelToToml(model: ModelAlias, rawModel: unknown): Record<string, unknown> {
   const out = cloneRecord(rawModel);
+  for (const key of MODEL_OPTIONAL_TOML_KEYS) delete out[key];
   for (const [key, value] of Object.entries(model)) {
     if (key === 'capabilities' && Array.isArray(value)) {
       out[camelToSnake(key)] = [...value];
@@ -409,6 +434,8 @@ function modelPricingToToml(pricing: ModelPricingConfig): Record<string, unknown
 
 function thinkingToToml(thinking: ThinkingConfig, rawThinking: unknown): Record<string, unknown> {
   const out = cloneRecord(rawThinking);
+  delete out['mode'];
+  delete out['effort'];
   for (const [key, value] of Object.entries(thinking)) {
     setDefined(out, camelToSnake(key), value);
   }

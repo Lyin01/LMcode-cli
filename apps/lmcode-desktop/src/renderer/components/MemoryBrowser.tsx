@@ -54,13 +54,18 @@ export function MemoryBrowser({ open, onClose }: MemoryBrowserProps) {
     }
   }, [])
 
-  useEffect(() => {
-    if (!open) return
-    void fetchMemories()
-  }, [open, fetchMemories])
+  const wasOpenRef = useRef(false)
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      wasOpenRef.current = false
+      return
+    }
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true
+      void fetchMemories(searchQuery)
+      return
+    }
     const timer = setTimeout(() => {
       void fetchMemories(searchQuery)
     }, 300)

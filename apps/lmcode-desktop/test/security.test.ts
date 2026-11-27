@@ -15,6 +15,7 @@ describe('desktop navigation security', () => {
     const rendererUrl = 'file:///C:/Program%20Files/LMCODE/resources/app.asar/out/renderer/index.html'
 
     expect(isTrustedRendererUrl(`${rendererUrl}#/session/1`, rendererUrl)).toBe(true)
+    expect(isTrustedRendererUrl(`${rendererUrl}?reload=1`, rendererUrl)).toBe(false)
     expect(
       isTrustedRendererUrl(
         'file:///C:/Program%20Files/LMCODE/resources/app.asar/out/renderer/other.html',

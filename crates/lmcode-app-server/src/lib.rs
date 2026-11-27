@@ -116,15 +116,17 @@ impl JsonUi {
     async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         let id = format!("server:{}", self.next_id.fetch_add(1, Ordering::SeqCst));
         let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .await
-            .insert(id_key(&Value::String(id.clone())), tx);
-        send_value(
+        let key = id_key(&Value::String(id.clone()));
+        self.pending.lock().await.insert(key.clone(), tx);
+        if let Err(error) = send_value(
             &self.out,
             &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
         )
-        .await?;
+        .await
+        {
+            self.pending.lock().await.remove(&key);
+            return Err(error);
+        }
         // Desktop approval dialogs stay open while the operator reads the
         // command. 60s was shorter than a normal review.
         match tokio::time::timeout(std::time::Duration::from_secs(600), rx).await {
@@ -135,7 +137,10 @@ impl JsonUi {
                     Ok(value.get("result").cloned().unwrap_or(Value::Null))
                 }
             }
-            _ => Err("client did not answer".to_string()),
+            _ => {
+                self.pending.lock().await.remove(&key);
+                Err("client did not answer".to_string())
+            }
         }
     }
 }
@@ -606,6 +611,10 @@ impl Server {
             let mut agent = active.agent.lock().await;
             agent.persist_model(&model).map_err(failed)?;
             agent.set_provider(provider);
+            let window = configured_context_window(&model);
+            if window > 0 {
+                agent.set_compaction_limits(window, 0);
+            }
             cwd
         };
         if let Some(active) = self.threads.get_mut(&id) {
@@ -922,6 +931,13 @@ impl Server {
         let turn_for_task = turn_id.clone();
         let thread_for_task = thread_id.clone();
         tokio::spawn(async move {
+            struct RunningResetGuard(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for RunningResetGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _running_guard = RunningResetGuard(Arc::clone(&running));
             let mut ui = JsonUi {
                 out: Arc::clone(&out),
                 pending,
@@ -942,7 +958,7 @@ impl Server {
                 let mut agent = agent.lock().await;
                 agent.run_turn_with_images(&text, &images, &mut ui).await
             };
-            running.store(false, Ordering::SeqCst);
+            drop(_running_guard);
             let params = match outcome {
                 Ok(outcome) => json!({
                     "threadId": thread_for_task,

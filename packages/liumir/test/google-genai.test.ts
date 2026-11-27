@@ -1733,4 +1733,21 @@ describe('messagesToGoogleGenAIContents - extra branches', () => {
       fileData: { fileUri: 'data:image/png' },
     });
   });
+
+  it('merges consecutive model turns and anchors leading model turn in generate()', async () => {
+    const provider = createProvider();
+    const history: Message[] = [
+      { role: 'assistant', content: [{ type: 'text', text: '[Compaction summary]' }], toolCalls: [] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Continuing...' }], toolCalls: [] },
+      { role: 'user', content: [{ type: 'text', text: 'Next step' }], toolCalls: [] },
+    ];
+    const body = await captureRequestBody(provider, '', [], history);
+    const contents = body['contents'] as Array<{ role: string; parts: Array<{ text?: string }> }>;
+    expect(contents).toHaveLength(3);
+    expect(contents[0]!.role).toBe('user');
+    expect(contents[1]!.role).toBe('model');
+    expect(contents[1]!.parts.map((p) => p.text)).toEqual(['[Compaction summary]', 'Continuing...']);
+    expect(contents[2]!.role).toBe('user');
+    expect(contents[2]!.parts[0]!.text).toBe('Next step');
+  });
 });

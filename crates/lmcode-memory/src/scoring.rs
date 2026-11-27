@@ -97,7 +97,7 @@ fn is_ascii_word(character: char) -> bool {
 }
 
 /// Jaccard similarity `|A ∩ B| / |A ∪ B|` over keyword sets.
-fn jaccard(a: &[String], b: &[String]) -> f64 {
+pub(crate) fn jaccard(a: &[String], b: &[String]) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }

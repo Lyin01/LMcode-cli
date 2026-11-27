@@ -2,7 +2,10 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import type { PromptInput } from '@lmcode-cli/lmcode-sdk'
-import { isUnsafeRemoteOrUncPath } from '../shared/open-path-guard.js'
+import {
+  canonicalizeShellOpenBasename,
+  isUnsafeRemoteOrUncPath,
+} from '../shared/open-path-guard.js'
 import { detectDocumentFormat, extractDocumentText } from './document/index.js'
 import {
   MAX_PROMPT_ATTACHMENTS,
@@ -28,8 +31,21 @@ const SENSITIVE_BASENAMES = new Set([
   '.git-credentials',
 ])
 
+function stripExtendedWinPrefix(p: string): string {
+  return process.platform === 'win32'
+    ? p.replace(/^\\\\\?\\(?=[a-z]:)/i, '')
+    : p
+}
+
+function hasWindowsAdsSuffix(p: string): boolean {
+  if (process.platform !== 'win32') return false
+  const stripped = stripExtendedWinPrefix(p)
+  const rest = /^[a-z]:/i.test(stripped) ? stripped.slice(2) : stripped
+  return rest.includes(':')
+}
+
 function normalizeForCompare(p: string): string {
-  const resolved = path.resolve(p)
+  const resolved = path.resolve(stripExtendedWinPrefix(p))
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved
 }
 
@@ -47,18 +63,22 @@ async function resolveAttachmentFile(
     !filePath ||
     filePath.includes('\0') ||
     !path.isAbsolute(filePath) ||
-    isUnsafeRemoteOrUncPath(filePath)
+    isUnsafeRemoteOrUncPath(filePath) ||
+    hasWindowsAdsSuffix(filePath)
   ) {
     throw new Error('附件路径无效')
   }
 
-  const realPath = await fs.realpath(filePath).catch(() => filePath)
+  const normalizedInput = stripExtendedWinPrefix(filePath)
+  const realPath = await fs.realpath(normalizedInput)
   // Re-check the resolved target before any stat/open: a local symlink (or
-  // another path alias) must not smuggle a UNC share in, which would make the
-  // main process authenticate to `\\attacker\...` and leak NetNTLM.
-  if (isUnsafeRemoteOrUncPath(realPath)) throw new Error('附件路径无效')
+  // another path alias) must not smuggle a UNC share or ADS in, which would
+  // make the main process authenticate to `\\attacker\...` or bypass denylists.
+  if (isUnsafeRemoteOrUncPath(realPath) || hasWindowsAdsSuffix(realPath)) {
+    throw new Error('附件路径无效')
+  }
   if (
-    isSensitiveAttachmentPath(filePath, credentialRoots) ||
+    isSensitiveAttachmentPath(normalizedInput, credentialRoots) ||
     isSensitiveAttachmentPath(realPath, credentialRoots)
   ) {
     throw new Error('出于安全考虑，不能附加此文件')
@@ -177,7 +197,7 @@ export function isSensitiveAttachmentPath(
 ): boolean {
   const target = normalizeForCompare(filePath)
   const home = normalizeForCompare(os.homedir())
-  const base = path.basename(target).toLowerCase()
+  const base = canonicalizeShellOpenBasename(path.basename(target)).toLowerCase()
 
   // Each runtime profile owns its own provider keys and device identity. The
   // rest of those roots (sessions, memory, logs) stays attachable on purpose.

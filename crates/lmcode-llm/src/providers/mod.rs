@@ -60,6 +60,28 @@ pub struct ProviderConfig {
     pub credentials: Option<String>,
 }
 
+/// Parse `retry-after-ms` or numeric `retry-after` (seconds) HTTP response
+/// headers into milliseconds for rate-limit / overload backoff.
+pub(crate) fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    if let Some(ms) = headers
+        .get("retry-after-ms")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+    {
+        return Some(ms.round() as u64);
+    }
+    if let Some(secs) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+    {
+        return Some((secs * 1000.0).round() as u64);
+    }
+    None
+}
+
 /// Build a streaming chat provider for the given settings.
 pub fn create_provider(config: ProviderConfig) -> Result<Arc<dyn ChatProvider>, LlmError> {
     match config.provider_type {

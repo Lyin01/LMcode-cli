@@ -131,6 +131,8 @@ export class ContextMemory {
     this.openSteps.clear();
     this.pendingToolResultIds.clear();
     this.deferredMessages = [];
+    this.agent.microCompaction.reset();
+    this.agent.sessionMemory.clear();
     this._revision += 1;
     this.agent.goal.onContextClear();
     this.agent.injection.onContextClear();
@@ -150,6 +152,7 @@ export class ContextMemory {
 
     let removedUserCount = 0;
     let removedMessageCount = 0;
+    let lowestRemovedIndex = this._history.length;
     let stoppedAtBoundary = false;
     for (let i = this._history.length - 1; i >= 0; i--) {
       const message = this._history[i];
@@ -163,6 +166,7 @@ export class ContextMemory {
 
       this._history.splice(i, 1);
       removedMessageCount += 1;
+      if (i < lowestRemovedIndex) lowestRemovedIndex = i;
       this.agent.goal.onContextMessageRemoved(i);
       this.agent.injection.onContextMessageRemoved(i);
 
@@ -185,7 +189,10 @@ export class ContextMemory {
     this.openSteps.clear();
     this.pendingToolResultIds.clear();
     this.deferredMessages = [];
-    if (removedMessageCount > 0) this._revision += 1;
+    if (removedMessageCount > 0) {
+      this.agent.microCompaction.reset(lowestRemovedIndex);
+      this._revision += 1;
+    }
     this.agent.emitStatusUpdated();
 
     if (!this.agent.records.restoring && (stoppedAtBoundary || removedUserCount < count)) {

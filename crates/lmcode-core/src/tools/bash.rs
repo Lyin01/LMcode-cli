@@ -12,6 +12,7 @@ use super::Tool;
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 const MAX_OUTPUT_LINES: usize = 400;
+const MAX_OUTPUT_BYTES: usize = 128 * 1024;
 
 pub struct BashTool {
     background: Option<std::sync::Arc<crate::background::BackgroundTaskManager>>,
@@ -76,6 +77,17 @@ impl Tool for BashTool {
         true
     }
 
+    fn supports_arg_rule(&self) -> bool {
+        true
+    }
+
+    fn matches_rule(&self, arguments: &serde_json::Value, pattern: &str) -> bool {
+        let Some(command) = arguments["command"].as_str() else {
+            return false;
+        };
+        super::glob_arg_match(pattern, command.trim())
+    }
+
     async fn execute(&self, arguments: &serde_json::Value, cwd: &Path) -> Result<String, String> {
         let command = arguments["command"]
             .as_str()
@@ -104,17 +116,39 @@ impl Tool for BashTool {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            // Place the shell in its own process group so a timeout kills the
+            // entire subtree rather than stranding grandchildren.
+            unsafe {
+                shell.pre_exec(|| {
+                    if libc_setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
 
         let child = shell
             .spawn()
             .map_err(|error| format!("failed to spawn shell: {error}"))?;
+        let pid = child.id();
         let output =
             match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output())
                 .await
             {
                 Ok(Ok(output)) => output,
                 Ok(Err(error)) => return Err(format!("failed to run command: {error}")),
-                Err(_) => return Err(format!("command timed out after {timeout_ms} ms")),
+                Err(_) => {
+                    if let Some(pid) = pid {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::background::kill_process_tree(pid);
+                        })
+                        .await;
+                    }
+                    return Err(format!("command timed out after {timeout_ms} ms"));
+                }
             };
 
         let mut combined = String::new();
@@ -143,8 +177,19 @@ impl Tool for BashTool {
         if combined.trim().is_empty() {
             combined.push_str("(no output)");
         }
-        Ok(truncate_lines(&combined, MAX_OUTPUT_LINES))
+        Ok(truncate_output(&combined, MAX_OUTPUT_LINES, MAX_OUTPUT_BYTES))
     }
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "setpgid"]
+    fn libc_setpgid(pid: i32, pgid: i32) -> i32;
+}
+
+fn is_wsl_bash_launcher(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.ends_with(r"\system32\bash.exe") || lower.contains(r"\windowsapps\bash.exe")
 }
 
 fn shell_command() -> tokio::process::Command {
@@ -162,7 +207,7 @@ fn shell_command() -> tokio::process::Command {
         if let Ok(path_var) = std::env::var("PATH") {
             for entry in std::env::split_paths(&path_var) {
                 let bash = entry.join("bash.exe");
-                if bash.is_file() {
+                if bash.is_file() && !is_wsl_bash_launcher(&bash) {
                     let mut command = tokio::process::Command::new(bash);
                     command.arg("-c");
                     return command;
@@ -177,6 +222,29 @@ fn shell_command() -> tokio::process::Command {
         command.arg("-c");
         command
     }
+}
+
+fn truncate_output(text: &str, max_lines: usize, max_bytes: usize) -> String {
+    let line_capped = truncate_lines(text, max_lines);
+    if line_capped.len() <= max_bytes {
+        return line_capped;
+    }
+    let head_budget = max_bytes / 2;
+    let tail_budget = max_bytes - head_budget;
+    let mut head_end = head_budget.min(line_capped.len());
+    while head_end > 0 && !line_capped.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = line_capped.len().saturating_sub(tail_budget);
+    while tail_start < line_capped.len() && !line_capped.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let omitted = tail_start.saturating_sub(head_end);
+    format!(
+        "{}\n... ({omitted} bytes omitted)\n{}",
+        &line_capped[..head_end],
+        &line_capped[tail_start..]
+    )
 }
 
 fn truncate_lines(text: &str, max_lines: usize) -> String {

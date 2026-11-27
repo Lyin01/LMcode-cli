@@ -101,6 +101,8 @@ function cleanPageText(raw: string): string {
     .trim()
 }
 
+const MAX_PDF_PAGES = 500
+
 export async function extractPdfText(
   data: Buffer,
   maxBytes: number,
@@ -123,10 +125,13 @@ export async function extractPdfText(
   const budget = new TextBudget(maxBytes)
   let pageCount = 0
   let hasText = false
+  let pageLimitHit = false
   try {
     const document = await task.promise
     pageCount = document.numPages
-    for (let index = 1; index <= document.numPages; index += 1) {
+    const scanLimit = Math.min(document.numPages, MAX_PDF_PAGES)
+    pageLimitHit = document.numPages > MAX_PDF_PAGES
+    for (let index = 1; index <= scanLimit; index += 1) {
       if (budget.isFull) break
       const page = await document.getPage(index)
       try {
@@ -147,7 +152,7 @@ export async function extractPdfText(
 
   return {
     content: budget.toString().trim(),
-    truncated: budget.isFull,
+    truncated: budget.isFull || pageLimitHit,
     pageCount,
     hasText,
   }

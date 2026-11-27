@@ -83,6 +83,10 @@ export function AutomationsPanel({ open, onClose }: AutomationsPanelProps) {
   }, [sessionId])
 
   useEffect(() => {
+    setEditingJob(null)
+  }, [sessionId])
+
+  useEffect(() => {
     if (!open) return
     void refresh()
   }, [open, refresh])
@@ -107,18 +111,20 @@ export function AutomationsPanel({ open, onClose }: AutomationsPanelProps) {
 
   const submitJob = async (): Promise<void> => {
     if (!sessionId || !cron.trim() || !prompt.trim()) return
+    const priorEditing = editingJob
     setCreating(true)
     setError(null)
     try {
-      // 编辑态：删旧建新（SDK 无更新接口；id 变化对用户无感）。
-      if (editingJob) {
-        await window.lmcodeAPI.deleteCronJob(sessionId, editingJob.id)
-      }
+      // Create the replacement BEFORE deleting the previous job so a validation
+      // or IPC error never destroys the user's existing automation.
       await window.lmcodeAPI.createCronJob(sessionId, {
         cron: cron.trim(),
         prompt: prompt.trim(),
         recurring,
       })
+      if (priorEditing) {
+        await window.lmcodeAPI.deleteCronJob(sessionId, priorEditing.id)
+      }
       setPrompt('')
       setEditingJob(null)
       await refresh()

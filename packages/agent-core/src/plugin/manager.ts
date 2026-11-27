@@ -172,10 +172,17 @@ export class PluginManager {
 
   async remove(id: string): Promise<void> {
     const key = normalizePluginId(id);
-    if (!this.records.delete(key)) {
+    const existing = this.records.get(key);
+    if (existing === undefined) {
       throw new Error(`Plugin "${id}" is not installed`);
     }
+    this.records.delete(key);
     await this.persist();
+    const managedDir = path.resolve(this.lmcodeHomeDir, 'plugins', 'managed');
+    const resolvedRoot = path.resolve(existing.root);
+    if (resolvedRoot.startsWith(`${managedDir}${path.sep}`)) {
+      await rm(resolvedRoot, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 
   async reload(): Promise<ReloadSummary> {
@@ -306,13 +313,26 @@ async function copyPluginToManagedRoot(
   const managedRoot = path.join(lmcodeHomeDir, 'plugins', 'managed', id);
   const managedDir = path.dirname(managedRoot);
   await mkdir(managedDir, { recursive: true });
-  const stagingRoot = await mkdtemp(path.join(managedDir, `${id}-`));
+  const stagingRoot = await mkdtemp(path.join(managedDir, `.${id}-staging-`));
+  const backupRoot = `${managedRoot}.bak-${process.pid}-${Date.now()}`;
+  let movedOldToBackup = false;
   try {
     await cp(sourceRoot, stagingRoot, { recursive: true });
-    await rm(managedRoot, { recursive: true, force: true });
+    try {
+      await rename(managedRoot, backupRoot);
+      movedOldToBackup = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
     await rename(stagingRoot, managedRoot);
+    if (movedOldToBackup) {
+      await rm(backupRoot, { recursive: true, force: true }).catch(() => undefined);
+    }
   } catch (error) {
-    await rm(stagingRoot, { recursive: true, force: true });
+    if (movedOldToBackup) {
+      await rename(backupRoot, managedRoot).catch(() => undefined);
+    }
+    await rm(stagingRoot, { recursive: true, force: true }).catch(() => undefined);
     throw error;
   }
   return realpath(managedRoot);
