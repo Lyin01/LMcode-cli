@@ -37,6 +37,7 @@ import type { UsageRecordScope } from '../usage';
 import { renderUserPromptHookBlockResult, renderUserPromptHookResult } from '../../session/hooks';
 import { isBlobContentHash } from '../records/blobref';
 import { ToolCallDeduplicator } from './tool-dedup';
+import { GENERATE_MODEL_ALIAS } from './liumir-llm';
 import { PolishConvergenceGuard } from './polish-guard';
 import { PostWriteReview } from './post-write-review';
 import { escapeXmlText, withReviewDeadline } from './review-deadline';
@@ -786,7 +787,7 @@ export class TurnFlow {
             } satisfies Message,
           ],
           undefined,
-          { signal: reviewSignal },
+          { signal: reviewSignal, [GENERATE_MODEL_ALIAS]: utility.model } as Parameters<Agent['generate']>[5],
         );
         await this.recordTurnUtilityUsage(
           utility.model, goalId, response.usage, reviewSignal.aborted ? 'session' : 'turn',
@@ -930,18 +931,18 @@ export class TurnFlow {
         }
       };
       try {
-        // Snapshot the tool catalog once per turn so mid-turn config changes
-        // (e.g. setActiveTools) only take effect on the next turn. Anchored
-        // Bootstrap then filters this snapshot per request, so a mid-turn
-        // promotion still unlocks the full turn-start catalog from request #2.
-        const turnTools = this.agent.tools.loopTools;
+        // Snapshot enabled/MCP tool names once per turn so mid-turn config
+        // changes (e.g. setActiveTools) only take effect on the next turn,
+        // while still unlocking state-gated tools (ExitPlanMode, TaskOutput,
+        // goal/cron helpers) on the next step within the same turn.
+        const resolveTurnTools = this.agent.tools.createTurnToolsResolver();
         const result = await runTurn({
           turnId: String(turnId),
           signal,
           llm: this.agent.llm,
           buildMessages: () => this.agent.bootstrap.messages(),
           dispatchEvent: this.buildDispatchEvent(turnId, signal),
-          tools: () => this.agent.bootstrap.resolvedTools(turnTools),
+          tools: () => this.agent.bootstrap.resolvedTools(resolveTurnTools()),
           log: this.agent.log,
           maxSteps: loopControl?.maxStepsPerTurn,
           maxRetryAttempts: loopControl?.maxRetriesPerStep,

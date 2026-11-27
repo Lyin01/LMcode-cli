@@ -88,7 +88,7 @@ describe('LspTool', () => {
     expect(result.output).toContain('1 reference');
     expect(result.output).toContain('/tmp/b.ts:1:1');
     expect(client.didOpen).toHaveBeenCalledWith('/tmp/a.ts', 'const x = 1;', 'typescript');
-    expect(client.references).toHaveBeenCalledWith('/tmp/a.ts', 1, 5, true);
+    expect(client.references).toHaveBeenCalledWith('/tmp/a.ts', 1, 5, true, expect.any(AbortSignal));
   });
 
   it('opens the file and returns definitions', async () => {
@@ -108,7 +108,7 @@ describe('LspTool', () => {
     expect(result.isError).toBeFalsy();
     expect(result.output).toContain('1 definition');
     expect(result.output).toContain('/tmp/a.ts:1:1');
-    expect(client.definition).toHaveBeenCalledWith('/tmp/a.ts', 2, 10);
+    expect(client.definition).toHaveBeenCalledWith('/tmp/a.ts', 2, 10, expect.any(AbortSignal));
   });
 
   it('opens the file and returns diagnostics', async () => {

@@ -63,6 +63,11 @@ impl ComputerUseInjector {
         self.injected_at = None;
     }
 
+    pub fn reset(&mut self) {
+        self.was_active = false;
+        self.injected_at = None;
+    }
+
     pub fn inject(&mut self, active: bool, history: &mut Vec<Message>) {
         let Some(text) = self.prepare(active, history) else {
             return;
@@ -265,6 +270,18 @@ impl UserPreferencesInjector {
         };
     }
 
+    /// Whether the preference briefing is still live inside the uncompacted
+    /// prefix, so callers can skip re-querying SQLite when the store version
+    /// has not changed.
+    pub fn is_current(&self) -> bool {
+        self.last_injected.is_some() && self.injected_at.is_some_and(|index| index > 0)
+    }
+
+    pub fn reset(&mut self) {
+        self.last_injected = None;
+        self.injected_at = None;
+    }
+
     pub fn collect(
         &mut self,
         kind: AgentKind,
@@ -389,6 +406,10 @@ impl PendingTasksInjector {
 
     pub fn has_published(&self) -> bool {
         self.has_published
+    }
+
+    pub fn reset(&mut self) {
+        self.has_published = false;
     }
 
     /// `render` is called only for a fresh main session that has not been briefed.

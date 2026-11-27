@@ -63,9 +63,16 @@ export function App() {
     if (client === null) return
     setTranscriptLoading(true)
     try {
-      const history = await client.request('sessions.history', { id: sessionId })
+      const [history, statusResult] = await Promise.all([
+        client.request('sessions.history', { id: sessionId }),
+        client.request('sessions.status', { id: sessionId }).catch(() => null),
+      ])
       if (activeIdRef.current !== sessionId) return
-      setTranscript(historyToTranscript(Array.isArray(history) ? history : []))
+      const hydrated = historyToTranscript(Array.isArray(history) ? history : [])
+      const statusRecord = statusResult as { isStreaming?: boolean } | null
+      setTranscript(
+        statusRecord?.isStreaming === true ? { ...hydrated, running: true } : hydrated,
+      )
     } catch (loadError) {
       if (activeIdRef.current === sessionId) setError(errorText(loadError))
     } finally {
@@ -160,7 +167,15 @@ export function App() {
     const client = new RemoteClient(remoteSocketUrl(window.location), token)
     clientRef.current = client
     const unsubscribe = client.subscribe({
-      onPhase: (next) => setPhase(next),
+      onPhase: (next) => {
+        setPhase(next)
+        // Drop stale prompt sheets when disconnected; the server replays all
+        // still-live approvals/questions immediately after `auth-ok` on reconnect.
+        if (next === 'offline' || next === 'unauthorized') {
+          setPendingApprovals([])
+          setPendingQuestions([])
+        }
+      },
       onMessage: (message) => handleServerMessage(message),
     })
     client.connect()
@@ -256,14 +271,22 @@ export function App() {
   }, [])
 
   const respondApproval = useCallback((requestId: string, response: ApprovalResponse) => {
-    clientRef.current?.respondApproval(requestId, response)
+    const sent = clientRef.current?.respondApproval(requestId, response) ?? false
+    if (!sent) {
+      setError('当前已离线，请等待重连后再提交审批')
+      return
+    }
     setPendingApprovals((previous) =>
       previous.filter((pending) => pending.requestId !== requestId),
     )
   }, [])
 
   const respondQuestion = useCallback((requestId: string, result: QuestionResult) => {
-    clientRef.current?.respondQuestion(requestId, result)
+    const sent = clientRef.current?.respondQuestion(requestId, result) ?? false
+    if (!sent) {
+      setError('当前已离线，请等待重连后再提交回答')
+      return
+    }
     setPendingQuestions((previous) =>
       previous.filter((pending) => pending.requestId !== requestId),
     )

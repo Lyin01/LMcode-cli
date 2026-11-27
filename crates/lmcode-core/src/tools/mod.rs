@@ -113,6 +113,22 @@ pub trait Tool: Send + Sync {
     fn read_only(&self) -> bool {
         false
     }
+    /// Whether this tool is strictly side-effect-free and safe to execute
+    /// concurrently alongside other concurrent-safe tool calls in one step.
+    fn concurrent_safe(&self) -> bool {
+        false
+    }
+    /// Whether this tool is dynamically gated on live session state (e.g.
+    /// plan mode active, active goal, scheduled crons, background tasks).
+    /// State-gated tools are omitted while idle and appended after the base
+    /// tool prefix when unlocked to keep KV-cache prefixes stable.
+    fn is_state_gated(&self) -> bool {
+        false
+    }
+    /// Whether this tool should be advertised in the outgoing tool schema list.
+    fn is_available(&self) -> bool {
+        true
+    }
     /// Paths this call will write, declared up front so plan mode can block
     /// writes outside the plan file (mirrors the TS `writeFileAccesses`).
     fn declared_write_paths(&self, _arguments: &serde_json::Value) -> Vec<String> {

@@ -71,35 +71,41 @@ impl McpManager {
                 return (manager, tools, log);
             }
         };
-        // Stable order keeps the panel deterministic.
+        // Stable order keeps the panel deterministic while connecting servers concurrently.
         let mut names: Vec<String> = sources.keys().cloned().collect();
         names.sort();
-        for name in names {
-            let source = &sources[&name];
-            let mut entry = ServerEntry {
-                name: name.clone(),
-                config: source.config.clone(),
-                client: None,
-                tools: Vec::new(),
-                error: None,
-            };
-            if source.config.disabled == Some(true) {
-                log.push((true, format!("mcp: {name} · disabled")));
-            } else {
+        let outcomes = futures_util::future::join_all(names.into_iter().map(|name| {
+            let config = sources[&name].config.clone();
+            async move {
+                let mut entry = ServerEntry {
+                    name: name.clone(),
+                    config,
+                    client: None,
+                    tools: Vec::new(),
+                    error: None,
+                };
+                if entry.config.disabled == Some(true) {
+                    return (entry, (true, format!("mcp: {name} · disabled")));
+                }
                 match connect_entry(&mut entry).await {
                     Ok(()) => {
-                        log.push((
-                            true,
-                            format!("mcp: {} · {} tool(s)", name, entry.tools.len()),
-                        ));
-                        tools.extend(entry.tools.iter().cloned());
+                        let msg = format!("mcp: {} · {} tool(s)", name, entry.tools.len());
+                        (entry, (true, msg))
                     }
                     Err(error) => {
+                        let msg = format!("mcp {name}: {error}");
                         entry.error = Some(error.to_string());
-                        log.push((false, format!("mcp {name}: {error}")));
+                        (entry, (false, msg))
                     }
                 }
             }
+        }))
+        .await;
+        for (entry, log_line) in outcomes {
+            if entry.error.is_none() && entry.config.disabled != Some(true) {
+                tools.extend(entry.tools.iter().cloned());
+            }
+            log.push(log_line);
             manager.servers.push(entry);
         }
         (manager, tools, log)

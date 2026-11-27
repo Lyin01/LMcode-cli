@@ -104,6 +104,18 @@ impl Tool for TaskListTool {
         true
     }
 
+    fn concurrent_safe(&self) -> bool {
+        true
+    }
+
+    fn is_state_gated(&self) -> bool {
+        true
+    }
+
+    fn is_available(&self) -> bool {
+        !self.manager.list().is_empty()
+    }
+
     async fn execute(&self, arguments: &Value, _cwd: &Path) -> Result<String, String> {
         let active_only = match arguments.get("active_only") {
             None => true,

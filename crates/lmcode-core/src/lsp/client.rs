@@ -41,16 +41,37 @@ pub struct LspClient {
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     diagnostics: Arc<Mutex<HashMap<String, Vec<LspDiagnostic>>>>,
     open_documents: HashMap<String, u64>,
+    synced_content: HashMap<String, String>,
     root: PathBuf,
     language_id: String,
+}
+
+fn spawn_lsp_command(program: &str, args: &[&str]) -> Command {
+    #[cfg(windows)]
+    {
+        let lower = program.to_ascii_lowercase();
+        let needs_cmd = lower.ends_with(".cmd")
+            || lower.ends_with(".bat")
+            || matches!(
+                lower.as_str(),
+                "typescript-language-server" | "pyright-langserver" | "npx"
+            );
+        if needs_cmd {
+            let mut cmd = Command::new("cmd");
+            cmd.arg("/C").arg(program).args(args);
+            return cmd;
+        }
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    cmd
 }
 
 impl LspClient {
     /// Spawn the server, run the `initialize` handshake, and return a client.
     pub async fn start(command: &[&str], root: &Path, language_id: &str) -> Result<Self, String> {
         let (program, args) = command.split_first().ok_or("empty LSP command")?;
-        let mut child = Command::new(program)
-            .args(args)
+        let mut child = spawn_lsp_command(program, args)
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -58,19 +79,27 @@ impl LspClient {
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| format!("failed to start `{program}`: {error}"))?;
-        let stdin = child.stdin.take().ok_or("LSP server has no stdin")?;
+        let stdin = Arc::new(Mutex::new(
+            child.stdin.take().ok_or("LSP server has no stdin")?,
+        ));
         let stdout = child.stdout.take().ok_or("LSP server has no stdout")?;
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let diagnostics = Arc::new(Mutex::new(HashMap::new()));
-        spawn_reader(stdout, Arc::clone(&pending), Arc::clone(&diagnostics));
+        spawn_reader(
+            stdout,
+            Arc::clone(&stdin),
+            Arc::clone(&pending),
+            Arc::clone(&diagnostics),
+        );
 
         let mut client = Self {
-            stdin: Arc::new(Mutex::new(stdin)),
+            stdin,
             child: Some(child),
             next_id: AtomicU64::new(0),
             pending,
             diagnostics,
             open_documents: HashMap::new(),
+            synced_content: HashMap::new(),
             root: root.to_path_buf(),
             language_id: language_id.to_string(),
         };
@@ -88,11 +117,27 @@ impl LspClient {
         Ok(client)
     }
 
+    /// Whether the underlying language server process is still alive.
+    pub fn is_alive(&mut self) -> bool {
+        let Some(child) = self.child.as_mut() else {
+            return false;
+        };
+        matches!(child.try_wait(), Ok(None))
+    }
+
     /// Open (or refresh) a document so results reflect unsaved state.
+    /// Skips redundant `didChange` notifications when content is unchanged.
     pub async fn did_open(&mut self, path: &Path, content: &str) -> Result<(), String> {
         let uri = path_to_uri(path);
+        if self
+            .synced_content
+            .get(&uri)
+            .is_some_and(|cached| cached == content)
+        {
+            return Ok(());
+        }
         let version = self.open_documents.entry(uri.clone()).or_insert(0);
-        if *version == 0 {
+        let result = if *version == 0 {
             *version = 1;
             self.notify(
                 "textDocument/didOpen",
@@ -117,7 +162,11 @@ impl LspClient {
                 }),
             )
             .await
+        };
+        if result.is_ok() {
+            self.synced_content.insert(uri, content.to_string());
         }
+        result
     }
 
     /// All references to the symbol at a position (0-based).
@@ -252,12 +301,13 @@ impl LspClient {
     }
 }
 
-/// Reader loop: frames messages, resolves pending requests, collects
-/// diagnostics notifications. On EOF every pending request fails
-/// immediately so callers do not wait out the full timeout when the
-/// server exits.
+/// Reader loop: frames messages, resolves pending requests, answers server
+/// requests (`workspace/configuration` → `[]`, others → `null`), and collects
+/// diagnostics notifications. On EOF every pending request fails immediately
+/// so callers do not wait out the full timeout when the server exits.
 fn spawn_reader(
     stdout: tokio::process::ChildStdout,
+    stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     diagnostics: Arc<Mutex<HashMap<String, Vec<LspDiagnostic>>>>,
 ) {
@@ -297,14 +347,41 @@ fn spawn_reader(
             let Ok(message) = serde_json::from_slice::<Value>(&buffer) else {
                 continue;
             };
+            let has_id = message.get("id").is_some();
+            let method = message.get("method").and_then(Value::as_str);
+            if has_id && let Some(method) = method {
+                // Server-to-client JSON-RPC request: answer immediately so
+                // servers like rust-analyzer/pyright never deadlock waiting.
+                let result = if method == "workspace/configuration" {
+                    let count = message
+                        .pointer("/params/items")
+                        .and_then(Value::as_array)
+                        .map(|items| items.len())
+                        .unwrap_or(0);
+                    Value::Array(vec![Value::Null; count])
+                } else {
+                    Value::Null
+                };
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": result,
+                });
+                if let Ok(payload) = serde_json::to_string(&reply) {
+                    let frame = format!("Content-Length: {}\r\n\r\n{payload}", payload.len());
+                    let mut guard = stdin.lock().await;
+                    let _ = guard.write_all(frame.as_bytes()).await;
+                    let _ = guard.flush().await;
+                }
+                continue;
+            }
             if let Some(id) = message.get("id").and_then(Value::as_u64) {
                 if let Some(sender) = pending.lock().await.remove(&id) {
                     let _ = sender.send(message);
                 }
                 continue;
             }
-            if message.get("method").and_then(Value::as_str)
-                == Some("textDocument/publishDiagnostics")
+            if method == Some("textDocument/publishDiagnostics")
                 && let Some(params) = message.get("params")
             {
                 let uri = params

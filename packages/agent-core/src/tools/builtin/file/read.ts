@@ -373,7 +373,10 @@ export class ReadTool implements BuiltinTool<ReadInput> {
     requestedLines: number,
   ): Promise<ExecutableToolResult> {
     const tailCount = Math.abs(lineOffset);
-    const entries: ReadLineEntry[] = [];
+    // O(1) fixed-size ring buffer instead of O(N * tailCount) Array.shift().
+    const ring: Array<ReadLineEntry | undefined> = Array.from({ length: tailCount });
+    let ringHead = 0;
+    let ringCount = 0;
     const flags: LineEndingFlags = { hasCrLf: false, hasLf: false, hasLoneCr: false };
     const rawBuffer: string[] = [];
     let currentLineNo = 0;
@@ -385,13 +388,25 @@ export class ReadTool implements BuiltinTool<ReadInput> {
       currentLineNo += 1;
       updateLineEndingFlags(flags, rawLine);
       rawBuffer.push(rawLine);
-      entries.push({
+      const entry: ReadLineEntry = {
         lineNo: currentLineNo,
         rawContent: stripTrailingLf(rawLine),
-      });
-      if (entries.length > tailCount) {
-        entries.shift();
+      };
+      if (tailCount > 0) {
+        if (ringCount < tailCount) {
+          ring[(ringHead + ringCount) % tailCount] = entry;
+          ringCount += 1;
+        } else {
+          ring[ringHead] = entry;
+          ringHead = (ringHead + 1) % tailCount;
+        }
       }
+    }
+
+    const entries: ReadLineEntry[] = [];
+    for (let i = 0; i < ringCount; i += 1) {
+      const entry = ring[(ringHead + i) % tailCount];
+      if (entry !== undefined) entries.push(entry);
     }
 
     const lineEndingStyle = lineEndingStyleFromFlags(flags);

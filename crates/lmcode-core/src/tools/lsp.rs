@@ -66,14 +66,29 @@ impl Tool for LspTool {
         })
     }
 
+    fn requires_approval(&self) -> bool {
+        false
+    }
+
     fn read_only(&self) -> bool {
         true
+    }
+
+    fn concurrent_safe(&self) -> bool {
+        true
+    }
+
+    fn declared_file_accesses(&self, arguments: &Value) -> Vec<crate::permission::FileAccess> {
+        super::path_access(arguments, "path", crate::permission::FileOperation::Read)
     }
 
     async fn execute(&self, arguments: &Value, cwd: &Path) -> Result<String, String> {
         let path_arg = arguments["path"]
             .as_str()
             .ok_or("missing `path` argument")?;
+        if let Some(message) = crate::permission::sensitive_file_block(path_arg) {
+            return Err(message);
+        }
         let operation = arguments["operation"]
             .as_str()
             .ok_or("missing `operation` argument")?;
@@ -92,7 +107,8 @@ impl Tool for LspTool {
                  .tsx, .js, .jsx, .py, .rs, .go."
             ));
         };
-        let content = std::fs::read_to_string(&path)
+        let content = tokio::fs::read_to_string(&path)
+            .await
             .map_err(|error| format!("Failed to read {path_arg}: {error}"))?;
         let mut client = client.lock().await;
         client

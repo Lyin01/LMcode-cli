@@ -364,10 +364,14 @@ function injectCacheControlOnLastBlock(messages: MessageParam[], messageIndex?: 
   if (message === undefined) return;
   const content = message.content;
   if (!Array.isArray(content) || content.length === 0) return;
-  const lastBlock = content.at(-1) as CacheableBlock | undefined;
-  if (lastBlock === undefined) return;
-  if (CACHEABLE_TYPES.has(lastBlock.type)) {
-    lastBlock.cache_control = CACHE_CONTROL;
+  // Scan backward so a trailing non-cacheable block (e.g. `thinking` or
+  // `redacted_thinking`) does not silently forfeit the cache breakpoint.
+  for (let i = content.length - 1; i >= 0; i -= 1) {
+    const block = content[i] as CacheableBlock | undefined;
+    if (block !== undefined && CACHEABLE_TYPES.has(block.type)) {
+      block.cache_control = CACHE_CONTROL;
+      return;
+    }
   }
 }
 
@@ -475,16 +479,20 @@ function convertMessage(message: Message): MessageParam {
     } else if (part.type === 'image_url') {
       blocks.push(imageUrlPartToAnthropic(part.imageUrl.url) as unknown as ContentBlockParam);
     } else if (part.type === 'think') {
-      // Ignore encrypted signatures/payloads minted by foreign providers (e.g.
-      // OpenAI Responses `encrypted_content`) when replaying onto Anthropic.
-      const foreignEncrypted =
+      // Skip thinking blocks explicitly minted by foreign providers (e.g.
+      // OpenAI Responses `encrypted_content`) when replaying onto Anthropic —
+      // emitting them unsigned causes Anthropic API 400 validation errors.
+      const foreignProvider =
         part.provider !== undefined && part.provider !== 'anthropic';
-      if (part.redacted === true && part.encrypted !== undefined && !foreignEncrypted) {
+      if (foreignProvider) {
+        continue;
+      }
+      if (part.redacted === true && part.encrypted !== undefined) {
         blocks.push({
           type: 'redacted_thinking',
           data: part.encrypted,
         } as unknown as ContentBlockParam);
-      } else if (part.encrypted !== undefined && !foreignEncrypted) {
+      } else if (part.encrypted !== undefined) {
         blocks.push({
           type: 'thinking',
           thinking: part.think,

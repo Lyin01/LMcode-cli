@@ -131,105 +131,108 @@ pub fn build_consolidation_plan(memos: &[MemoryMemo]) -> ConsolidationPlan {
     }
 }
 
-/// Apply a consolidation plan: delete resolved/stale memos and replace each
-/// duplicate group with its merged record (append first, then delete).
+/// Apply a consolidation plan atomically inside one SQLite transaction:
+/// delete resolved/stale memos and replace each live duplicate group with its
+/// merged record.
 pub fn apply_consolidation(
     store: &MemoStore,
     plan: &ConsolidationPlan,
 ) -> Result<ApplyResult, MemoryError> {
-    let mut result = ApplyResult::default();
+    store.run_in_tx(|tx| {
+        let mut result = ApplyResult::default();
 
-    for memo in &plan.resolved {
-        if store.delete(&memo.id)? {
-            result.deleted += 1;
-        } else {
-            result.skipped += 1;
-        }
-    }
-    for memo in &plan.stale {
-        if store.delete(&memo.id)? {
-            result.deleted += 1;
-        } else {
-            result.skipped += 1;
-        }
-    }
-
-    for group in &plan.duplicate_groups {
-        let Some(newest) = group.memos.iter().max_by_key(|memo| memo.recorded_at) else {
-            continue;
-        };
-        // Pre-verify every source memo is still live with the same `recorded_at`
-        // before inserting a replacement, so replayed/stale plans cannot create
-        // phantom duplicate records.
-        let mut all_live = true;
-        for memo in &group.memos {
-            match store.find_by_id(&memo.id)? {
-                Some(live) if live.recorded_at == memo.recorded_at => {}
-                _ => {
-                    all_live = false;
-                    break;
-                }
-            }
-        }
-        if !all_live {
-            result.skipped += group.memos.len();
-            continue;
-        }
-        // Inherit project scope / kind only when every original shares it.
-        let first_project = &group.memos[0].project_dir;
-        let shared_project = group
-            .memos
-            .iter()
-            .all(|memo| memo.project_dir == *first_project);
-        let first_kind = group.memos[0].kind;
-        let shared_kind = group.memos.iter().all(|memo| memo.kind == first_kind);
-        let merged_tags = group.merged.tags.clone().unwrap_or_else(|| {
-            normalize_tags(
-                group
-                    .memos
-                    .iter()
-                    .flat_map(|memo| memo.tags.clone())
-                    .collect::<Vec<_>>(),
-                5,
-            )
-        });
-
-        let mut merged = MemoryMemo::new(
-            group.merged.user_need.clone(),
-            group.merged.approach.clone(),
-            group.merged.outcome.clone(),
-            newest.source_session_id.clone(),
-            if shared_project {
-                first_project.clone()
-            } else {
-                String::new()
-            },
-            if shared_kind {
-                first_kind
-            } else {
-                MemoKind::Task
-            },
-            merged_tags,
-        );
-        merged.source_session_title = newest.source_session_title.clone();
-        merged.what_failed = group.merged.what_failed.clone();
-        merged.what_worked = group.merged.what_worked.clone();
-        merged.extraction_source = "compaction".to_string();
-
-        // Append BEFORE deleting: a failed append leaves the group untouched.
-        store.append(&merged)?;
-        result.created += 1;
-
-        for memo in &group.memos {
-            if store.delete(&memo.id)? {
+        for memo in &plan.resolved {
+            if crate::store::delete_in_tx(tx, &memo.id)? {
                 result.deleted += 1;
             } else {
                 result.skipped += 1;
             }
         }
-    }
+        for memo in &plan.stale {
+            if crate::store::delete_in_tx(tx, &memo.id)? {
+                result.deleted += 1;
+            } else {
+                result.skipped += 1;
+            }
+        }
 
-    Ok(result)
+        for group in &plan.duplicate_groups {
+            let Some(newest) = group.memos.iter().max_by_key(|memo| memo.recorded_at) else {
+                continue;
+            };
+            // Pre-verify every source memo is still live with the same `recorded_at`
+            // before inserting a replacement, so replayed/stale plans cannot create
+            // phantom duplicate records.
+            let mut all_live = true;
+            for memo in &group.memos {
+                match crate::store::find_by_id_in_tx(tx, &memo.id)? {
+                    Some(live) if live.recorded_at == memo.recorded_at => {}
+                    _ => {
+                        all_live = false;
+                        break;
+                    }
+                }
+            }
+            if !all_live {
+                result.skipped += group.memos.len();
+                continue;
+            }
+            // Inherit project scope / kind only when every original shares it.
+            let first_project = &group.memos[0].project_dir;
+            let shared_project = group
+                .memos
+                .iter()
+                .all(|memo| memo.project_dir == *first_project);
+            let first_kind = group.memos[0].kind;
+            let shared_kind = group.memos.iter().all(|memo| memo.kind == first_kind);
+            let merged_tags = group.merged.tags.clone().unwrap_or_else(|| {
+                normalize_tags(
+                    group
+                        .memos
+                        .iter()
+                        .flat_map(|memo| memo.tags.clone())
+                        .collect::<Vec<_>>(),
+                    5,
+                )
+            });
+
+            let mut merged = MemoryMemo::new(
+                group.merged.user_need.clone(),
+                group.merged.approach.clone(),
+                group.merged.outcome.clone(),
+                newest.source_session_id.clone(),
+                if shared_project {
+                    first_project.clone()
+                } else {
+                    String::new()
+                },
+                if shared_kind {
+                    first_kind
+                } else {
+                    MemoKind::Task
+                },
+                merged_tags,
+            );
+            merged.source_session_title = newest.source_session_title.clone();
+            merged.what_failed = group.merged.what_failed.clone();
+            merged.what_worked = group.merged.what_worked.clone();
+            merged.extraction_source = "compaction".to_string();
+
+            // Append BEFORE deleting: a failed append leaves the group untouched.
+            crate::store::append_in_tx(tx, &merged)?;
+            result.created += 1;
+
+            for memo in &group.memos {
+                if crate::store::delete_in_tx(tx, &memo.id)? {
+                    result.deleted += 1;
+                } else {
+                    result.skipped += 1;
+                }
+            }
+        }
+
+        Ok(result)
+    })
 }
 
 fn memo_similarity_keywords(memo: &MemoryMemo) -> Vec<String> {

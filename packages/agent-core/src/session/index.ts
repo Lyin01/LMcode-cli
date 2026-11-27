@@ -588,6 +588,7 @@ export class Session {
         config.subagentHost ?? new SessionSubagentHost(this, id, this.backgroundTaskTimeoutMs()),
       mcp: this.mcp,
       computerUse: this.computerUse,
+      parentPlanMode: parentAgent?.planMode,
       permission: this.permissionOptions(parentAgentId, config.permission),
       log: this.log.createChild({ agentId: id }),
       pluginSessionStarts: type === 'main' ? this.options.pluginSessionStarts : undefined,

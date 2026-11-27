@@ -130,17 +130,53 @@ impl Tool for BashTool {
             }
         }
 
-        let child = shell
+        let mut child = shell
             .spawn()
             .map_err(|error| format!("failed to spawn shell: {error}"))?;
         let pid = child.id();
-        let output =
-            match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output())
-                .await
-            {
-                Ok(Ok(output)) => output,
-                Ok(Err(error)) => return Err(format!("failed to run command: {error}")),
+        // Ensure any future cancellation (Ctrl+C / abort) terminates the entire
+        // spawned process tree rather than stranding child processes.
+        struct ProcessTreeGuard {
+            pid: Option<u32>,
+        }
+        impl ProcessTreeGuard {
+            fn disarm(&mut self) {
+                self.pid = None;
+            }
+        }
+        impl Drop for ProcessTreeGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.pid {
+                    crate::background::kill_process_tree(pid);
+                }
+            }
+        }
+        let mut tree_guard = ProcessTreeGuard { pid };
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let wait_fut = async {
+            let (out_bytes, err_bytes, status) = tokio::join!(
+                read_bounded_stream(stdout, MAX_OUTPUT_BYTES * 4),
+                read_bounded_stream(stderr, MAX_OUTPUT_BYTES * 4),
+                child.wait(),
+            );
+            let status = status?;
+            Ok::<_, std::io::Error>((out_bytes, err_bytes, status))
+        };
+
+        let (out_bytes, err_bytes, status) =
+            match tokio::time::timeout(Duration::from_millis(timeout_ms), wait_fut).await {
+                Ok(Ok(res)) => {
+                    tree_guard.disarm();
+                    res
+                }
+                Ok(Err(error)) => {
+                    tree_guard.disarm();
+                    return Err(format!("failed to run command: {error}"));
+                }
                 Err(_) => {
+                    tree_guard.disarm();
                     if let Some(pid) = pid {
                         let _ = tokio::task::spawn_blocking(move || {
                             crate::background::kill_process_tree(pid);
@@ -152,8 +188,8 @@ impl Tool for BashTool {
             };
 
         let mut combined = String::new();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&out_bytes);
+        let stderr = String::from_utf8_lossy(&err_bytes);
         if !stdout.is_empty() {
             combined.push_str(&stdout);
         }
@@ -163,9 +199,8 @@ impl Tool for BashTool {
             }
             combined.push_str(&stderr);
         }
-        if !output.status.success() {
-            let code = output
-                .status
+        if !status.success() {
+            let code = status
                 .code()
                 .map(|code| code.to_string())
                 .unwrap_or_else(|| "terminated by signal".to_string());
@@ -177,8 +212,62 @@ impl Tool for BashTool {
         if combined.trim().is_empty() {
             combined.push_str("(no output)");
         }
-        Ok(truncate_output(&combined, MAX_OUTPUT_LINES, MAX_OUTPUT_BYTES))
+        Ok(truncate_output(
+            &combined,
+            MAX_OUTPUT_LINES,
+            MAX_OUTPUT_BYTES,
+        ))
     }
+}
+
+/// Drain a child pipe into a bounded head+tail byte buffer while still draining
+/// EOF so noisy commands cannot stall on a full pipe or cause OOM.
+async fn read_bounded_stream<R>(stream: Option<R>, max_bytes: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let Some(mut reader) = stream else {
+        return Vec::new();
+    };
+    let head_cap = max_bytes / 2;
+    let tail_cap = max_bytes - head_cap;
+    let mut head: Vec<u8> = Vec::new();
+    let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
+    let mut overflowed = false;
+    let mut skipped: usize = 0;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let mut slice = &chunk[..n];
+                if !overflowed && head.len() < head_cap {
+                    let take = (head_cap - head.len()).min(slice.len());
+                    head.extend_from_slice(&slice[..take]);
+                    slice = &slice[take..];
+                }
+                if !slice.is_empty() {
+                    if !overflowed && head.len() >= head_cap {
+                        overflowed = true;
+                    }
+                    for &byte in slice {
+                        if tail.len() == tail_cap {
+                            tail.pop_front();
+                            skipped += 1;
+                        }
+                        tail.push_back(byte);
+                    }
+                }
+            }
+        }
+    }
+    if skipped > 0 {
+        let notice = format!("\n... ({skipped} bytes omitted during streaming) ...\n");
+        head.extend_from_slice(notice.as_bytes());
+    }
+    head.extend(tail);
+    head
 }
 
 #[cfg(unix)]

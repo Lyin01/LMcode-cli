@@ -26,13 +26,63 @@ fn bold_style() -> Style {
     Style::default().add_modifier(Modifier::BOLD)
 }
 
+/// Sanitize raw text before terminal rendering: expand tabs to 4 spaces,
+/// strip ANSI CSI/OSC escape sequences, and drop control characters (except `\n`).
+pub fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                // CSI: ESC [ ... <final byte 0x40..=0x7E>
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: ESC ] ... (BEL or ST)
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Single-char escape
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        match ch {
+            '\t' => out.push_str("    "),
+            '\r' => {}
+            '\n' => out.push('\n'),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Render markdown text into styled lines wrapped to `width` columns.
 pub fn render_markdown(text: &str, width: usize) -> Vec<Line<'static>> {
+    let sanitized = sanitize_terminal_text(text);
     let width = width.max(1);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut in_code_block = false;
 
-    for raw_line in text.split('\n') {
+    for raw_line in sanitized.split('\n') {
         let trimmed = raw_line.trim_start();
         if trimmed.starts_with("```") {
             in_code_block = !in_code_block;

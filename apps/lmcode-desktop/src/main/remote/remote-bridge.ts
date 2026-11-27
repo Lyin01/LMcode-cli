@@ -107,6 +107,45 @@ const SUBAGENT_DROPPED_EVENT_TYPES: ReadonlySet<Event['type']> = new Set([
   'warning',
 ])
 
+const MAX_REMOTE_INLINE_MEDIA_CHARS = 64 * 1024
+
+/**
+ * Strip oversized inline base64 media payloads from history returned to mobile
+ * remote clients so screenshot-heavy desktop sessions never exceed the WebSocket
+ * frame limit or OOM mobile browsers.
+ */
+function sanitizeRemoteHistory(raw: unknown): unknown {
+  if (!Array.isArray(raw)) return raw
+  return raw.map((item) => {
+    if (!isRecord(item) || !Array.isArray(item['content'])) return item
+    let changed = false
+    const nextContent = item['content'].map((part) => {
+      if (!isRecord(part)) return part
+      const imageUrl = isRecord(part['imageUrl']) ? part['imageUrl']['url'] : undefined
+      const videoUrl = isRecord(part['videoUrl']) ? part['videoUrl']['url'] : undefined
+      const audioUrl = isRecord(part['audioUrl']) ? part['audioUrl']['url'] : undefined
+      const inlineUrl =
+        typeof imageUrl === 'string'
+          ? imageUrl
+          : typeof videoUrl === 'string'
+            ? videoUrl
+            : typeof audioUrl === 'string'
+              ? audioUrl
+              : undefined
+      if (
+        inlineUrl !== undefined &&
+        inlineUrl.startsWith('data:') &&
+        inlineUrl.length > MAX_REMOTE_INLINE_MEDIA_CHARS
+      ) {
+        changed = true
+        return { type: 'text', text: '[媒体附件已在移动端历史记录中省略]' }
+      }
+      return part
+    })
+    return changed ? { ...item, content: nextContent } : item
+  })
+}
+
 function isNonMainTranscriptEvent(event: Event): boolean {
   return (
     event.agentId !== undefined &&
@@ -335,9 +374,12 @@ export class RemoteBridge implements InteractionSurface {
       case 'sessions.close':
         await this.closeSession(requireString(params, 'id', method))
         return undefined as RemoteMethodResult<M>
-      case 'sessions.history':
-        return (await (await this.ensureSession(requireString(params, 'id', method))).getContext())
-          .history as RemoteMethodResult<M>
+      case 'sessions.history': {
+        const rawHistory = (
+          await (await this.ensureSession(requireString(params, 'id', method))).getContext()
+        ).history
+        return sanitizeRemoteHistory(rawHistory) as RemoteMethodResult<M>
+      }
       case 'sessions.status':
         return (await this.ensureSession(requireString(params, 'id', method))).getStatus() as RemoteMethodResult<M>
 

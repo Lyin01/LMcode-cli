@@ -50,7 +50,7 @@ impl OpenAiChatProvider {
                 .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
             api_key: config.api_key,
             headers: config.headers,
-            client: reqwest::Client::new(),
+            client: super::build_http_client(),
         })
     }
 }
@@ -149,10 +149,13 @@ pub(crate) fn build_parts_stream(
                         for event in state.parser.push(&tail) {
                             handle_sse_data(&mut state, &event.data);
                         }
-                        if let Some(item) = state.pending.pop_front() {
-                            state.finished = true;
-                            return Some((item, state));
-                        }
+                    }
+                    if let Some(event) = state.parser.finish() {
+                        handle_sse_data(&mut state, &event.data);
+                    }
+                    state.finished = true;
+                    if let Some(item) = state.pending.pop_front() {
+                        return Some((item, state));
                     }
                     // Stream ended without [DONE]; the state is dropped here.
                     return None;
@@ -206,6 +209,7 @@ fn handle_sse_data(state: &mut StreamState, data: &str) {
             cache_read_tokens: usage
                 .prompt_tokens_details
                 .and_then(|details| details.cached_tokens),
+            cache_creation_tokens: None,
         });
     }
 
@@ -314,6 +318,7 @@ pub(crate) fn build_request_body(
         "model": model,
         "messages": messages,
         "stream": true,
+        "stream_options": { "include_usage": true },
     });
     if !tools.is_empty() {
         body["tools"] = Value::Array(

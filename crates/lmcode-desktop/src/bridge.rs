@@ -352,6 +352,48 @@ impl TurnUi for DesktopUi {
     }
 }
 
+/// Thread-safe provider wrapper so model switching updates the goal grader and
+/// subagent runner without rebuilding every tool.
+struct SwappableProvider(Arc<std::sync::RwLock<Arc<dyn lmcode_llm::provider::ChatProvider>>>);
+
+impl SwappableProvider {
+    fn new(provider: Arc<dyn lmcode_llm::provider::ChatProvider>) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(provider)))
+    }
+
+    fn swap(&self, provider: Arc<dyn lmcode_llm::provider::ChatProvider>) {
+        if let Ok(mut guard) = self.0.write() {
+            *guard = provider;
+        }
+    }
+}
+
+#[async_trait]
+impl lmcode_llm::provider::ChatProvider for SwappableProvider {
+    fn name(&self) -> &str {
+        "dynamic"
+    }
+
+    fn model_name(&self) -> &str {
+        "dynamic"
+    }
+
+    async fn generate(
+        &self,
+        system_prompt: &str,
+        tools: &[lmcode_llm::tool::Tool],
+        history: &[lmcode_llm::message::Message],
+        options: lmcode_llm::provider::GenerateOptions,
+    ) -> Result<lmcode_llm::provider::StreamedMessage, lmcode_llm::LlmError> {
+        let inner = self
+            .0
+            .read()
+            .map(|guard| Arc::clone(&*guard))
+            .map_err(|_| lmcode_llm::LlmError::Stream("provider lock poisoned".to_string()))?;
+        inner.generate(system_prompt, tools, history, options).await
+    }
+}
+
 /// Assemble the agent and run the command loop until the app closes.
 ///
 /// NOTE: the tool assembly mirrors the CLI entry point; extracting a shared
@@ -362,6 +404,7 @@ pub struct StartupContext {
     pub status: Arc<Mutex<Option<StatusPayload>>>,
     pub subagents: lmcode_core::subagent::SubagentLog,
     pub inbox: InboxLog,
+    pub cron: lmcode_core::tools::cron::CronHandle,
     pub events_tx: tokio::sync::broadcast::Sender<String>,
     pub cancel: Arc<tokio::sync::Notify>,
 }
@@ -377,6 +420,7 @@ pub async fn start_agent(
         status,
         subagents,
         inbox,
+        cron: cron_handle,
         events_tx,
         cancel,
     } = startup;
@@ -515,6 +559,9 @@ pub async fn start_agent(
                 .join("current.json"),
         )));
     let evidence_snapshot = Arc::new(Mutex::new(String::new()));
+    let shared_provider = Arc::new(SwappableProvider::new(Arc::clone(&provider)));
+    let shared_provider_dyn: Arc<dyn lmcode_llm::provider::ChatProvider> =
+        Arc::clone(&shared_provider) as Arc<dyn lmcode_llm::provider::ChatProvider>;
     tools.push(Arc::new(lmcode_core::tools::goal::CreateGoalTool::new(
         Arc::clone(&goal_handle),
     )));
@@ -528,7 +575,7 @@ pub async fn start_agent(
         lmcode_core::tools::goal::UpdateGoalTool::with_grader(
             Arc::clone(&goal_handle),
             lmcode_core::tools::goal::GoalGrader {
-                provider: Arc::clone(&provider),
+                provider: Arc::clone(&shared_provider_dyn),
                 evidence: Arc::clone(&evidence_snapshot),
             },
         ),
@@ -536,9 +583,6 @@ pub async fn start_agent(
     tools.push(Arc::new(lmcode_core::tools::goal::WriteGoalNoteTool::new(
         Arc::clone(&goal_handle),
     )));
-    let cron_handle: lmcode_core::tools::cron::CronHandle = Arc::new(Mutex::new(
-        lmcode_core::cron::CronStore::with_dir(lmcode_core::config::lmcode_home().join("cron")),
-    ));
     tools.push(Arc::new(lmcode_core::tools::cron::CronCreateTool::new(
         Arc::clone(&cron_handle),
     )));
@@ -550,20 +594,23 @@ pub async fn start_agent(
     )));
     tools.push(Arc::new(lmcode_core::tools::web::FetchUrlTool::new()));
     let lsp_registry = Arc::new(lmcode_core::lsp::LspRegistry::default());
-    tools.push(Arc::new(lmcode_core::tools::lsp::LspTool::new(
-        lsp_registry,
-    )));
+    tools.push(Arc::new(lmcode_core::tools::lsp::LspTool::new(Arc::clone(
+        &lsp_registry,
+    ))));
     let permission_handle: lmcode_core::agent::PermissionHandle = Arc::new(std::sync::RwLock::new(
         lmcode_core::agent::PermissionRuntime::default(),
     ));
     let subagent_runner = Arc::new(
         lmcode_core::subagent::SubagentRunner::new(
-            Arc::clone(&provider),
+            Arc::clone(&shared_provider_dyn),
             tools.clone(),
             cwd.clone(),
         )
         .with_log(subagents)
-        .with_permissions(Arc::clone(&permission_handle), Some(Arc::clone(&plan_handle))),
+        .with_permissions(
+            Arc::clone(&permission_handle),
+            Some(Arc::clone(&plan_handle)),
+        ),
     );
     tools.push(Arc::new(lmcode_core::tools::collaboration::AgentTool::new(
         Arc::clone(&subagent_runner),
@@ -683,6 +730,7 @@ pub async fn start_agent(
             },
             AgentCommand::SwitchModel(alias) => match switch_model(&alias) {
                 Ok(switch) => {
+                    shared_provider.swap(Arc::clone(&switch.provider));
                     agent.set_provider(switch.provider);
                     agent.set_compaction_limits(
                         switch.max_context_size.unwrap_or(0),
@@ -709,16 +757,11 @@ pub async fn start_agent(
                 }
             },
             AgentCommand::CronTick => {
-                // Re-read from disk so tasks created through the IPC surface
-                // are picked up immediately.
-                let mut store = lmcode_core::cron::CronStore::with_dir(
-                    lmcode_core::config::lmcode_home().join("cron"),
-                );
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|duration| duration.as_millis() as u64)
                     .unwrap_or(0);
-                let fires = store.due_fires(now_ms);
+                let fires = agent.cron_handle().lock().await.due_fires(now_ms);
                 if !fires.is_empty() {
                     for fire in &fires {
                         agent.queue_injection(lmcode_core::cron::render_cron_fire_xml(fire));
@@ -746,6 +789,7 @@ pub async fn start_agent(
         }
     }
     agent.extract_memories_on_exit().await;
+    lsp_registry.stop_all().await;
     Ok(())
 }
 

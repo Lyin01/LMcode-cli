@@ -261,6 +261,14 @@ export async function generate(
   if (pendingPart !== null) {
     flushPart(message, pendingPart, toolCallIndexMap);
   }
+  // Stamp origin provider on encrypted reasoning parts so cross-provider
+  // switches (e.g. OpenAI Responses -> Anthropic) can safely skip foreign
+  // encrypted payloads without emitting unsigned thinking blocks.
+  for (const part of message.content) {
+    if (part.type === 'think' && part.encrypted !== undefined && part.provider === undefined) {
+      part.provider = provider.name;
+    }
+  }
   const hasMeaningfulContent = message.content.some(
     (part) => part.type !== 'text' || part.text.length > 0,
   );

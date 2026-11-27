@@ -66,8 +66,9 @@ import {
   setGitFileStaged,
 } from '../git-review.js'
 import {
-  createGitWorktree,
+  createGitWorktreeWithMeta,
   listGitWorktrees,
+  removeGitWorktree,
   resolveGitWorktree,
 } from '../git-worktree.js'
 import { createMainEventBatcher } from './main-event-batcher.js'
@@ -725,18 +726,40 @@ export function registerAllHandlers(
     }
   }, sessionIdArgsSchema)
 
+  // Bounded LRU for in-memory session history snapshots so browsing many
+  // long transcripts does not retain unbounded raw message payloads in RAM.
+  const HISTORY_CACHE_MAX_ENTRIES = 5
+  const historyCacheOrder: string[] = []
+  const rememberCachedHistory = (sessionId: string): void => {
+    const existingIdx = historyCacheOrder.indexOf(sessionId)
+    if (existingIdx >= 0) historyCacheOrder.splice(existingIdx, 1)
+    historyCacheOrder.push(sessionId)
+    while (historyCacheOrder.length > HISTORY_CACHE_MAX_ENTRIES) {
+      const oldestId = historyCacheOrder.shift()
+      if (oldestId === undefined) break
+      const oldestEntry = activeSessions.get(oldestId)
+      if (oldestEntry !== undefined) oldestEntry.historyCache = undefined
+    }
+  }
+
   // Return the persisted conversation history so the UI can re-render a session's
   // messages after a restart or when switching back to it.
   secureInvoke('lmcode:getSessionHistory', async (_event, sessionId: string): Promise<unknown> => {
     const entry = await ensureActiveSession(sessionId)
-    if (entry.historyCache !== undefined) return entry.historyCache
+    if (entry.historyCache !== undefined) {
+      rememberCachedHistory(sessionId)
+      return entry.historyCache
+    }
     if (entry.historyRequest !== undefined) return entry.historyRequest
     const revision = entry.historyRevision
     const request: Promise<unknown> = entry.session
       .getContext()
       .then((ctx) => {
         // Only cache while nothing else touched the session meanwhile.
-        if (entry.historyRevision === revision) entry.historyCache = ctx.history
+        if (entry.historyRevision === revision) {
+          entry.historyCache = ctx.history
+          rememberCachedHistory(sessionId)
+        }
         return ctx.history
       })
       .finally(() => {
@@ -1181,12 +1204,24 @@ export function registerAllHandlers(
       sessionId: string,
       branchName: string,
     ): Promise<{ readonly worktree: GitWorktreeInfo; readonly session: SessionSummary }> => {
-      const worktree = await createGitWorktree(
-        await getSessionWorkDir(sessionId),
+      const sourceWorkDir = await getSessionWorkDir(sessionId)
+      const { worktree, createdBranch } = await createGitWorktreeWithMeta(
+        sourceWorkDir,
         harness.homeDir,
         branchName,
       )
-      return { worktree, session: await forkSessionIntoWorktree(sessionId, worktree) }
+      try {
+        return { worktree, session: await forkSessionIntoWorktree(sessionId, worktree) }
+      } catch (error) {
+        // Roll back the newly created worktree (and branch if we created it) so
+        // a failed session fork does not strand orphan git worktrees on disk.
+        await removeGitWorktree(
+          sourceWorkDir,
+          worktree.path,
+          createdBranch ? worktree.branch : undefined,
+        )
+        throw error
+      }
     },
     worktreeHandoffArgsSchema,
   )
@@ -1706,25 +1741,41 @@ export function registerAllHandlers(
   }
 }
 
-/** 定位 VSCode 主程序。Windows 上 code 命令是 .cmd，无法安全地 shell-less spawn，直接找 Code.exe。 */
+/** 定位 VSCode 主程序。Windows 上 code 命令是 .cmd，无法安全地 shell-less spawn，直接找 Code.exe；macOS / Linux 查找应用束与 PATH 中的 code 可执行文件。 */
 function resolveVscodeExecutable(): string | null {
   const candidates: string[] = []
   const override = process.env['LMCODE_VSCODE_PATH']
   if (override !== undefined && override.trim().length > 0) candidates.push(override.trim())
-  const localAppData = process.env['LOCALAPPDATA']
-  if (localAppData !== undefined && localAppData.length > 0) {
-    candidates.push(join(localAppData, 'Programs', 'Microsoft VS Code', 'Code.exe'))
-    candidates.push(join(localAppData, 'Programs', 'VSCodium', 'VSCodium.exe'))
-  }
-  for (const programFiles of [process.env['ProgramFiles'], process.env['ProgramFiles(x86)']]) {
-    if (programFiles !== undefined && programFiles.length > 0) {
-      candidates.push(join(programFiles, 'Microsoft VS Code', 'Code.exe'))
+
+  if (process.platform === 'win32') {
+    const localAppData = process.env['LOCALAPPDATA']
+    if (localAppData !== undefined && localAppData.length > 0) {
+      candidates.push(join(localAppData, 'Programs', 'Microsoft VS Code', 'Code.exe'))
+      candidates.push(join(localAppData, 'Programs', 'VSCodium', 'VSCodium.exe'))
+    }
+    for (const programFiles of [process.env['ProgramFiles'], process.env['ProgramFiles(x86)']]) {
+      if (programFiles !== undefined && programFiles.length > 0) {
+        candidates.push(join(programFiles, 'Microsoft VS Code', 'Code.exe'))
+      }
+    }
+    if (typeof process.env['USERPROFILE'] === 'string') {
+      // scoop / 自定义安装位置兜底
+      candidates.push(join(process.env['USERPROFILE'], 'scoop', 'apps', 'vscode', 'current', 'Code.exe'))
+    }
+  } else {
+    if (process.platform === 'darwin') {
+      candidates.push('/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code')
+      candidates.push('/Applications/VSCodium.app/Contents/Resources/app/bin/codium')
+    }
+    const pathEnv = process.env['PATH'] ?? ''
+    for (const dir of pathEnv.split(':')) {
+      const trimmed = dir.trim()
+      if (trimmed.length === 0) continue
+      candidates.push(join(trimmed, 'code'))
+      candidates.push(join(trimmed, 'codium'))
     }
   }
-  if (process.platform === 'win32' && typeof process.env['USERPROFILE'] === 'string') {
-    // scoop / 自定义安装位置兜底
-    candidates.push(join(process.env['USERPROFILE'], 'scoop', 'apps', 'vscode', 'current', 'Code.exe'))
-  }
+
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate
   }

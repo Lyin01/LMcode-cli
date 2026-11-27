@@ -96,7 +96,7 @@ impl VertexProvider {
             api_key,
             credentials: credentials.map(PathBuf::from),
             headers: config.headers,
-            client: reqwest::Client::new(),
+            client: super::build_http_client(),
             token: AsyncMutex::new(None),
         })
     }

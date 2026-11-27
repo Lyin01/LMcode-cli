@@ -6,10 +6,14 @@
 //! zero heavy dependencies and it degrades to pure rule scoring whenever the
 //! endpoint is unavailable. A local ONNX engine is a later-batch option.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::memo::MemoryMemo;
+
+const EMBEDDING_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Text embedded for a memo (mirrors `buildEmbeddingText`).
 pub fn build_embedding_text(memo: &MemoryMemo) -> String {
@@ -46,8 +50,12 @@ impl OpenAiEmbeddingEngine {
     pub const DEFAULT_MODEL: &'static str = "text-embedding-3-small";
 
     pub fn new(base_url: Option<String>, api_key: Option<String>, model: Option<String>) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(EMBEDDING_HTTP_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            client: reqwest::Client::new(),
+            client,
             base_url: base_url.filter(|url| !url.trim().is_empty()),
             api_key: api_key.filter(|key| !key.trim().is_empty()),
             model: model.unwrap_or_else(|| Self::DEFAULT_MODEL.to_string()),
@@ -117,7 +125,7 @@ impl EmbeddingEngine for OpenAiEmbeddingEngine {
 #[cfg(feature = "local-embeddings")]
 pub struct LocalEmbeddingEngine {
     model: String,
-    state: std::sync::Mutex<LocalState>,
+    state: std::sync::Arc<std::sync::Mutex<LocalState>>,
 }
 
 #[cfg(feature = "local-embeddings")]
@@ -135,7 +143,7 @@ impl LocalEmbeddingEngine {
     pub fn new() -> Self {
         Self {
             model: Self::MODEL.to_string(),
-            state: std::sync::Mutex::new(LocalState::Uninitialized),
+            state: std::sync::Arc::new(std::sync::Mutex::new(LocalState::Uninitialized)),
         }
     }
 }
@@ -162,25 +170,33 @@ impl EmbeddingEngine for LocalEmbeddingEngine {
     }
 
     async fn embed(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
-        let mut state = self.state.lock().ok()?;
-        if matches!(*state, LocalState::Failed) {
-            return None;
-        }
-        if matches!(*state, LocalState::Uninitialized) {
-            let options = fastembed::TextInitOptions::new(fastembed::EmbeddingModel::BGESmallZHV15)
-                .with_show_download_progress(false);
-            match fastembed::TextEmbedding::try_new(options) {
-                Ok(model) => *state = LocalState::Ready(Box::new(model)),
-                Err(_) => {
-                    *state = LocalState::Failed;
-                    return None;
+        let state_arc = std::sync::Arc::clone(&self.state);
+        let texts_owned = texts.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut state = state_arc.lock().ok()?;
+            if matches!(*state, LocalState::Failed) {
+                return None;
+            }
+            if matches!(*state, LocalState::Uninitialized) {
+                let options =
+                    fastembed::TextInitOptions::new(fastembed::EmbeddingModel::BGESmallZHV15)
+                        .with_show_download_progress(false);
+                match fastembed::TextEmbedding::try_new(options) {
+                    Ok(model) => *state = LocalState::Ready(Box::new(model)),
+                    Err(_) => {
+                        *state = LocalState::Failed;
+                        return None;
+                    }
                 }
             }
-        }
-        let LocalState::Ready(model) = &mut *state else {
-            return None;
-        };
-        model.embed(texts, None).ok()
+            let LocalState::Ready(model) = &mut *state else {
+                return None;
+            };
+            model.embed(&texts_owned, None).ok()
+        })
+        .await
+        .ok()
+        .flatten()
     }
 }
 

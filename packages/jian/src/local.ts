@@ -1,5 +1,6 @@
 import type { ChildProcess } from 'node:child_process';
 import { spawn } from 'node:child_process';
+import type { Dirent } from 'node:fs';
 import {
   appendFile,
   lstat,
@@ -357,10 +358,10 @@ export class LocalJian implements Jian {
     yield* this._globWalk(resolved, patternParts, caseSensitive);
   }
 
-  // Directory entries are probed with lstat: symbolic links are yielded
-  // when a terminal pattern matches them, but are never treated as
-  // directories to recurse into. This prevents both symlink cycles and an
-  // in-tree directory link enumerating files outside the glob root.
+  // Directory entries use `withFileTypes: true` so ordinary files avoid a
+  // redundant per-entry `lstat()` syscall. Symbolic links are yielded when a
+  // terminal pattern matches them, but are never recursed into as directories,
+  // preventing symlink cycles and out-of-root escapes.
   private async *_globWalk(
     basePath: string,
     patternParts: string[],
@@ -373,91 +374,77 @@ export class LocalJian implements Jian {
     const [currentPattern, ...remainingParts] = patternParts;
 
     if (currentPattern === '**') {
-      // `**` matches zero or more directory components.
-      //
-      // There are exactly two cases to handle:
-      //   (a) `**` matches zero directories → continue at basePath with the
-      //       remaining pattern parts (or yield basePath itself when `**`
-      //       is the final segment).
-      //   (b) `**` matches one or more directories → recurse into each
-      //       subdirectory, keeping `**` (i.e. the full patternParts) at
-      //       the front. The "zero directories" case is then re-evaluated
-      //       at the subdirectory level by that recursive call.
-      //
-      // We must NOT additionally recurse with `remainingParts` on
-      // subdirectories — that would double-count every match at depth ≥ 1
-      // because case (a) inside the child recursion already yields those
-      // results.
-      if (remainingParts.length > 0) {
-        yield* this._globWalk(basePath, remainingParts, caseSensitive);
-      } else {
-        // Pattern ends with `**`: yield basePath itself (zero-dir match).
-        yield basePath;
-      }
-
-      let entries: string[];
+      let dirents;
       try {
-        entries = await readdir(basePath);
+        dirents = await readdir(basePath, { withFileTypes: true });
       } catch {
         return;
       }
 
-      for (const entry of entries) {
-        // Skip heavy VCS/dependency trees during `**` traversal unless the
-        // remaining pattern explicitly targets them.
+      if (remainingParts.length > 0) {
+        // Evaluate zero-directory match against the already-read dirents to
+        // avoid reading every directory twice during `**` traversal.
+        yield* this._globWalkFromDirents(basePath, dirents, remainingParts, caseSensitive);
+      } else {
+        yield basePath;
+      }
+
+      for (const dirent of dirents) {
+        const entry = dirent.name;
+        // Skip heavy VCS/build/dependency trees during `**` traversal unless
+        // the remaining pattern explicitly targets them.
         if (
-          (entry === '.git' || entry === 'node_modules') &&
+          (entry === '.git' ||
+            entry === 'node_modules' ||
+            entry === 'target' ||
+            entry === 'dist' ||
+            entry === '.turbo' ||
+            entry === '.next' ||
+            entry === '.venv' ||
+            entry === '__pycache__') &&
           !remainingParts.some((p) => p === entry || p.includes(entry))
         ) {
           continue;
         }
-        // Use join to avoid "//entry" when basePath is a filesystem root.
         const fullPath = join(basePath, entry);
-        let entryStat;
-        try {
-          entryStat = await lstat(fullPath);
-        } catch {
-          continue;
-        }
-        if (entryStat.isDirectory() && !entryStat.isSymbolicLink()) {
+        if (dirent.isDirectory() && !dirent.isSymbolicLink()) {
           yield* this._globWalk(fullPath, patternParts, caseSensitive);
         } else if (remainingParts.length === 0) {
-          // Pattern ends with `**`: non-directory entries match too
-          // (since `**` matches "anything").
           yield fullPath;
         }
       }
     } else {
-      const regex = globPatternToRegex(currentPattern ?? '', caseSensitive);
-
-      let entries: string[];
+      let dirents;
       try {
-        entries = await readdir(basePath);
+        dirents = await readdir(basePath, { withFileTypes: true });
       } catch {
         return;
       }
+      yield* this._globWalkFromDirents(basePath, dirents, patternParts, caseSensitive);
+    }
+  }
 
-      for (const entry of entries) {
-        if (!regex.test(entry)) {
-          continue;
-        }
-
-        // Use join to avoid "//entry" when basePath is a filesystem root.
-        const fullPath = join(basePath, entry);
-
-        if (remainingParts.length === 0) {
-          yield fullPath;
-        } else {
-          let entryStat;
-          try {
-            entryStat = await lstat(fullPath);
-          } catch {
-            continue;
-          }
-          if (entryStat.isDirectory() && !entryStat.isSymbolicLink()) {
-            yield* this._globWalk(fullPath, remainingParts, caseSensitive);
-          }
-        }
+  private async *_globWalkFromDirents(
+    basePath: string,
+    dirents: readonly Dirent[],
+    patternParts: string[],
+    caseSensitive: boolean,
+  ): AsyncGenerator<string> {
+    if (patternParts.length === 0) return;
+    const [currentPattern, ...remainingParts] = patternParts;
+    if (currentPattern === '**') {
+      yield* this._globWalk(basePath, patternParts, caseSensitive);
+      return;
+    }
+    const regex = globPatternToRegex(currentPattern ?? '', caseSensitive);
+    for (const dirent of dirents) {
+      const entry = dirent.name;
+      if (!regex.test(entry)) continue;
+      const fullPath = join(basePath, entry);
+      if (remainingParts.length === 0) {
+        yield fullPath;
+      } else if (dirent.isDirectory() && !dirent.isSymbolicLink()) {
+        yield* this._globWalk(fullPath, remainingParts, caseSensitive);
       }
     }
   }

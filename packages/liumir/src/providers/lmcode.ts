@@ -523,7 +523,11 @@ export class LmcodeChatProvider implements ChatProvider {
   }
 
   withMaxCompletionTokens(maxCompletionTokens: number): LmcodeChatProvider {
-    return this._withGenerationKwargs({ max_completion_tokens: maxCompletionTokens });
+    const current =
+      this._generationKwargs.max_completion_tokens ?? this._generationKwargs.max_tokens;
+    const clamped =
+      current !== undefined ? Math.min(maxCompletionTokens, current) : maxCompletionTokens;
+    return this._withGenerationKwargs({ max_completion_tokens: clamped });
   }
 
   withExtraBody(extraBody: ExtraBody): LmcodeChatProvider {

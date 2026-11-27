@@ -246,7 +246,8 @@ function computeKeywordSimilarity(
   memo: MemoryMemoSummary,
   query: string,
 ): number {
-  const memoText = `${memo.userNeed} ${memo.approach} ${memo.whatFailed} ${memo.whatWorked}`;
+  const tagsText = memo.tags !== undefined && memo.tags.length > 0 ? ` ${memo.tags.join(' ')}` : '';
+  const memoText = `${memo.userNeed} ${memo.approach} ${memo.whatFailed} ${memo.whatWorked}${tagsText}`;
   const memoWords = extractKeywords(memoText);
   const queryWords = extractKeywords(query);
 

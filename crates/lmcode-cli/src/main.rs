@@ -325,8 +325,13 @@ async fn main() -> anyhow::Result<()> {
             CliCommand::StreamJson {
                 resume,
                 model,
+                permission_mode,
+                system_prompt,
                 append_system_prompt,
                 append_system_prompt_file,
+                allowed_tools,
+                disallowed_tools,
+                max_context_tokens,
                 skills_dirs,
                 ..
             } => {
@@ -349,7 +354,12 @@ async fn main() -> anyhow::Result<()> {
                 stream_json::run_stream_json(stream_json::StreamJsonCommand {
                     resume,
                     model,
+                    system_prompt,
                     append_system_prompt,
+                    permission_mode,
+                    allowed_tools,
+                    disallowed_tools,
+                    max_context_tokens,
                     skills_dirs,
                 })
                 .await?;
@@ -541,7 +551,10 @@ async fn main() -> anyhow::Result<()> {
             tools.clone(),
             cwd.clone(),
         )
-        .with_permissions(Arc::clone(&permission_handle), Some(Arc::clone(&plan_handle))),
+        .with_permissions(
+            Arc::clone(&permission_handle),
+            Some(Arc::clone(&plan_handle)),
+        ),
     );
     tools.push(Arc::new(lmcode_core::tools::collaboration::AgentTool::new(
         Arc::clone(&subagent_runner),
@@ -641,9 +654,14 @@ async fn main() -> anyhow::Result<()> {
         agent.attach_memo_store(store);
     }
 
-    // `--plan`: start the session in plan mode (plan file created eagerly).
+    // `--plan`: start the session in plan mode (plan file created eagerly
+    // under `<lmcode_home>/plans/<id>.md` to match EnterPlanModeTool).
     if cli.plan {
-        match plan_handle.lock().await.enter(&cwd, true) {
+        match plan_handle
+            .lock()
+            .await
+            .enter(&lmcode_core::config::lmcode_home(), true)
+        {
             Ok(path) => ui.info(&format!("plan mode active — plan file: {}", path.display())),
             Err(error) => ui.error(&format!("failed to enter plan mode: {error}")),
         }
@@ -678,6 +696,7 @@ async fn main() -> anyhow::Result<()> {
             }
         };
         agent.extract_memories_on_exit().await;
+        lsp_registry.stop_all().await;
         return turn_result;
     }
 
@@ -685,7 +704,10 @@ async fn main() -> anyhow::Result<()> {
     if cli.tui {
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             let session_id = agent.session_id().map(str::to_string);
-            return lmcode_tui::run(agent, display_name.clone(), session_id, mcp_manager).await;
+            let tui_result =
+                lmcode_tui::run(agent, display_name.clone(), session_id, mcp_manager).await;
+            lsp_registry.stop_all().await;
+            return tui_result;
         }
         ui.error("--tui requires an interactive terminal; falling back to the plain REPL");
     }
@@ -754,5 +776,6 @@ async fn main() -> anyhow::Result<()> {
     }
 
     agent.extract_memories_on_exit().await;
+    lsp_registry.stop_all().await;
     Ok(())
 }

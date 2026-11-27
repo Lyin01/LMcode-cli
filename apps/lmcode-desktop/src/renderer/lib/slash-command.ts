@@ -18,6 +18,31 @@ export type ParsedDesktopSlashCommand =
   | { readonly kind: 'help' }
   | { readonly kind: 'error'; readonly message: string }
 
+export interface ParsedSkillSlashCommand {
+  readonly name: string
+  readonly args?: string
+}
+
+/**
+ * Resolve `/skill-name [args]` against loaded session skills. Returns `null`
+ * if the input is not a slash invocation or does not match any known skill.
+ */
+export function parseSkillSlashCommand(
+  input: string,
+  skills: readonly { readonly name: string }[],
+): ParsedSkillSlashCommand | null {
+  if (skills.length === 0) return null
+  const trimmed = input.trim()
+  if (!trimmed.startsWith('/')) return null
+  const match = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(trimmed)
+  if (!match) return null
+  const requested = match[1]!.toLowerCase()
+  const matched = skills.find((skill) => skill.name.toLowerCase() === requested)
+  if (matched === undefined) return null
+  const args = match[2]?.trim()
+  return args && args.length > 0 ? { name: matched.name, args } : { name: matched.name }
+}
+
 export function parseDesktopSlashCommand(input: string): ParsedDesktopSlashCommand | null {
   const trimmed = input.trim()
   if (!trimmed.startsWith('/')) return null
@@ -25,7 +50,12 @@ export function parseDesktopSlashCommand(input: string): ParsedDesktopSlashComma
   const match = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(trimmed)
   if (!match) return { kind: 'error', message: '请输入完整的斜杠命令。' }
 
-  const name = match[1]?.toLowerCase()
+  const rawName = match[1] ?? ''
+  // POSIX file paths (e.g. `/etc/hosts`, `/usr/local/bin/node`) contain a
+  // second slash — treat them as normal prompt text instead of a slash command.
+  if (rawName.includes('/')) return null
+
+  const name = rawName.toLowerCase()
   const args = match[2]?.trim() ?? ''
   switch (name) {
     case 'goal':

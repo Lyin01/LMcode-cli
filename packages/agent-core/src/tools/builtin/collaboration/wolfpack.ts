@@ -129,72 +129,84 @@ export class WolfPackTool implements BuiltinTool<WolfPackToolInput> {
 
     const profileName = args.subagent_type ?? 'coder';
     const template = args.prompt_template;
+    const maxConcurrency = Math.min(5, args.items.length);
 
-    // Spawn and await each subagent in one per-item pipeline so an early
-    // rejection on `handle.completion` while other items are still spawning
-    // can never become an unhandled promise rejection.
-    const itemPromises = args.items.map(
-      async (
-        item,
-      ): Promise<{ item: string; result: string; success: boolean; agentId?: string }> => {
-        let handle: SubagentHandle;
-        try {
-          ctx.signal.throwIfAborted();
-          // Replacer function (not a string replacement) so `$&`, `$1`, `$'`
-          // etc. inside an item stay literal instead of being interpreted as
-          // replacement patterns.
-          const prompt = template.replace(/\{\{item\}\}/g, () => item);
-          handle = await this.subagentHost.spawn(profileName, {
-            parentToolCallId: ctx.toolCallId,
-            prompt,
-            description: `${args.description}: ${item}`,
-            runInBackground: false,
-            signal: ctx.signal,
-          });
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          return { item, result: `Spawn failed: ${msg}`, success: false };
-        }
+    // Run items through a bounded concurrency pool so large WolfPack batches
+    // avoid 20x simultaneous startup / HTTP 429 storms, while preserving exact
+    // output order and ensuring every spawned handle's completion is awaited.
+    const aggregateItems: Array<WolfPackAggregateItem | undefined> = Array.from(
+      { length: args.items.length },
+      () => undefined,
+    );
+    let nextIndex = 0;
 
-        try {
-          const completion = await handle.completion;
-          return {
-            item,
-            result: completion.result,
-            success: true,
-            agentId: handle.agentId,
-          };
-        } catch (error) {
-          const message = isAbortError(error)
-            ? 'The subagent was stopped before it finished.'
-            : error instanceof Error
-              ? error.message
-              : String(error);
-          return { item, result: message, success: false, agentId: handle.agentId };
-        }
-      },
+    const runOne = async (index: number): Promise<void> => {
+      const item = args.items[index]!;
+      let handle: SubagentHandle;
+      try {
+        ctx.signal.throwIfAborted();
+        const prompt = template.replace(/\{\{item\}\}/g, () => item);
+        handle = await this.subagentHost.spawn(profileName, {
+          parentToolCallId: ctx.toolCallId,
+          prompt,
+          description: `${args.description}: ${item}`,
+          runInBackground: false,
+          signal: ctx.signal,
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        aggregateItems[index] = { item, result: `Spawn failed: ${msg}`, success: false };
+        return;
+      }
+
+      try {
+        const completion = await handle.completion;
+        aggregateItems[index] = {
+          item,
+          result: completion.result,
+          success: true,
+          agentId: handle.agentId,
+        };
+      } catch (error) {
+        const message = isAbortError(error)
+          ? 'The subagent was stopped before it finished.'
+          : error instanceof Error
+            ? error.message
+            : String(error);
+        aggregateItems[index] = {
+          item,
+          result: message,
+          success: false,
+          agentId: handle.agentId,
+        };
+      }
+    };
+
+    const workers = Array.from({ length: maxConcurrency }, async () => {
+      while (nextIndex < args.items.length) {
+        const current = nextIndex;
+        nextIndex += 1;
+        await runOne(current);
+      }
+    });
+    await Promise.all(workers);
+
+    const finalizedItems: WolfPackAggregateItem[] = aggregateItems.map(
+      (entry, index) =>
+        entry ?? {
+          item: args.items[index]!,
+          result: 'Completion failed: worker did not produce a result',
+          success: false,
+        },
     );
 
-    const completions = await Promise.allSettled(itemPromises);
-
-    const aggregateItems = completions.map((settled, index): WolfPackAggregateItem => {
-      if (settled.status === 'fulfilled') return settled.value;
-      const message =
-        settled.reason instanceof Error ? settled.reason.message : String(settled.reason);
-      return {
-        item: args.items[index]!,
-        result: `Completion failed: ${message}`,
-        success: false,
-      };
-    });
-
-    const successCount = aggregateItems.filter((item) => item.success).length;
-    const failureCount = aggregateItems.length - successCount;
-    const summary = `Success: ${successCount}, Failed: ${failureCount}, Total: ${aggregateItems.length}`;
+    const successCount = finalizedItems.filter((item) => item.success).length;
+    const failureCount = finalizedItems.length - successCount;
+    const summary = `Success: ${successCount}, Failed: ${failureCount}, Total: ${finalizedItems.length}`;
     const manifestLines = ['## Agent manifest'];
     const detailSections: string[] = [];
 
-    for (const [index, aggregateItem] of aggregateItems.entries()) {
+    for (const [index, aggregateItem] of finalizedItems.entries()) {
       const status = aggregateItem.success ? 'OK' : 'FAILED';
       const agentId = aggregateItem.agentId ?? 'not-started';
       const itemLabel = truncateItemLabel(aggregateItem.item);

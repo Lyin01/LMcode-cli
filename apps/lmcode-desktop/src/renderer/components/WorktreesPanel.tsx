@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Check,
@@ -10,6 +10,8 @@ import {
   X,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { createLatestRequestGate } from '@/lib/latest-request'
+import { activateModalPanel } from '@/lib/modal-panel-controller'
 import { useSessionStore } from '@/stores/session-store'
 import type { GitWorktreeInfo } from '../../shared/worktree-types'
 import { isImeConfirmKey } from '@/lib/ime'
@@ -91,33 +93,45 @@ export function WorktreesPanel({ open, onClose }: WorktreesPanelProps) {
   const [creating, setCreating] = useState(false)
   const [openingPath, setOpeningPath] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const refreshGateRef = useRef(createLatestRequestGate())
+  const panelRef = useRef<HTMLElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
 
   const refresh = useCallback(async () => {
-    if (!sessionId) return
+    const gate = refreshGateRef.current
+    const ticket = gate.begin()
+    if (!sessionId) {
+      setWorktrees([])
+      setError(null)
+      setLoading(false)
+      return
+    }
     setLoading(true)
     setError(null)
     try {
-      setWorktrees(await window.lmcodeAPI.listGitWorktrees(sessionId))
+      const next = await window.lmcodeAPI.listGitWorktrees(sessionId)
+      if (!gate.isCurrent(ticket)) return
+      setWorktrees(next)
     } catch (reason) {
+      if (!gate.isCurrent(ticket)) return
       setWorktrees([])
       setError(errorMessage(reason))
     } finally {
-      setLoading(false)
+      if (gate.isCurrent(ticket)) setLoading(false)
     }
   }, [sessionId])
 
   useEffect(() => {
-    if (open) void refresh()
+    if (!open) return
+    setBranchName(defaultBranchName())
+    void refresh()
   }, [open, refresh])
 
   useEffect(() => {
-    if (!open) return
-    const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') onClose()
-    }
-    document.addEventListener('keydown', handleKeyDown)
-    return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [open, onClose])
+    if (!open || !panelRef.current) return
+    return activateModalPanel(panelRef.current, { onClose: () => onCloseRef.current() })
+  }, [open])
 
   const createAndHandoff = async (): Promise<void> => {
     if (!sessionId || !branchName.trim() || isStreaming) return
@@ -154,7 +168,14 @@ export function WorktreesPanel({ open, onClose }: WorktreesPanelProps) {
   return (
     <div className="fixed inset-x-0 top-0 bottom-[var(--lm-global-usage-height)] z-40 flex">
       <div className="absolute inset-0 bg-[rgba(20,20,19,0.18)]" onClick={onClose} />
-      <aside className="relative z-10 ml-auto flex h-full w-[440px] flex-col border-l border-[var(--lm-border)] bg-[var(--lm-bg-base)] shadow-[var(--lm-shadow-drawer)]">
+      <aside
+        ref={panelRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Git 工作树"
+        className="relative z-10 ml-auto flex h-full w-[440px] flex-col border-l border-[var(--lm-border)] bg-[var(--lm-bg-base)] shadow-[var(--lm-shadow-drawer)]"
+      >
         <header className="flex items-center gap-2 border-b border-[var(--lm-border)] px-4 py-3.5">
           <GitFork size={16} className="text-[var(--lm-accent-text)]" />
           <div className="min-w-0 flex-1">

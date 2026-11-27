@@ -132,18 +132,23 @@ export class RemoteClient {
     })
   }
 
-  respondApproval(requestId: string, response: ApprovalResponse): void {
-    this.send({ type: 'approval', requestId, response })
+  respondApproval(requestId: string, response: ApprovalResponse): boolean {
+    return this.send({ type: 'approval', requestId, response })
   }
 
-  respondQuestion(requestId: string, result: QuestionResult): void {
-    this.send({ type: 'question', requestId, result })
+  respondQuestion(requestId: string, result: QuestionResult): boolean {
+    return this.send({ type: 'question', requestId, result })
   }
 
-  private send(message: RemoteClientMessage): void {
+  private send(message: RemoteClientMessage): boolean {
     const socket = this.socket
-    if (socket === null || socket.readyState !== WebSocket.OPEN) return
-    socket.send(JSON.stringify(message))
+    if (socket === null || socket.readyState !== WebSocket.OPEN) return false
+    try {
+      socket.send(JSON.stringify(message))
+      return true
+    } catch {
+      return false
+    }
   }
 
   private handleRawMessage(raw: string): void {

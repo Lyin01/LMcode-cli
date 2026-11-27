@@ -16,6 +16,27 @@ import { cn } from '@/lib/utils'
 import type { ConversationFindRequest } from '@/lib/menu-command'
 import { isImeConfirmKey } from '@/lib/ime'
 
+import type { Message } from '@/types'
+
+const ZERO_SPACERS = { top: 0, bottom: 0 } as const
+const messageCharWeightCache = new WeakMap<Message, number>()
+
+function getMessageCharWeight(message: Message): number {
+  const cached = messageCharWeightCache.get(message)
+  if (cached !== undefined) return cached
+  let total = message.content.length
+  if (message.thinking !== undefined) total += message.thinking.length
+  const calls = message.toolCalls
+  if (calls !== undefined) {
+    for (const call of calls) {
+      total += call.args.length
+      if (call.result !== undefined) total += call.result.length
+    }
+  }
+  messageCharWeightCache.set(message, total)
+  return total
+}
+
 /**
  * Distance from the bottom (px) within which the view follows new content
  * again. Kept tiny: while streaming, a larger threshold would drag the reader
@@ -372,15 +393,7 @@ export function MessageList({ findRequest }: MessageListProps) {
   const transcriptChars = useMemo(() => {
     let total = 0
     for (const message of messages) {
-      total += message.content.length
-      if (message.thinking !== undefined) total += message.thinking.length
-      const calls = message.toolCalls
-      if (calls !== undefined) {
-        for (const call of calls) {
-          total += call.args.length
-          if (call.result !== undefined) total += call.result.length
-        }
-      }
+      total += getMessageCharWeight(message)
       if (total >= MESSAGE_LIST_HEAVY_CONTENT_CHARS) return total
     }
     return total
@@ -396,36 +409,33 @@ export function MessageList({ findRequest }: MessageListProps) {
   const visibleMessages = listWindow.virtualize
     ? messages.slice(listWindow.start, listWindow.end)
     : messages
-  const spacers = useMemo(
-    () =>
-      listWindow.virtualize
-        ? {
-            top: sumMessageHeights(
-              0,
-              listWindow.start,
-              messages.length,
-              getRowHeight,
-              estimateRef.current,
-            ),
-            bottom: sumMessageHeights(
-              listWindow.end,
-              messages.length,
-              messages.length,
-              getRowHeight,
-              estimateRef.current,
-            ),
-          }
-        : { top: 0, bottom: 0 },
+  const spacers = useMemo(() => {
+    if (!listWindow.virtualize) return ZERO_SPACERS
+    return {
+      top: sumMessageHeights(
+        0,
+        listWindow.start,
+        messages.length,
+        getRowHeight,
+        estimateRef.current,
+      ),
+      bottom: sumMessageHeights(
+        listWindow.end,
+        messages.length,
+        messages.length,
+        getRowHeight,
+        estimateRef.current,
+      ),
+    }
     // rowHeightsVersion: spacer heights change when a row was measured.
-    [
-      listWindow.virtualize,
-      listWindow.start,
-      listWindow.end,
-      messages,
-      getRowHeight,
-      rowHeightsVersion,
-    ],
-  )
+  }, [
+    listWindow.virtualize,
+    listWindow.start,
+    listWindow.end,
+    messages.length,
+    getRowHeight,
+    rowHeightsVersion,
+  ])
   const topSpacer = spacers.top
   const bottomSpacer = spacers.bottom
 
@@ -437,17 +447,18 @@ export function MessageList({ findRequest }: MessageListProps) {
     if (el === null) return
     if (stickToBottomRef.current) {
       el.scrollTop = el.scrollHeight
-    } else {
-      const anchor = anchorRef.current
-      if (anchor !== null) {
-        const node = messageRefs.current.get(anchor.id)
-        if (node !== undefined) {
-          const containerTop = el.getBoundingClientRect().top
-          const contentOffset =
-            el.scrollTop + (node.getBoundingClientRect().top - containerTop)
-          const delta = contentOffset - anchor.contentOffset
-          if (delta !== 0) el.scrollTop = Math.max(0, el.scrollTop + delta)
-        }
+      anchorRef.current = null
+      return
+    }
+    const anchor = anchorRef.current
+    if (anchor !== null) {
+      const node = messageRefs.current.get(anchor.id)
+      if (node !== undefined) {
+        const containerTop = el.getBoundingClientRect().top
+        const contentOffset =
+          el.scrollTop + (node.getBoundingClientRect().top - containerTop)
+        const delta = contentOffset - anchor.contentOffset
+        if (delta !== 0) el.scrollTop = Math.max(0, el.scrollTop + delta)
       }
     }
     anchorRef.current = captureScrollAnchor(el, messageRefs.current)

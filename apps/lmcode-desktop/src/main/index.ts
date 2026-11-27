@@ -6,10 +6,11 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  screen,
   shell,
   Tray,
 } from 'electron'
-import type { IpcMainEvent } from 'electron'
+import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron'
 import { mkdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -35,6 +36,11 @@ import {
 } from './security.js'
 import { resolveDesktopRuntimeEnvironment } from './runtime-environment.js'
 import { verifyWindowsUpdateCodeSignature } from './update-signature.js'
+import {
+  loadPersistedWindowState,
+  savePersistedWindowState,
+} from './window-state.js'
+import type { DesktopUpdateState } from '../shared/update-types.js'
 import {
   DEFAULT_DESKTOP_MENU_STATE,
   isDesktopMenuState,
@@ -276,43 +282,109 @@ function dispatchMenuCommand(command: DesktopMenuCommand): void {
 // overwrite each other's attribute.
 const updateChecks = new UpdateCheckCoordinator(() => autoUpdater.checkForUpdates())
 let updaterWired = false
+let updateIpcRegistered = false
+let updateState: DesktopUpdateState = { phase: 'idle' }
+let downloadInFlight = false
+let lastRendererCrashAt = 0
+
+function setWindowProgressSafe(value: number): void {
+  if (mainWindow === null || mainWindow.isDestroyed()) return
+  try {
+    mainWindow.setProgressBar(value)
+  } catch {
+    // Window teardown can race the destroyed check.
+  }
+}
+
+function pushUpdateState(next: DesktopUpdateState): void {
+  updateState = next
+  if (mainWindow === null || mainWindow.isDestroyed()) return
+  try {
+    mainWindow.webContents.send('lmcode:updateStateChanged', next)
+  } catch {
+    // Renderer teardown can race the destroyed check.
+  }
+}
+
+function verifyTrustedUpdateIpc(event: IpcMainInvokeEvent): void {
+  const targetWindow = mainWindow
+  if (
+    targetWindow === null ||
+    trustedRendererUrl === null ||
+    !isTrustedIpcSender(event, targetWindow.webContents, trustedRendererUrl)
+  ) {
+    throw new Error('Untrusted IPC sender')
+  }
+}
+
+function registerUpdateIpcHandlers(): void {
+  if (updateIpcRegistered) return
+  updateIpcRegistered = true
+
+  ipcMain.handle('lmcode:getUpdateState', (event): DesktopUpdateState => {
+    verifyTrustedUpdateIpc(event)
+    return updateState
+  })
+
+  ipcMain.handle('lmcode:downloadUpdate', async (event): Promise<void> => {
+    verifyTrustedUpdateIpc(event)
+    if (!app.isPackaged || downloadInFlight || updateState.phase === 'ready') return
+    downloadInFlight = true
+    pushUpdateState({
+      phase: 'downloading',
+      version: updateState.version,
+      percent: 0,
+    })
+    try {
+      await autoUpdater.downloadUpdate()
+    } catch (error) {
+      downloadInFlight = false
+      setWindowProgressSafe(-1)
+      pushUpdateState({
+        phase: 'error',
+        version: updateState.version,
+        error: error instanceof Error ? error.message : String(error),
+        manual: true,
+      })
+    }
+  })
+
+  ipcMain.handle('lmcode:installUpdate', (event): void => {
+    verifyTrustedUpdateIpc(event)
+    if (!app.isPackaged || updateState.phase !== 'ready') return
+    isQuitting = true
+    autoUpdater.quitAndInstall()
+  })
+}
 
 /**
- * Register electron-updater event handlers once. The feed (GitHub Releases of the
- * dedicated `lmcode-desktop` repo) is baked into app-update.yml from the publish
- * config, so `pnpm run release` uploads installer + latest.yml and this checks /
- * downloads / installs against it.
+ * Register electron-updater event handlers once. Updates surface via
+ * non-blocking IPC state (`lmcode:updateStateChanged`) into the in-app footer
+ * pill so streaming work is never interrupted by modal OS popups.
  */
 function setupAutoUpdater(): void {
   if (updaterWired) return
   updaterWired = true
 
-  autoUpdater.autoDownload = false // ask the user before pulling the package
+  autoUpdater.autoDownload = false // user triggers download from the non-blocking pill
   autoUpdater.autoInstallOnAppQuit = true
   if (process.platform === 'win32') {
     const windowsUpdater = autoUpdater as NsisUpdater
     windowsUpdater.verifyUpdateCodeSignature = verifyWindowsUpdateCodeSignature
   }
 
-  autoUpdater.on('update-available', async (info) => {
-    const { response } = await messageBox({
-      type: 'info',
-      title: '检测更新',
-      message: `发现新版本 v${info.version}`,
-      detail: '是否现在下载？下载完成后可一键重启安装。',
-      buttons: ['下载更新', '稍后'],
-      defaultId: 0,
-      cancelId: 1,
+  autoUpdater.on('update-available', (info) => {
+    pushUpdateState({
+      phase: 'available',
+      version: info.version,
+      manual: updateChecks.isManual,
     })
-    if (response === 0) {
-      autoUpdater.downloadUpdate().catch((e) => {
-        void messageBox({ type: 'error', title: '检测更新', message: '下载更新失败', detail: String(e), buttons: ['确定'] })
-      })
-    }
   })
 
   autoUpdater.on('update-not-available', () => {
-    if (updateChecks.isManual) {
+    const manual = updateChecks.isManual
+    pushUpdateState({ phase: 'up-to-date', version: app.getVersion(), manual })
+    if (manual) {
       void messageBox({
         type: 'info',
         title: '检测更新',
@@ -324,37 +396,33 @@ function setupAutoUpdater(): void {
   })
 
   autoUpdater.on('download-progress', (p) => {
-    mainWindow?.setProgressBar(Math.min(Math.max(p.percent / 100, 0), 1))
+    const percent = Math.min(Math.max(p.percent, 0), 100)
+    setWindowProgressSafe(percent / 100)
+    pushUpdateState({
+      phase: 'downloading',
+      version: updateState.version,
+      percent,
+    })
   })
 
-  autoUpdater.on('update-downloaded', async (info) => {
-    mainWindow?.setProgressBar(-1)
-    const { response } = await messageBox({
-      type: 'info',
-      title: '更新就绪',
-      message: `v${info.version} 已下载完成`,
-      detail: '立即重启并安装更新？',
-      buttons: ['立即重启安装', '稍后'],
-      defaultId: 0,
-      cancelId: 1,
+  autoUpdater.on('update-downloaded', (info) => {
+    downloadInFlight = false
+    setWindowProgressSafe(-1)
+    pushUpdateState({
+      phase: 'ready',
+      version: info.version,
     })
-    if (response === 0) {
-      isQuitting = true
-      autoUpdater.quitAndInstall()
-    }
   })
 
   autoUpdater.on('error', (err) => {
-    mainWindow?.setProgressBar(-1)
-    if (updateChecks.isManual) {
-      void messageBox({
-        type: 'error',
-        title: '检测更新',
-        message: '检查更新失败',
-        detail: `${err?.message ?? err}\n\n（可能是发布仓库暂无版本，或网络问题）`,
-        buttons: ['确定'],
-      })
-    }
+    downloadInFlight = false
+    setWindowProgressSafe(-1)
+    pushUpdateState({
+      phase: 'error',
+      version: updateState.version,
+      error: err?.message ?? String(err),
+      manual: updateChecks.isManual,
+    })
   })
 }
 
@@ -458,9 +526,17 @@ function unregisterMenuStateListener(): void {
 // ── Window ─────────────────────────────────────────────────────────────
 
 function createWindow(): () => Promise<void> {
+  const savedWindowState = loadPersistedWindowState(
+    runtimeEnvironment.userDataDir,
+    screen.getAllDisplays().map((display) => display.workArea),
+  )
+
   mainWindow = new BrowserWindow({
-    width: 1400,
-    height: 900,
+    width: savedWindowState.width,
+    height: savedWindowState.height,
+    ...(savedWindowState.x !== undefined && savedWindowState.y !== undefined
+      ? { x: savedWindowState.x, y: savedWindowState.y }
+      : {}),
     minWidth: 1000,
     minHeight: 700,
     show: false,
@@ -481,6 +557,33 @@ function createWindow(): () => Promise<void> {
       backgroundThrottling: false,
     },
   })
+
+  let persistBoundsTimer: NodeJS.Timeout | null = null
+  const persistCurrentWindowState = (): void => {
+    const win = mainWindow
+    if (win === null || win.isDestroyed() || win.isMinimized()) return
+    const isMaximized = win.isMaximized()
+    const bounds = isMaximized ? win.getNormalBounds() : win.getBounds()
+    savePersistedWindowState(runtimeEnvironment.userDataDir, {
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+      isMaximized,
+    })
+  }
+  const schedulePersistWindowState = (): void => {
+    if (persistBoundsTimer !== null) clearTimeout(persistBoundsTimer)
+    persistBoundsTimer = setTimeout(() => {
+      persistBoundsTimer = null
+      persistCurrentWindowState()
+    }, 300)
+    persistBoundsTimer.unref()
+  }
+  mainWindow.on('resize', schedulePersistWindowState)
+  mainWindow.on('move', schedulePersistWindowState)
+  mainWindow.on('maximize', schedulePersistWindowState)
+  mainWindow.on('unmaximize', schedulePersistWindowState)
 
   const rendererFile = join(__dirname, '../renderer/index.html')
   const rendererUrl = runtimeEnvironment.rendererUrl ?? pathToFileURL(rendererFile).href
@@ -552,14 +655,59 @@ function createWindow(): () => Promise<void> {
     }
   }
 
+  // Crash resilience: auto-reload once on unexpected renderer crash; if it
+  // crashes again within 60s, stop auto-looping and let the user choose.
+  windowToLoad.webContents.on('render-process-gone', (_event, details) => {
+    if (isQuitting || details.reason === 'clean-exit') return
+    log.error('desktop renderer process gone', {
+      reason: details.reason,
+      exitCode: details.exitCode,
+    })
+    const now = Date.now()
+    if (now - lastRendererCrashAt > 60_000) {
+      lastRendererCrashAt = now
+      void loadRenderer()
+      return
+    }
+    void messageBox({
+      type: 'error',
+      title: '界面进程异常退出',
+      message: `LMCODE 渲染进程意外退出（${details.reason}）`,
+      detail: '后台会话状态已保留。是否重新加载界面？',
+      buttons: ['重新加载', '退出应用'],
+      defaultId: 0,
+      cancelId: 1,
+    }).then(({ response }) => {
+      if (response === 0) {
+        lastRendererCrashAt = Date.now()
+        void loadRenderer()
+      } else {
+        isQuitting = true
+        app.quit()
+      }
+    })
+  })
+
+  windowToLoad.on('unresponsive', () => {
+    log.warn('desktop window became unresponsive')
+  })
+
   // Show window when ready to avoid visual flash
   mainWindow.on('ready-to-show', () => {
+    if (savedWindowState.isMaximized) {
+      mainWindow?.maximize()
+    }
     mainWindow?.show()
   })
 
   // Close to tray instead of quitting (unless isQuitting flag is set).
   // Without a tray icon there is nothing to restore from, so allow the close.
   mainWindow.on('close', (event) => {
+    if (persistBoundsTimer !== null) {
+      clearTimeout(persistBoundsTimer)
+      persistBoundsTimer = null
+    }
+    persistCurrentWindowState()
     if (!isQuitting && tray !== null) {
       event.preventDefault()
       mainWindow?.hide()
@@ -567,6 +715,10 @@ function createWindow(): () => Promise<void> {
   })
 
   mainWindow.on('closed', () => {
+    if (persistBoundsTimer !== null) {
+      clearTimeout(persistBoundsTimer)
+      persistBoundsTimer = null
+    }
     mainWindow = null
   })
   return loadRenderer
@@ -781,6 +933,7 @@ if (!gotSingleInstanceLock) {
 
   void app.whenReady().then(async () => {
     registerMenuStateListener()
+    registerUpdateIpcHandlers()
     installApplicationMenu()
     const loadRenderer = createWindow()
     const initialization = initHarness()

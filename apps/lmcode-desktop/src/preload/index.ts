@@ -32,6 +32,7 @@ import type {
 import type { GitDiscardScope, GitHunkActionInput } from '../shared/git-types.js'
 import type { ProviderUsageSnapshot } from '../shared/provider-usage-types.js'
 import type { RemoteState } from '../shared/remote-types.js'
+import type { DesktopUpdateState } from '../shared/update-types.js'
 
 // Custom API exposed as window.lmcodeAPI
 const lmcodeAPI = {
@@ -282,9 +283,26 @@ const lmcodeAPI = {
     }
   },
 
-  // ── Version ─────────────────────────────────────────────────────
+  // ── Version & Auto-update ───────────────────────────────────────
 
   getVersion: () => ipcRenderer.invoke('lmcode:getVersion'),
+
+  getUpdateState: (): Promise<DesktopUpdateState> =>
+    ipcRenderer.invoke('lmcode:getUpdateState'),
+
+  downloadUpdate: (): Promise<void> =>
+    ipcRenderer.invoke('lmcode:downloadUpdate'),
+
+  installUpdate: (): Promise<void> =>
+    ipcRenderer.invoke('lmcode:installUpdate'),
+
+  onUpdateStateChanged: (callback: (state: DesktopUpdateState) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: DesktopUpdateState) => callback(state)
+    ipcRenderer.on('lmcode:updateStateChanged', handler)
+    return () => {
+      ipcRenderer.removeListener('lmcode:updateStateChanged', handler)
+    }
+  },
 
   // ── Misc ────────────────────────────────────────────────────────
 

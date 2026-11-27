@@ -83,7 +83,13 @@ function appendChunk(chunks: readonly TerminalChunk[], next: TerminalChunk): Ter
     let keptLength = 0
     for (let i = head.segments.length - 1; i >= 0; i--) {
       const segment = head.segments[i]!
-      if (keptLength + segment.text.length >= TERMINAL_OUTPUT_LIMIT_CHARS) break
+      const remaining = TERMINAL_OUTPUT_LIMIT_CHARS - keptLength
+      if (remaining <= 0) break
+      if (segment.text.length > remaining) {
+        kept.unshift({ ...segment, text: segment.text.slice(-remaining) })
+        keptLength = TERMINAL_OUTPUT_LIMIT_CHARS
+        break
+      }
       kept.unshift(segment)
       keptLength += segment.text.length
     }

@@ -28,6 +28,44 @@ export interface ScoreResult {
  */
 export type TaskKind = 'fake' | 'real';
 
+/** A single scripted response or injectable HTTP error for offline fake-provider evals. */
+export type FakeProviderStep =
+  | {
+      readonly kind: 'response';
+      readonly text?: string;
+      readonly thinking?: string;
+      readonly toolCalls?: readonly {
+        readonly id: string;
+        readonly name: string;
+        readonly arguments: Record<string, unknown> | string;
+      }[];
+      readonly finishReason?: 'stop' | 'tool_calls';
+    }
+  | {
+      readonly kind: 'error';
+      readonly status: number;
+      readonly message: string;
+      readonly retryAfterSeconds?: number;
+      readonly retryAfterMs?: number;
+    };
+
+/** Wire-level chat completions request captured by the offline fake provider. */
+export interface CapturedChatRequest {
+  readonly index: number;
+  readonly headers: Readonly<Record<string, string | string[] | undefined>>;
+  readonly model?: string;
+  readonly promptCacheKey?: string;
+  readonly messages: readonly Record<string, unknown>[];
+  readonly tools: readonly Record<string, unknown>[];
+  readonly rawBody: Record<string, unknown>;
+}
+
+/** Optional runtime evidence passed to task scorers (offline scripted evals). */
+export interface ScoreContext {
+  readonly requests?: readonly CapturedChatRequest[];
+  readonly telemetry?: RunTelemetry;
+}
+
 export interface Task {
   /** Stable identifier, used for filtering on the CLI (e.g. `pnpm eval <id>`). */
   readonly id: string;
@@ -45,6 +83,12 @@ export interface Task {
   setup(workdir: string): Promise<void>;
   /** The instruction handed to the agent verbatim. */
   readonly prompt: string;
+  /** Optional active-tool allowlist override (defaults to the standard eval toolset). */
+  readonly activeTools?: readonly string[];
+  /** Override whether SpecCritic runs after the turn (defaults to true for real tasks, false for fake). */
+  readonly enableSpecCritic?: boolean;
+  /** Optional deterministic step script for offline `fake` tasks. */
+  readonly fakeScript?: readonly FakeProviderStep[];
   /**
    * Optional hard ceiling on the whole prompt-to-idle window (ms), including
    * spec-critic / self-healing continuations and any goal-drive follow-up
@@ -52,11 +96,10 @@ export interface Task {
    */
   readonly turnTimeoutMs?: number;
   /**
-   * Inspect the post-run `workdir` and decide pass/fail. Must not depend on the
-   * agent transcript — only on observable disk state — so the verdict is
-   * reproducible and model-independent.
+   * Inspect the post-run `workdir` (and optional offline capture context) and
+   * decide pass/fail.
    */
-  score(workdir: string): Promise<ScoreResult>;
+  score(workdir: string, context?: ScoreContext): Promise<ScoreResult>;
 }
 
 /** Token usage rolled up for a single run (subset of the SDK's TokenUsage). */

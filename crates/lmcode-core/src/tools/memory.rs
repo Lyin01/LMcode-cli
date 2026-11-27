@@ -91,6 +91,10 @@ impl Tool for MemoryLookupTool {
         true
     }
 
+    fn concurrent_safe(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, arguments: &serde_json::Value, _cwd: &Path) -> Result<String, String> {
         let query = arguments["query"]
             .as_str()
@@ -499,6 +503,11 @@ impl Tool for MemoryConsolidateApplyTool {
         tokio::task::spawn_blocking(move || -> Result<String, String> {
             let result = lmcode_memory::apply_consolidation(&store, &plan)
                 .map_err(|error| error.to_string())?;
+            if let Some(home_dir) = store.path().parent().and_then(|parent| parent.parent()) {
+                let mut tracker = lmcode_memory::DreamTracker::load(home_dir);
+                tracker.record_dream();
+                let _ = tracker.save();
+            }
             let skipped = if result.skipped > 0 {
                 format!(" ({} skipped: already gone)", result.skipped)
             } else {

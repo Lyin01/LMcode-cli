@@ -47,6 +47,7 @@ export function ModelProvidersPanel() {
   const updateConfig = useConfigStore((s) => s.updateConfig)
   const removeProvider = useConfigStore((s) => s.removeProvider)
   const [view, setView] = useState<View>({ kind: 'list' })
+  const [listError, setListError] = useState<string | null>(null)
   const togglingIds = useRef(new Set<string>())
 
   const providers = useMemo(() => {
@@ -90,6 +91,11 @@ export function ModelProvidersPanel() {
       <p className="text-[11px] text-[var(--lm-text-muted)]">
         管理自定义模型供应商，配置后可在聊天时选择使用。
       </p>
+      {listError && (
+        <p role="alert" className="rounded-lg border border-[var(--lm-error)]/30 bg-[var(--lm-error)]/8 px-2.5 py-1.5 text-[11px] text-[var(--lm-error)]">
+          {listError}
+        </p>
+      )}
       {providers.length === 0 && (
         <div className="rounded-lg border border-dashed border-[var(--lm-border-strong)] px-3 py-6 text-center text-[12px] text-[var(--lm-text-muted)]">
           还没有配置供应商
@@ -130,9 +136,14 @@ export function ModelProvidersPanel() {
               onClick={() => {
                 if (togglingIds.current.has(id)) return
                 togglingIds.current.add(id)
-                void updateConfig({ providers: { [id]: { enabled: !enabled } } }).finally(() => {
-                  togglingIds.current.delete(id)
-                })
+                setListError(null)
+                void updateConfig({ providers: { [id]: { enabled: !enabled } } })
+                  .catch((err: unknown) => {
+                    setListError(err instanceof Error ? err.message : '切换供应商状态失败')
+                  })
+                  .finally(() => {
+                    togglingIds.current.delete(id)
+                  })
               }}
               className={cn(
                 'shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors',
@@ -240,7 +251,15 @@ function ProviderEditor({ providerId, provider, onBack, onSaved, onDeleted }: Pr
       deleteTimer.current = window.setTimeout(() => setConfirmDelete(false), 3000)
       return
     }
-    if (providerId !== null) await onDeleted(providerId)
+    if (providerId !== null) {
+      setError('')
+      try {
+        await onDeleted(providerId)
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '删除供应商失败')
+        setConfirmDelete(false)
+      }
+    }
   }
 
   return (
@@ -378,6 +397,13 @@ function ProviderModels({ providerId }: { providerId: string }) {
   const [editingId, setEditingId] = useState<string | null>(null)
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [error, setError] = useState('')
+  const deleteTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (deleteTimerRef.current !== null) window.clearTimeout(deleteTimerRef.current)
+    }
+  }, [])
 
   const models = useMemo(() => {
     return Object.entries(config?.models ?? {})
@@ -430,11 +456,22 @@ function ProviderModels({ providerId }: { providerId: string }) {
   const handleDelete = async (modelId: string) => {
     if (confirmDeleteId !== modelId) {
       setConfirmDeleteId(modelId)
-      setTimeout(() => setConfirmDeleteId(null), 3000)
+      if (deleteTimerRef.current !== null) window.clearTimeout(deleteTimerRef.current)
+      deleteTimerRef.current = window.setTimeout(() => setConfirmDeleteId(null), 3000)
       return
     }
-    await removeModel(modelId)
-    setConfirmDeleteId(null)
+    if (deleteTimerRef.current !== null) {
+      window.clearTimeout(deleteTimerRef.current)
+      deleteTimerRef.current = null
+    }
+    setError('')
+    try {
+      await removeModel(modelId)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '删除模型失败')
+    } finally {
+      setConfirmDeleteId(null)
+    }
   }
 
   return (

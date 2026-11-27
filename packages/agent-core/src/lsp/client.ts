@@ -60,6 +60,8 @@ export class LspClient {
   private exited = false;
   /** URIs currently open on the server, mapped to their last sync version. */
   private readonly openDocuments = new Map<string, number>();
+  /** Last text content synced per canonical URI to skip redundant didChange notifications. */
+  private readonly syncedContent = new Map<string, string>();
 
   constructor(
     private readonly command: string[],
@@ -175,15 +177,18 @@ export class LspClient {
     }
   }
 
-  didOpen(path: string, content: string, languageId: string): void {
+  didOpen(path: string, content: string, languageId: string): boolean {
     // The LSP forbids sending didOpen twice for the same document. Track
-    // opened URIs and sync later reads with didChange + a bumped version,
-    // so servers (e.g. pyright) don't see duplicate opens or stale text
-    // after the file was edited between calls.
+    // opened URIs and last synced content: when content is unchanged, skip
+    // emitting a redundant didChange (so servers that do not re-publish
+    // diagnostics on no-op edits won't stall `diagnostics()` for 5 seconds).
     const uri = pathToUri(path);
+    const uriKey = canonicalUriKey(uri);
     const version = this.openDocuments.get(uri);
     if (version === undefined) {
       this.openDocuments.set(uri, 1);
+      this.syncedContent.set(uriKey, content);
+      this.collectedDiagnostics.delete(uriKey);
       this.notify('textDocument/didOpen', {
         textDocument: {
           uri,
@@ -192,16 +197,22 @@ export class LspClient {
           text: content,
         },
       });
-      return;
+      return true;
+    }
+    if (this.syncedContent.get(uriKey) === content) {
+      return false;
     }
     const next = version + 1;
     this.openDocuments.set(uri, next);
+    this.syncedContent.set(uriKey, content);
+    this.collectedDiagnostics.delete(uriKey);
     this.notify('textDocument/didChange', {
       textDocument: { uri, version: next },
       // Full-document replacement (no range) — the servers we support all
       // accept TextDocumentSyncKind.Full.
       contentChanges: [{ text: content }],
     });
+    return true;
   }
 
   async references(
@@ -209,20 +220,34 @@ export class LspClient {
     line: number,
     character: number,
     includeDeclaration: boolean,
+    signal?: AbortSignal,
   ): Promise<LspLocation[]> {
-    const result = (await this.request('textDocument/references', {
-      textDocument: { uri: pathToUri(path) },
-      position: { line, character },
-      context: { includeDeclaration },
-    })) as LspLocation[] | null;
+    const result = (await this.request(
+      'textDocument/references',
+      {
+        textDocument: { uri: pathToUri(path) },
+        position: { line, character },
+        context: { includeDeclaration },
+      },
+      signal,
+    )) as LspLocation[] | null;
     return result ?? [];
   }
 
-  async definition(path: string, line: number, character: number): Promise<LspLocation[]> {
-    const result = (await this.request('textDocument/definition', {
-      textDocument: { uri: pathToUri(path) },
-      position: { line, character },
-    })) as LspLocation | LspLocationLink | Array<LspLocation | LspLocationLink> | null;
+  async definition(
+    path: string,
+    line: number,
+    character: number,
+    signal?: AbortSignal,
+  ): Promise<LspLocation[]> {
+    const result = (await this.request(
+      'textDocument/definition',
+      {
+        textDocument: { uri: pathToUri(path) },
+        position: { line, character },
+      },
+      signal,
+    )) as LspLocation | LspLocationLink | Array<LspLocation | LspLocationLink> | null;
     if (result === null) return [];
     const items = Array.isArray(result) ? result : [result];
     return items.flatMap((item): LspLocation[] => {
@@ -239,17 +264,29 @@ export class LspClient {
     });
   }
 
-  async diagnostics(path: string, timeoutMs = 5000): Promise<LspDiagnostic[]> {
+  async diagnostics(
+    path: string,
+    timeoutMs = 5000,
+    options?: { waitForFresh?: boolean; signal?: AbortSignal },
+  ): Promise<LspDiagnostic[]> {
     const uriKey = canonicalUriKey(pathToUri(path));
-    this.collectedDiagnostics.delete(uriKey);
     if (!this.started || this.process === undefined) return [];
+    if (options?.waitForFresh !== true && this.collectedDiagnostics.has(uriKey)) {
+      return this.collectedDiagnostics.get(uriKey) ?? [];
+    }
+    if (options?.waitForFresh === true) {
+      this.collectedDiagnostics.delete(uriKey);
+    }
+    const signal = options?.signal;
+    if (signal?.aborted === true) {
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    }
 
-    return new Promise<LspDiagnostic[]>((resolve) => {
+    return new Promise<LspDiagnostic[]>((resolve, reject) => {
       let settled = false;
-      const finish = (diagnostics: LspDiagnostic[]): void => {
-        if (settled) return;
-        settled = true;
+      const cleanup = (): void => {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         const waiters = this.diagnosticWaiters.get(uriKey);
         if (waiters !== undefined) {
           waiters.delete(finish);
@@ -257,12 +294,24 @@ export class LspClient {
             this.diagnosticWaiters.delete(uriKey);
           }
         }
+      };
+      const finish = (diagnostics: LspDiagnostic[]): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve(diagnostics);
+      };
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
       };
 
       const timer = setTimeout(() => {
         finish(this.collectedDiagnostics.get(uriKey) ?? []);
       }, timeoutMs);
+      signal?.addEventListener('abort', onAbort, { once: true });
 
       let waiters = this.diagnosticWaiters.get(uriKey);
       if (waiters === undefined) {
@@ -277,20 +326,44 @@ export class LspClient {
     this.send({ method, params });
   }
 
-  private request(method: string, params: unknown): Promise<unknown> {
+  private request(method: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
     if (!this.started || this.process === undefined) {
       return Promise.reject(new Error(`LSP client is not running for request '${method}'`));
     }
+    if (signal?.aborted === true) {
+      return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'));
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
+      const onAbort = (): void => {
+        const entry = this.pending.get(id);
+        if (entry === undefined) return;
+        clearTimeout(entry.timer);
+        this.pending.delete(id);
+        this.notify('$/cancelRequest', { id });
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+      };
       const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
         this.pending.delete(id);
         reject(new Error(`LSP request '${method}' timed out after ${DEFAULT_REQUEST_TIMEOUT_MS}ms`));
       }, DEFAULT_REQUEST_TIMEOUT_MS);
 
-      this.pending.set(id, { resolve, reject, timer });
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.pending.set(id, {
+        resolve: (value) => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        reject: (error) => {
+          signal?.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+        timer,
+      });
       if (!this.send({ id, method, params })) {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         this.pending.delete(id);
         reject(new Error(`Failed to send LSP request '${method}': language server stdin is closed`));
       }
@@ -325,6 +398,7 @@ export class LspClient {
 
   private resetSessionState(reason: string): void {
     this.openDocuments.clear();
+    this.syncedContent.clear();
     this.buffer = Buffer.alloc(0);
     this.contentLength = -1;
     for (const { reject, timer } of this.pending.values()) {
@@ -372,6 +446,15 @@ export class LspClient {
 
   private handleMessage(message: JsonRpcMessage): void {
     if (message.id !== undefined) {
+      // Server-to-client request (carries both `id` and `method`, e.g.
+      // `workspace/configuration`, `client/registerCapability`,
+      // `window/workDoneProgress/create`). Always respond so language servers
+      // like pyright/rust-analyzer never deadlock waiting for a reply.
+      if (message.method !== undefined) {
+        const result = message.method === 'workspace/configuration' ? [] : null;
+        this.send({ id: message.id, result });
+        return;
+      }
       const pending = this.pending.get(message.id);
       if (pending === undefined) return;
       clearTimeout(pending.timer);

@@ -54,6 +54,8 @@ export function ExtensionsPanel({ open, onClose }: ExtensionsPanelProps) {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
+  const [confirmRemoveName, setConfirmRemoveName] = useState<string | null>(null)
+  const confirmRemoveTimerRef = useRef<number | null>(null)
   // Latest-wins guard: a slow resolve from a superseded refresh (session or
   // tab switch, manual refresh) must not overwrite newer data.
   const refreshGateRef = useRef(createLatestRequestGate())
@@ -63,6 +65,14 @@ export function ExtensionsPanel({ open, onClose }: ExtensionsPanelProps) {
   // and produced a new onClose identity while the panel is open.
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
+
+  useEffect(() => {
+    return () => {
+      if (confirmRemoveTimerRef.current !== null) {
+        window.clearTimeout(confirmRemoveTimerRef.current)
+      }
+    }
+  }, [])
 
   // Add-server form
   const [showAdd, setShowAdd] = useState(false)
@@ -147,16 +157,23 @@ export function ExtensionsPanel({ open, onClose }: ExtensionsPanelProps) {
     }
   }
 
-  const setToolPolicy = async (name: string, mode: McpPolicyChoice) => {
+  const setToolPolicy = async (srv: McpServerInfo, mode: McpPolicyChoice) => {
     if (!sessionId) return
-    setBusy(name)
+    setBusy(srv.name)
     setActionError(null)
     try {
-      await window.lmcodeAPI.setMcpToolPolicy(
-        sessionId,
-        name,
-        mode === 'inherit' ? null : { default: mode },
-      )
+      const existingTools = srv.toolPolicy?.tools
+      const hasPerToolOverrides =
+        existingTools !== undefined && Object.keys(existingTools).length > 0
+      const nextPolicy =
+        mode === 'inherit'
+          ? hasPerToolOverrides
+            ? { tools: existingTools }
+            : null
+          : hasPerToolOverrides
+            ? { default: mode, tools: existingTools }
+            : { default: mode }
+      await window.lmcodeAPI.setMcpToolPolicy(sessionId, srv.name, nextPolicy)
       await refresh()
     } catch (err) {
       console.error('Failed to set MCP tool policy:', err)
@@ -164,6 +181,25 @@ export function ExtensionsPanel({ open, onClose }: ExtensionsPanelProps) {
     } finally {
       setBusy(null)
     }
+  }
+
+  const handleRemoveServerClick = (name: string) => {
+    if (confirmRemoveName !== name) {
+      setConfirmRemoveName(name)
+      if (confirmRemoveTimerRef.current !== null) {
+        window.clearTimeout(confirmRemoveTimerRef.current)
+      }
+      confirmRemoveTimerRef.current = window.setTimeout(() => {
+        setConfirmRemoveName(null)
+      }, 3000)
+      return
+    }
+    if (confirmRemoveTimerRef.current !== null) {
+      window.clearTimeout(confirmRemoveTimerRef.current)
+      confirmRemoveTimerRef.current = null
+    }
+    setConfirmRemoveName(null)
+    void mcpAction(window.lmcodeAPI.removeMcpServer, name)
   }
 
   const addServer = async () => {
@@ -294,7 +330,7 @@ export function ExtensionsPanel({ open, onClose }: ExtensionsPanelProps) {
                     </div>
                     <button
                       onClick={() => activateSkill(sk.name)}
-                      className="shrink-0 rounded-lg p-1.5 text-[var(--lm-text-muted)] opacity-0 transition-all hover:bg-[var(--lm-accent-soft)] hover:text-[var(--lm-accent-text)] group-hover:opacity-100"
+                      className="shrink-0 rounded-lg p-1.5 text-[var(--lm-text-muted)] opacity-0 transition-all hover:bg-[var(--lm-accent-soft)] hover:text-[var(--lm-accent-text)] group-hover:opacity-100 focus-visible:opacity-100"
                       title="运行技能"
                     >
                       <Play size={15} />
@@ -425,7 +461,7 @@ export function ExtensionsPanel({ open, onClose }: ExtensionsPanelProps) {
                           value={srv.toolPolicy?.default ?? 'inherit'}
                           disabled={isBusy}
                           onChange={(e) =>
-                            void setToolPolicy(srv.name, e.target.value as McpPolicyChoice)
+                            void setToolPolicy(srv, e.target.value as McpPolicyChoice)
                           }
                           className="rounded-md border border-[var(--lm-border)] bg-[var(--lm-bg-base)] px-1.5 py-0.5 text-[11px] text-[var(--lm-text-secondary)] outline-none focus:border-[var(--lm-accent)] disabled:opacity-50"
                         >
@@ -458,11 +494,16 @@ export function ExtensionsPanel({ open, onClose }: ExtensionsPanelProps) {
                           <Square size={11} /> 停止
                         </button>
                         <button
-                          onClick={() => mcpAction(window.lmcodeAPI.removeMcpServer, srv.name)}
+                          onClick={() => handleRemoveServerClick(srv.name)}
                           disabled={isBusy}
-                          className="ml-auto flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-[var(--lm-text-muted)] transition-colors hover:bg-[var(--lm-accent-soft)] hover:text-[var(--lm-error)] disabled:opacity-50"
+                          className={cn(
+                            'ml-auto flex items-center gap-1 rounded-md px-2 py-1 text-[11px] transition-colors disabled:opacity-50',
+                            confirmRemoveName === srv.name
+                              ? 'bg-[var(--lm-error)]/15 font-medium text-[var(--lm-error)]'
+                              : 'text-[var(--lm-text-muted)] hover:bg-[var(--lm-accent-soft)] hover:text-[var(--lm-error)]',
+                          )}
                         >
-                          <Trash2 size={11} /> 移除
+                          <Trash2 size={11} /> {confirmRemoveName === srv.name ? '确认移除？' : '移除'}
                         </button>
                       </div>
                     </div>

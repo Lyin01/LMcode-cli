@@ -16,6 +16,13 @@ pub struct TokenUsage {
         skip_serializing_if = "Option::is_none"
     )]
     pub cache_read_tokens: Option<u64>,
+    /// Prompt tokens written to a provider-side cache, when reported (Anthropic).
+    #[serde(
+        default,
+        rename = "cacheCreationTokens",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache_creation_tokens: Option<u64>,
 }
 
 impl TokenUsage {

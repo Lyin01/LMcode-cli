@@ -14,9 +14,11 @@ use crate::permission::{FileAccess, is_sensitive_file};
 
 const DEFAULT_APPROVE_TOOLS: &[&str] = &[
     "Read",
+    "ReadGroup",
     "Grep",
     "Glob",
     "ReadMediaFile",
+    "LSP",
     "SetTodoList",
     "TodoList",
     "TaskList",
@@ -368,13 +370,9 @@ fn sensitive_file_ask(request: &PermissionRequest<'_>) -> Option<PermissionDecis
 
 fn git_control_ask(request: &PermissionRequest<'_>) -> Option<PermissionDecision> {
     let hit = request.accesses.iter().any(|access| {
-        access
-            .path
-            .replace('\\', "/")
-            .split('/')
-            .any(|segment| {
-                crate::permission::canonical_segment(segment).eq_ignore_ascii_case(".git")
-            })
+        access.path.replace('\\', "/").split('/').any(|segment| {
+            crate::permission::canonical_segment(segment).eq_ignore_ascii_case(".git")
+        })
     });
     if hit {
         return Some(PermissionDecision::ask());
@@ -754,7 +752,9 @@ mod tests {
         );
 
         let mut session_state = state(PermissionMode::Manual, FileSandboxMode::FullAccess);
-        session_state.session_patterns.push("Bash(git status)".to_string());
+        session_state
+            .session_patterns
+            .push("Bash(git status)".to_string());
         assert_eq!(
             decide(&request("Bash", &[], true), &session_state).kind,
             PermissionOutcome::Ask
@@ -785,11 +785,19 @@ mod tests {
 
         let manual = state(PermissionMode::Manual, FileSandboxMode::FullAccess);
         assert_eq!(
-            decide(&request("Read", &[read("repo/.git::$DATA/config")], false), &manual).kind,
+            decide(
+                &request("Read", &[read("repo/.git::$DATA/config")], false),
+                &manual
+            )
+            .kind,
             PermissionOutcome::Ask
         );
         assert_eq!(
-            decide(&request("Read", &[read("repo/.git./config")], false), &manual).kind,
+            decide(
+                &request("Read", &[read("repo/.git./config")], false),
+                &manual
+            )
+            .kind,
             PermissionOutcome::Ask
         );
     }

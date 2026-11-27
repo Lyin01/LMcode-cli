@@ -116,6 +116,21 @@ impl Tool for GetGoalTool {
         true
     }
 
+    fn concurrent_safe(&self) -> bool {
+        true
+    }
+
+    fn is_state_gated(&self) -> bool {
+        true
+    }
+
+    fn is_available(&self) -> bool {
+        self.goal
+            .try_lock()
+            .map(|guard| guard.current().is_some())
+            .unwrap_or(true)
+    }
+
     async fn execute(&self, _arguments: &Value, _cwd: &Path) -> Result<String, String> {
         match self.goal.lock().await.snapshot() {
             Some(snapshot) => snapshot_json(&snapshot),
@@ -167,6 +182,17 @@ impl Tool for SetGoalBudgetTool {
 
     fn read_only(&self) -> bool {
         true
+    }
+
+    fn is_state_gated(&self) -> bool {
+        true
+    }
+
+    fn is_available(&self) -> bool {
+        self.goal
+            .try_lock()
+            .map(|guard| guard.current().is_some())
+            .unwrap_or(true)
     }
 
     async fn execute(&self, arguments: &Value, _cwd: &Path) -> Result<String, String> {
@@ -257,6 +283,17 @@ impl Tool for UpdateGoalTool {
 
     fn read_only(&self) -> bool {
         true
+    }
+
+    fn is_state_gated(&self) -> bool {
+        true
+    }
+
+    fn is_available(&self) -> bool {
+        self.goal
+            .try_lock()
+            .map(|guard| guard.current().is_some())
+            .unwrap_or(true)
     }
 
     async fn execute(&self, arguments: &Value, _cwd: &Path) -> Result<String, String> {
@@ -351,6 +388,17 @@ impl Tool for WriteGoalNoteTool {
 
     fn read_only(&self) -> bool {
         true
+    }
+
+    fn is_state_gated(&self) -> bool {
+        true
+    }
+
+    fn is_available(&self) -> bool {
+        self.goal
+            .try_lock()
+            .map(|guard| guard.current().is_some())
+            .unwrap_or(true)
     }
 
     async fn execute(&self, arguments: &Value, _cwd: &Path) -> Result<String, String> {

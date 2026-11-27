@@ -42,9 +42,11 @@ import {
 } from '../../utils/completion-budget';
 
 export const GENERATE_REQUEST_LOG_CONTEXT = '__lmcode_RequestLogContext';
+export const GENERATE_MODEL_ALIAS = '__lmcode_ModelAlias';
 
 export type GenerateOptionsWithRequestLog = GenerateOptions & {
   readonly [GENERATE_REQUEST_LOG_CONTEXT]?: LLMRequestLogContext;
+  readonly [GENERATE_MODEL_ALIAS]?: string;
 };
 
 export type GenerateFn = typeof liumirGenerate;

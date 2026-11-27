@@ -10,6 +10,7 @@ use super::{Tool, ToolResult, resolve_path};
 
 const MAX_FILES: usize = 10;
 const MAX_LINES: usize = 1000;
+const MAX_TOTAL_READ_BYTES: u64 = 16 * 1024 * 1024;
 
 pub struct ReadGroupTool;
 
@@ -65,6 +66,10 @@ impl Tool for ReadGroupTool {
     }
 
     fn read_only(&self) -> bool {
+        true
+    }
+
+    fn concurrent_safe(&self) -> bool {
         true
     }
 
@@ -125,28 +130,65 @@ impl Tool for ReadGroupTool {
             Some(_) => return Err("n_lines must be a positive integer".to_string()),
         };
 
-        let mut sections = Vec::new();
-        let mut has_error = false;
+        let mut path_strings: Vec<String> = Vec::with_capacity(paths.len());
         for (index, path_value) in paths.iter().enumerate() {
             let path = path_value
                 .as_str()
                 .filter(|path| !path.is_empty())
                 .ok_or_else(|| format!("path {} must be a non-empty string", index + 1))?;
+            path_strings.push(path.to_string());
+        }
+
+        // Track aggregate read bytes across the parallel reads to prevent memory spikes.
+        let total_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let results = futures_util::future::join_all(path_strings.iter().map(|path| {
+            let total_bytes = std::sync::Arc::clone(&total_bytes);
+            async move {
+                if let Some(message) = crate::permission::sensitive_file_block(path) {
+                    return (path.as_str(), Err(message));
+                }
+                let resolved = resolve_path(path, cwd);
+                let meta = match tokio::fs::metadata(&resolved).await {
+                    Ok(meta) => meta,
+                    Err(error) => {
+                        return (
+                            path.as_str(),
+                            Err(format!("failed to read `{path}`: {error}")),
+                        );
+                    }
+                };
+                let prev = total_bytes.fetch_add(meta.len(), std::sync::atomic::Ordering::Relaxed);
+                if prev.saturating_add(meta.len()) > MAX_TOTAL_READ_BYTES {
+                    return (
+                        path.as_str(),
+                        Err(format!(
+                            "total ReadGroup size exceeds {MAX_TOTAL_READ_BYTES} bytes limit while reading `{path}`"
+                        )),
+                    );
+                }
+                match tokio::fs::read_to_string(&resolved).await {
+                    Ok(text) => (path.as_str(), Ok(read_window(&text, line_offset, n_lines))),
+                    Err(error) => (
+                        path.as_str(),
+                        Err(format!("failed to read `{path}`: {error}")),
+                    ),
+                }
+            }
+        }))
+        .await;
+
+        let mut sections = Vec::new();
+        let mut has_error = false;
+        for (index, (path, outcome)) in results.into_iter().enumerate() {
             if index > 0 {
                 sections.push(String::new());
             }
             sections.push(format!("--- {path} ---"));
-            if let Some(message) = crate::permission::sensitive_file_block(path) {
-                has_error = true;
-                sections.push(format!("[ERROR] {message}"));
-                continue;
-            }
-            let resolved = resolve_path(path, cwd);
-            match tokio::fs::read_to_string(&resolved).await {
-                Ok(text) => sections.push(read_window(&text, line_offset, n_lines)),
-                Err(error) => {
+            match outcome {
+                Ok(window) => sections.push(window),
+                Err(message) => {
                     has_error = true;
-                    sections.push(format!("[ERROR] failed to read `{path}`: {error}"));
+                    sections.push(format!("[ERROR] {message}"));
                 }
             }
         }

@@ -2,6 +2,24 @@
 
 LMCODE 的 Electron 桌面客户端。它复用 `@lmcode-cli/lmcode-sdk` 运行 Agent，会话、目标、审批、MCP、记忆和后台任务与 CLI/TUI 使用同一套核心能力。
 
+## 0.10.0
+
+架构级大版本升级（Wave 4 RSI）：全面升级 Agent 核心并行与缓存架构、建立零外部依赖的离线确定性评测门禁、重构桌面端模态/错误隔离/崩溃恢复与远程访问 v2 协议，并推进 Rust 重写工作区（全部 8 个 crate）迈入完整架构对标。
+
+- **Agent Core、LLM 协议层、执行环境与长期记忆升级（`agent-core` / `liumir` / `jian` / `memory`）**：
+  - 将动态状态提示（计划模式、目标状态、压缩后会话摘要）与静态系统提示词彻底解耦并优化前缀缓存稳定性；增强并行工具调度、资源冲突隔离、流式首字/空闲超时与重试恢复。
+  - 强化 `liumir` 流式错误分类、EOF 残留帧冲刷与多供应商协议兼容；加固 `jian` 进程树生命周期管理；优化 `memory` SQLite WAL 事务、FTS5 索引同步与版本化缓存读取。
+- **离线确定性评测体系（`evals`）**：
+  - 新增本地无网确定性 `FakeProvider` 评测框架与 3 项核心架构回归任务（`kv-cache-stability`、`parallel-scheduler-and-safety`、`resilience-retry-recovery`），可在发布门禁与本地开发中秒级验证 KV 缓存前缀不变性、并发工具调度与重试恢复契约。
+- **桌面端交互加固、性能优化、LRU 内存治理与 Remote v2（`lmcode-desktop`）**：
+  - **UX 与可靠性**：引入集中式模态栈（Modal Stack）与快捷键协调，为各核心面板补齐独立 `ErrorBoundary` 故障隔离；新增窗口位置/尺寸持久化、主进程崩溃恢复（Crash Recovery）与渲染端自动更新状态控制（IPC + `UsageFooter` 状态胶囊）。
+  - **性能与 Remote v2**：优化流式消息与历史缓存的 LRU 内存边界管理，降低长会话内存驻留；升级局域网远程访问为 Remote v2 协议，完善移动端交互、审批流转与连接稳健性。
+- **Rust 重写工作区架构大升级（`crates/` 全部 8 个 crate）**：
+  - **`lmcode-llm`**：新增 Anthropic 4 断点 `cache_control` 注入、`cache_creation_tokens` 统计、`max_tokens` 按模型家族自适应（Claude 3.7/4 升至 64k）及 `tool_result` 内嵌多图保留；全供应商统一 30s 连接 / 120s 读超时、SSE EOF 残留事件冲刷（`SseParser::finish`）、OpenAI `stream_options.include_usage`、Responses 图像输入及 Gemini 流中错误帧与数组错误解析。
+  - **`lmcode-core`**：实现连续已批准 `concurrent_safe` 只读工具批的 `join_all` 并行执行（8 路 45ms 工具实测 **56.4ms** 完成，提速 **6.4×** 且严格保序）；静态化 `system_prompt` 并将动态状态移至尾部注入、10 个空闲态状态门控工具按需在尾部解锁（KV 前缀零失效）；新增无输出前流中断自动重试、`reset_session_runtime` 会话切换全状态清理、`ReadGroup` 并发与 16 MiB 限额、`Bash` 首尾流式缓冲与取消进程树清理、`LSP` 自动重启与服务端请求应答、以及子代理主线程专属工具全量隔离。
+  - **`lmcode-memory` & `lmcode-mcp`**：Rust 侧新增与 TS 100% 互通的 contentless FTS5 索引（中英文统一分词）、原子事务合并、`version()` 写版本门控（50 轮记忆偏好检查仅耗时 **4.85ms**）与 `spawn_blocking` 本地 embedding；MCP 补齐 Windows `.cmd`/`npx` 适配、多模态图片工具返回、OAuth 回调任务自动回收与并行启动。
+  - **Rust 桌面 / TUI / AppServer / CLI**：Tauri 桌面端接入共享 `SwappableProvider`（切换模型同步更新子代理与目标验收器）、共享 `CronHandle`、UTF-8 流式终端解码器、进程树终止、`spawn_blocking` 记忆查询与 LSP 退出清理；TUI 新增按宽度与指纹缓存的增量渲染（流式帧 O(1) 解析）、长输入水平滚动、ANSI/制表符净化及退出记忆提取等待；AppServer 修复非累计当前上下文占用统计（`current_context_tokens`）、`cron_tick` 先占锁再消费及原子化 `0600` 配置写入；CLI 补齐 `--plan` 路径对齐、LSP 退出清理与 `stream-json` 全量参数透传。
+
 ## 0.9.26
 
 完成第三轮全栈 RSI（桌面端主进程/渲染器未审计子系统、Core/Liumir/CLI·TUI 运行时边界，以及 Rust 重写工作区全部 8 个 crate 的安全与功能对齐），全仓 TypeScript 与 Rust 测试及静态检查零警告全绿。

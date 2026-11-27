@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { readFile, writeFile, mkdir } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, rename } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import os from 'node:os'
 import { randomBytes } from 'node:crypto'
@@ -55,7 +55,17 @@ export class RemoteManager {
   private bridge: RemoteBridge | undefined
   private server: RemoteServer | undefined
   private starting: Promise<void> | undefined
+  private mutationQueue: Promise<void> = Promise.resolve()
   private hostReleaseSession: ((sessionId: string) => Promise<void>) | undefined
+
+  private serializeMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.mutationQueue.then(fn, fn)
+    this.mutationQueue = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
 
   constructor(private readonly options: RemoteManagerOptions) {
     this.configPath = join(options.configDir, CONFIG_FILENAME)
@@ -115,69 +125,75 @@ export class RemoteManager {
   }
 
   async setEnabled(enabled: boolean): Promise<RemoteState> {
-    if (enabled) {
-      try {
-        await this.startServer()
-      } catch (error) {
-        this.config = { ...this.config, enabled: false }
-        this.emitStateChange()
-        throw error
-      }
-      this.config = { ...this.config, enabled: true }
-    } else {
-      this.config = { ...this.config, enabled: false }
-      await this.stopServer()
-    }
-    await this.persist()
-    this.emitStateChange()
-    return this.getState()
-  }
-
-  async setPort(port: number): Promise<RemoteState> {
-    const normalized = Math.floor(port)
-    if (!isFiniteNumber(normalized) || normalized < MIN_PORT || normalized > MAX_PORT) {
-      throw new Error(`Remote port must be between ${MIN_PORT} and ${MAX_PORT}`)
-    }
-    const wasRunning = this.server !== undefined
-    const previousPort = this.config.port
-    if (wasRunning) await this.stopServer()
-    this.config = { ...this.config, port: normalized }
-    if (wasRunning) {
-      try {
-        await this.startServer()
-      } catch (error) {
-        // Roll the port back and try to restore the previous server, so the
-        // reported state never claims a port that is not actually serving.
-        this.config = { ...this.config, port: previousPort }
+    return this.serializeMutation(async () => {
+      if (enabled) {
         try {
           await this.startServer()
-        } catch (restoreError) {
-          // The old port is gone too (e.g. taken by another process in the
-          // meantime). Reporting `enabled` while nothing listens would be a
-          // lie, so fall back to disabled exactly like a failed init.
-          this.options.logger?.error('remote server failed to restore the previous port', {
-            port: previousPort,
-            error: restoreError instanceof Error ? restoreError.message : String(restoreError),
-          })
+        } catch (error) {
           this.config = { ...this.config, enabled: false }
-          await this.persist()
           this.emitStateChange()
           throw error
         }
-        throw error
+        this.config = { ...this.config, enabled: true }
+      } else {
+        this.config = { ...this.config, enabled: false }
+        await this.stopServer()
       }
-    }
-    await this.persist()
-    this.emitStateChange()
-    return this.getState()
+      await this.persist()
+      this.emitStateChange()
+      return this.getState()
+    })
+  }
+
+  async setPort(port: number): Promise<RemoteState> {
+    return this.serializeMutation(async () => {
+      const normalized = Math.floor(port)
+      if (!isFiniteNumber(normalized) || normalized < MIN_PORT || normalized > MAX_PORT) {
+        throw new Error(`Remote port must be between ${MIN_PORT} and ${MAX_PORT}`)
+      }
+      const wasRunning = this.server !== undefined
+      const previousPort = this.config.port
+      if (wasRunning) await this.stopServer()
+      this.config = { ...this.config, port: normalized }
+      if (wasRunning) {
+        try {
+          await this.startServer()
+        } catch (error) {
+          // Roll the port back and try to restore the previous server, so the
+          // reported state never claims a port that is not actually serving.
+          this.config = { ...this.config, port: previousPort }
+          try {
+            await this.startServer()
+          } catch (restoreError) {
+            // The old port is gone too (e.g. taken by another process in the
+            // meantime). Reporting `enabled` while nothing listens would be a
+            // lie, so fall back to disabled exactly like a failed init.
+            this.options.logger?.error('remote server failed to restore the previous port', {
+              port: previousPort,
+              error: restoreError instanceof Error ? restoreError.message : String(restoreError),
+            })
+            this.config = { ...this.config, enabled: false }
+            await this.persist()
+            this.emitStateChange()
+            throw error
+          }
+          throw error
+        }
+      }
+      await this.persist()
+      this.emitStateChange()
+      return this.getState()
+    })
   }
 
   async regenerateToken(): Promise<RemoteState> {
-    this.config = { ...this.config, token: defaultToken() }
-    await this.persist()
-    this.server?.disconnectAll(4003, 'token rotated')
-    this.emitStateChange()
-    return this.getState()
+    return this.serializeMutation(async () => {
+      this.config = { ...this.config, token: defaultToken() }
+      await this.persist()
+      this.server?.disconnectAll(4003, 'token rotated')
+      this.emitStateChange()
+      return this.getState()
+    })
   }
 
   dropSession(sessionId: string): void {
@@ -262,7 +278,12 @@ export class RemoteManager {
 
   private async persist(): Promise<void> {
     await mkdir(dirname(this.configPath), { recursive: true })
-    await writeFile(this.configPath, JSON.stringify(this.config, null, 2), 'utf8')
+    const tmpPath = `${this.configPath}.${String(process.pid)}.tmp`
+    await writeFile(tmpPath, JSON.stringify(this.config, null, 2), {
+      encoding: 'utf8',
+      mode: 0o600,
+    })
+    await rename(tmpPath, this.configPath)
   }
 
   private emitStateChange(): void {

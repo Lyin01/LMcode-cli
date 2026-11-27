@@ -50,7 +50,7 @@ impl ResponsesProvider {
                 .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
             api_key: config.api_key,
             headers: config.headers,
-            client: reqwest::Client::new(),
+            client: super::build_http_client(),
         })
     }
 }
@@ -142,10 +142,13 @@ fn build_parts_stream(
                         for event in state.parser.push(&tail) {
                             handle_sse_event(&mut state, &event);
                         }
-                        if let Some(item) = state.pending.pop_front() {
-                            state.finished = true;
-                            return Some((item, state));
-                        }
+                    }
+                    if let Some(event) = state.parser.finish() {
+                        handle_sse_event(&mut state, &event);
+                    }
+                    state.finished = true;
+                    if let Some(item) = state.pending.pop_front() {
+                        return Some((item, state));
                     }
                     return None;
                 }
@@ -254,6 +257,7 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
                     input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
                     output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
                     cache_read_tokens: usage["input_tokens_details"]["cached_tokens"].as_u64(),
+                    cache_creation_tokens: None,
                 });
             }
             let mut summary = state.summary.lock().unwrap();
@@ -329,12 +333,36 @@ fn build_input(history: &[Message]) -> Vec<Value> {
     for message in history {
         match message.role {
             Role::User => {
+                let mut content: Vec<Value> = Vec::new();
+                for part in &message.content {
+                    match part {
+                        ContentPart::Text { text } if !text.is_empty() => {
+                            content.push(json!({ "type": "input_text", "text": text }));
+                        }
+                        ContentPart::ImageUrl { image_url } => {
+                            content.push(json!({
+                                "type": "input_image",
+                                "image_url": image_url.url,
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                if !content.is_empty() {
+                    items.push(json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": content,
+                    }));
+                }
+            }
+            Role::System => {
                 let text = message.text();
                 if !text.is_empty() {
                     items.push(json!({
                         "type": "message",
                         "role": "user",
-                        "content": [{ "type": "input_text", "text": text }],
+                        "content": [{ "type": "input_text", "text": format!("<system>{text}</system>") }],
                     }));
                 }
             }
@@ -365,7 +393,6 @@ fn build_input(history: &[Message]) -> Vec<Value> {
                     "output": message.text(),
                 }));
             }
-            _ => {}
         }
     }
     items

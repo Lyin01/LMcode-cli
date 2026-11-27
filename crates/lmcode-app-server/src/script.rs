@@ -100,6 +100,7 @@ impl ChatProvider for ScriptProvider {
                 input_tokens: last_user.chars().count() as u64,
                 output_tokens,
                 cache_read_tokens: None,
+                cache_creation_tokens: None,
             }),
             ..StreamSummary::default()
         }));

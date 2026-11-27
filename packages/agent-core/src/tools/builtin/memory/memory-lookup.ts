@@ -129,13 +129,14 @@ export class MemoryLookupTool implements BuiltinTool<MemoryLookupInput> {
         const engine = store.getEmbeddingEngine();
         if (engine?.available && store.hasEmbeddings()) {
           try {
-            const cachedVec = getCachedQueryEmbedding(query);
+            const cacheKey = `${engine.model ?? ''}\0${query}`;
+            const cachedVec = getCachedQueryEmbedding(cacheKey);
             let queryVec: Float32Array | undefined = cachedVec;
             if (queryVec === undefined) {
               const queryVecs = await engine.embedBatch([query]);
               if (queryVecs !== null && queryVecs.length > 0) {
                 queryVec = queryVecs[0]!;
-                setCachedQueryEmbedding(query, queryVec);
+                setCachedQueryEmbedding(cacheKey, queryVec);
               }
             }
             if (queryVec !== undefined) {

@@ -54,6 +54,10 @@ impl UsageRecorder {
             let current = entry.cache_read_tokens.unwrap_or(0);
             entry.cache_read_tokens = Some(current + cache_read);
         }
+        if let Some(cache_creation) = usage.cache_creation_tokens {
+            let current = entry.cache_creation_tokens.unwrap_or(0);
+            entry.cache_creation_tokens = Some(current + cache_creation);
+        }
     }
 
     /// Count one completed LLM step (one model generation in the turn loop).
@@ -92,6 +96,10 @@ impl UsageRecorder {
                     let current = total.cache_read_tokens.unwrap_or(0);
                     total.cache_read_tokens = Some(current + cache_read);
                 }
+                if let Some(cache_creation) = entry.usage.cache_creation_tokens {
+                    let current = total.cache_creation_tokens.unwrap_or(0);
+                    total.cache_creation_tokens = Some(current + cache_creation);
+                }
                 total
             });
         let mut top_tools: Vec<ToolUsage> = self
@@ -128,6 +136,7 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 5,
                 cache_read_tokens: Some(3),
+                cache_creation_tokens: Some(4),
             },
         );
         recorder.record(
@@ -136,6 +145,7 @@ mod tests {
                 input_tokens: 1,
                 output_tokens: 2,
                 cache_read_tokens: None,
+                cache_creation_tokens: None,
             },
         );
         recorder.record(
@@ -144,6 +154,7 @@ mod tests {
                 input_tokens: 7,
                 output_tokens: 0,
                 cache_read_tokens: None,
+                cache_creation_tokens: Some(2),
             },
         );
         recorder.record_llm_step();
@@ -156,6 +167,7 @@ mod tests {
         assert_eq!(snapshot.total.input_tokens, 18);
         assert_eq!(snapshot.total.output_tokens, 7);
         assert_eq!(snapshot.total.cache_read_tokens, Some(3));
+        assert_eq!(snapshot.total.cache_creation_tokens, Some(6));
         assert_eq!(snapshot.by_model.len(), 2);
         assert_eq!(snapshot.by_model[0].model, "a");
         assert_eq!(snapshot.by_model[0].usage.input_tokens, 11);

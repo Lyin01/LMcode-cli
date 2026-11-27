@@ -118,13 +118,50 @@ const TRANSCRIPT_EVENT_TYPES: ReadonlySet<Event['type']> = new Set([
 
 const EMPTY_SLICE: SessionSlice = { messages: [], isStreaming: false, streamStatus: null }
 
+const MAX_IDLE_BACKGROUND_SESSIONS = 6
+
 interface BackgroundSessionSlice extends SessionSlice {
   readonly unread: boolean
+  readonly parkedAt?: number
 }
 
 const EMPTY_BACKGROUND_SLICE: BackgroundSessionSlice = {
   ...EMPTY_SLICE,
   unread: false,
+}
+
+/**
+ * Bound in-memory background transcripts: keep all actively streaming or unread
+ * slices, and evict the oldest idle slices beyond `MAX_IDLE_BACKGROUND_SESSIONS`.
+ * Clears `hydratedSessions[id]` for evicted entries so revisiting them reloads
+ * cleanly from disk.
+ */
+function evictIdleBackgroundSlices(
+  bg: Record<string, BackgroundSessionSlice>,
+  hydratedSessions: Record<string, boolean>,
+): {
+  readonly bg: Record<string, BackgroundSessionSlice>
+  readonly hydratedSessions: Record<string, boolean>
+} {
+  const idleEntries: Array<[string, number]> = []
+  for (const [id, slice] of Object.entries(bg)) {
+    if (!slice.isStreaming && !slice.unread) {
+      idleEntries.push([id, slice.parkedAt ?? 0])
+    }
+  }
+  if (idleEntries.length <= MAX_IDLE_BACKGROUND_SESSIONS) {
+    return { bg, hydratedSessions }
+  }
+  idleEntries.sort((a, b) => a[1] - b[1])
+  const removeCount = idleEntries.length - MAX_IDLE_BACKGROUND_SESSIONS
+  const nextBg = { ...bg }
+  const nextHydrated = { ...hydratedSessions }
+  for (let i = 0; i < removeCount; i += 1) {
+    const id = idleEntries[i]![0]
+    delete nextBg[id]
+    delete nextHydrated[id]
+  }
+  return { bg: nextBg, hydratedSessions: nextHydrated }
 }
 
 /** Strip an attachment down to what the chat UI needs to render its card. */
@@ -1027,21 +1064,24 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
     // Park the session we're leaving so its in-flight stream keeps accumulating
     // (its events route into `bg`) and is restored intact when we come back.
-    const bg = { ...state.bg }
+    const rawBg = { ...state.bg }
     if (state.currentSessionId) {
-      bg[state.currentSessionId] = {
+      rawBg[state.currentSessionId] = {
         messages: state.messages,
         isStreaming: state.isStreaming,
         streamStatus: state.streamStatus,
         stepBaseline: state.stepBaseline ?? undefined,
         unread: false,
+        parkedAt: Date.now(),
       }
     }
-    const restored = bg[id]
-    delete bg[id]
+    const restored = rawBg[id]
+    delete rawBg[id]
+    const { bg, hydratedSessions } = evictIdleBackgroundSlices(rawBg, state.hydratedSessions)
 
     set({
       bg,
+      hydratedSessions,
       currentSessionId: id,
       messages: restored?.messages ?? [],
       isStreaming: restored?.isStreaming ?? false,
@@ -1061,16 +1101,19 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     if (state.currentSessionId === null) return
     // Park the session we're leaving so its in-flight stream keeps
     // accumulating and is restored intact when the user comes back.
-    const bg = { ...state.bg }
-    bg[state.currentSessionId] = {
+    const rawBg = { ...state.bg }
+    rawBg[state.currentSessionId] = {
       messages: state.messages,
       isStreaming: state.isStreaming,
       streamStatus: state.streamStatus,
       stepBaseline: state.stepBaseline ?? undefined,
       unread: false,
+      parkedAt: Date.now(),
     }
+    const { bg, hydratedSessions } = evictIdleBackgroundSlices(rawBg, state.hydratedSessions)
     set({
       bg,
+      hydratedSessions,
       currentSessionId: null,
       messages: [],
       isStreaming: false,
@@ -1361,10 +1404,35 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       if (ev.maxContextTokens !== undefined) patch.maxContextTokens = ev.maxContextTokens
       if (ev.usage !== undefined) patch.usage = summarizeUsage(ev.usage)
       if (ev.permission !== undefined) patch.permission = ev.permission
-      set((s) => ({
-        sessions: s.sessions.map((sess) => (sess.id === sessionId ? { ...sess, ...patch } : sess)),
-        ...(s.currentSessionId === sessionId ? patch : {}),
-      }))
+      set((s) => {
+        const idx = s.sessions.findIndex((sess) => sess.id === sessionId)
+        let nextSessions = s.sessions
+        if (idx >= 0) {
+          const prev = s.sessions[idx]!
+          const changed =
+            (patch.model !== undefined && patch.model !== prev.model) ||
+            (patch.contextTokens !== undefined && patch.contextTokens !== prev.contextTokens) ||
+            (patch.maxContextTokens !== undefined &&
+              patch.maxContextTokens !== prev.maxContextTokens) ||
+            (patch.permission !== undefined && patch.permission !== prev.permission) ||
+            (patch.usage !== undefined &&
+              (patch.usage.inputTokens !== prev.usage?.inputTokens ||
+                patch.usage.outputTokens !== prev.usage?.outputTokens ||
+                patch.usage.cacheReadTokens !== prev.usage?.cacheReadTokens ||
+                patch.usage.cacheWriteTokens !== prev.usage?.cacheWriteTokens))
+          if (changed) {
+            nextSessions = s.sessions.slice()
+            nextSessions[idx] = { ...prev, ...patch }
+          }
+        }
+        if (nextSessions === s.sessions && s.currentSessionId !== sessionId) {
+          return s
+        }
+        return {
+          sessions: nextSessions,
+          ...(s.currentSessionId === sessionId ? patch : {}),
+        }
+      })
       return
     }
 

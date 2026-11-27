@@ -158,9 +158,7 @@ async fn resolve_public_target(
         .host_str()
         .ok_or_else(|| "URL is missing a host".to_string())?;
     if !allow_private && is_blocked_hostname(host) {
-        return Err(format!(
-            "refusing to fetch private or local host `{host}`"
-        ));
+        return Err(format!("refusing to fetch private or local host `{host}`"));
     }
     let port = url
         .port_or_known_default()
@@ -221,6 +219,10 @@ impl Tool for FetchUrlTool {
     }
 
     fn read_only(&self) -> bool {
+        true
+    }
+
+    fn concurrent_safe(&self) -> bool {
         true
     }
 
@@ -393,6 +395,10 @@ impl Tool for WebSearchTool {
     }
 
     fn read_only(&self) -> bool {
+        true
+    }
+
+    fn concurrent_safe(&self) -> bool {
         true
     }
 

@@ -43,6 +43,7 @@ import type {
   DesktopMenuState,
 } from '../../shared/menu-types'
 import type { ProviderUsageSnapshot } from '../../shared/provider-usage-types'
+import type { DesktopUpdateState } from '../../shared/update-types'
 import type { RemoteFirewallStatus, RemoteState } from '../../shared/remote-types'
 import type {
   ComputerUseDriverInfo,
@@ -378,6 +379,15 @@ interface LmcodeAPI {
   repairRemoteFirewall: () => Promise<RemoteFirewallStatus>
 
   onRemoteStateChanged: (callback: (state: RemoteState) => void) => () => void
+
+  // Auto-update
+  getUpdateState: () => Promise<DesktopUpdateState>
+
+  downloadUpdate: () => Promise<void>
+
+  installUpdate: () => Promise<void>
+
+  onUpdateStateChanged: (callback: (state: DesktopUpdateState) => void) => () => void
 
   // App control
   quit: () => void

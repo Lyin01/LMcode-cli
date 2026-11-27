@@ -129,6 +129,17 @@ impl Tool for CronDeleteTool {
         true
     }
 
+    fn is_state_gated(&self) -> bool {
+        true
+    }
+
+    fn is_available(&self) -> bool {
+        self.store
+            .try_lock()
+            .map(|guard| !guard.list().is_empty())
+            .unwrap_or(true)
+    }
+
     async fn execute(&self, arguments: &Value, _cwd: &Path) -> Result<String, String> {
         let id = arguments["id"].as_str().ok_or("missing `id` argument")?;
         if self.store.lock().await.remove(id) {
@@ -170,6 +181,21 @@ impl Tool for CronListTool {
 
     fn read_only(&self) -> bool {
         true
+    }
+
+    fn concurrent_safe(&self) -> bool {
+        true
+    }
+
+    fn is_state_gated(&self) -> bool {
+        true
+    }
+
+    fn is_available(&self) -> bool {
+        self.store
+            .try_lock()
+            .map(|guard| !guard.list().is_empty())
+            .unwrap_or(true)
     }
 
     async fn execute(&self, _arguments: &Value, _cwd: &Path) -> Result<String, String> {

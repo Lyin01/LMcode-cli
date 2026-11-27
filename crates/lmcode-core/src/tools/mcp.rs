@@ -4,11 +4,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use lmcode_llm::message::{ContentPart, ImageUrl};
 use lmcode_mcp::{McpClient, McpToolDefinition};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use super::Tool;
+use super::{Tool, ToolResult};
 
 /// Wraps one MCP tool behind a shared server connection.
 pub struct McpToolAdapter {
@@ -67,5 +68,97 @@ impl Tool for McpToolAdapter {
             .call_tool(&self.tool.name, arguments.clone())
             .await
             .map_err(|error| format!("[{0}] {error}", self.server_name))
+    }
+
+    async fn execute_rich(
+        &self,
+        arguments: &serde_json::Value,
+        _cwd: &Path,
+    ) -> Result<ToolResult, String> {
+        let raw = {
+            let mut client = self.client.lock().await;
+            client
+                .call_tool_raw(&self.tool.name, arguments.clone())
+                .await
+                .map_err(|error| format!("[{0}] {error}", self.server_name))?
+        };
+        Ok(mcp_value_to_tool_result(&raw))
+    }
+}
+
+fn mcp_value_to_tool_result(result: &Value) -> ToolResult {
+    let is_error = result.get("isError").and_then(Value::as_bool) == Some(true);
+    let mut parts: Vec<ContentPart> = Vec::new();
+    let mut text_segments: Vec<String> = Vec::new();
+
+    if let Some(content) = result.get("content").and_then(Value::as_array) {
+        for item in content {
+            match item.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(text) = item.get("text").and_then(Value::as_str) {
+                        text_segments.push(text.to_string());
+                        parts.push(ContentPart::Text {
+                            text: text.to_string(),
+                        });
+                    }
+                }
+                Some("image") => {
+                    if let Some(data) = item.get("data").and_then(Value::as_str)
+                        && !data.is_empty()
+                    {
+                        let mime = item
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .filter(|m| !m.is_empty())
+                            .unwrap_or("image/png");
+                        parts.push(ContentPart::ImageUrl {
+                            image_url: ImageUrl {
+                                url: format!("data:{mime};base64,{data}"),
+                                id: None,
+                            },
+                        });
+                    } else {
+                        text_segments.push("[image content]".to_string());
+                        parts.push(ContentPart::Text {
+                            text: "[image content]".to_string(),
+                        });
+                    }
+                }
+                Some(other) => {
+                    let placeholder = format!("[{other} content]");
+                    text_segments.push(placeholder.clone());
+                    parts.push(ContentPart::Text { text: placeholder });
+                }
+                None => {}
+            }
+        }
+    }
+
+    let has_media = parts
+        .iter()
+        .any(|part| !matches!(part, ContentPart::Text { .. }));
+    if is_error {
+        let mut text = text_segments.join("\n");
+        if text.is_empty() {
+            text = "tool reported an error".to_string();
+        }
+        return ToolResult::failure(format!("error: {text}"));
+    }
+    if has_media {
+        if text_segments.is_empty() {
+            parts.insert(
+                0,
+                ContentPart::Text {
+                    text: "[image content]".to_string(),
+                },
+            );
+        }
+        return ToolResult::parts(parts, true);
+    }
+    let text = text_segments.join("\n");
+    if text.is_empty() {
+        ToolResult::success("(no output)")
+    } else {
+        ToolResult::success(text)
     }
 }

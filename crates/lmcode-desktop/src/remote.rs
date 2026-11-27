@@ -244,9 +244,13 @@ fn auth_rejection(check: AuthCheck) -> Option<axum::response::Response> {
     match check {
         AuthCheck::Ok => None,
         AuthCheck::Unauthorized => Some((StatusCode::UNAUTHORIZED, "unauthorized").into_response()),
-        AuthCheck::LockedOut => {
-            Some((StatusCode::TOO_MANY_REQUESTS, "too many authentication failures").into_response())
-        }
+        AuthCheck::LockedOut => Some(
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many authentication failures",
+            )
+                .into_response(),
+        ),
     }
 }
 
@@ -472,9 +476,21 @@ mod tests {
             status: Arc::new(Mutex::new(None)),
             auth_limiter: std::sync::Mutex::new(AuthLimiter::new()),
         };
-        assert!(matches!(check_auth(&context, Some("abc123")), AuthCheck::Ok));
-        assert!(matches!(check_auth(&context, Some(" abc123 ")), AuthCheck::Ok));
-        assert!(matches!(check_auth(&context, Some("abc")), AuthCheck::Unauthorized));
-        assert!(matches!(check_auth(&context, None), AuthCheck::Unauthorized));
+        assert!(matches!(
+            check_auth(&context, Some("abc123")),
+            AuthCheck::Ok
+        ));
+        assert!(matches!(
+            check_auth(&context, Some(" abc123 ")),
+            AuthCheck::Ok
+        ));
+        assert!(matches!(
+            check_auth(&context, Some("abc")),
+            AuthCheck::Unauthorized
+        ));
+        assert!(matches!(
+            check_auth(&context, None),
+            AuthCheck::Unauthorized
+        ));
     }
 }

@@ -611,9 +611,9 @@ impl Server {
             let mut agent = active.agent.lock().await;
             agent.persist_model(&model).map_err(failed)?;
             agent.set_provider(provider);
-            let window = configured_context_window(&model);
+            let (window, max_output) = configured_context_limits(&model);
             if window > 0 {
-                agent.set_compaction_limits(window, 0);
+                agent.set_compaction_limits(window, max_output);
             }
             cwd
         };
@@ -1006,7 +1006,7 @@ impl Server {
                 "contextUsage": 0.0,
             }));
         }
-        let context_tokens = active.agent.lock().await.usage().total.total();
+        let context_tokens = active.agent.lock().await.current_context_tokens();
         let context_usage = if max_context_tokens == 0 {
             0.0
         } else {
@@ -1147,18 +1147,19 @@ impl Server {
     }
 
     async fn cron_tick_thread(&mut self, thread_id: &str) {
-        let (cron, running, agent, steer) = {
+        let (cron, running, agent) = {
             let Some(active) = self.threads.get(thread_id) else {
                 return;
             };
-            if active.running.load(Ordering::SeqCst) {
+            // Claim the turn slot BEFORE draining `due_fires` so a concurrent
+            // request cannot race and leave consumed fires undelivered.
+            if active.running.swap(true, Ordering::SeqCst) {
                 return;
             }
             (
                 Arc::clone(&active.cron),
                 Arc::clone(&active.running),
                 Arc::clone(&active.agent),
-                Arc::clone(&active.steer),
             )
         };
         let now_ms = std::time::SystemTime::now()
@@ -1167,19 +1168,7 @@ impl Server {
             .unwrap_or(0);
         let fires = cron.lock().await.due_fires(now_ms);
         if fires.is_empty() {
-            return;
-        }
-        // The request loop cannot start a turn while this beat is in progress.
-        // If a turn is still marked running, leave the prompts on the steer
-        // slot and do not start a second one. due_fires already consumed them,
-        // so they have to be delivered here.
-        if running.swap(true, Ordering::SeqCst) {
-            for fire in &fires {
-                let _ = steer.submit(&render_cron_fire_xml(fire));
-            }
-            for fire in &fires {
-                self.notify_cron(thread_id, fire).await;
-            }
+            running.store(false, Ordering::SeqCst);
             return;
         }
         for fire in &fires {
@@ -1338,9 +1327,9 @@ async fn open_thread(
     let cron = Arc::new(Mutex::new(CronStore::with_dir(cron_dir)));
 
     let mut agent = Agent::new(provider, tools, "You are LMcode.", cwd.to_path_buf());
-    let window = configured_context_window(model);
+    let (window, max_output) = configured_context_limits(model);
     if window > 0 {
-        agent.set_compaction_limits(window, 0);
+        agent.set_compaction_limits(window, max_output);
     }
     if let Ok(config) = load_config(None) {
         agent.apply_permission_config(&config);
@@ -1456,14 +1445,36 @@ fn config_read(params: &Value) -> Result<Value, RpcError> {
 fn config_write(params: &Value) -> Result<Value, RpcError> {
     let text = require_str(params, "text")?;
     let path = config_path(params);
-    let temp = path.with_extension("toml.checking");
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(failed)?;
+    }
+    let temp = path.with_extension(format!("toml.checking.{}", std::process::id()));
     std::fs::write(&temp, text).map_err(failed)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
+    }
     if let Err(error) = load_config(Some(&temp)) {
         let _ = std::fs::remove_file(&temp);
         return Err(failed(error));
     }
-    std::fs::write(&path, text).map_err(failed)?;
-    let _ = std::fs::remove_file(&temp);
+    if let Err(rename_err) = std::fs::rename(&temp, &path) {
+        // On Windows `rename` does not overwrite an existing destination.
+        #[cfg(windows)]
+        {
+            let _ = rename_err;
+            std::fs::write(&path, text).map_err(failed)?;
+            let _ = std::fs::remove_file(&temp);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::fs::remove_file(&temp);
+            return Err(failed(rename_err));
+        }
+    }
     Ok(json!({"path": path.display().to_string()}))
 }
 
@@ -2252,16 +2263,22 @@ fn require_bool(params: &Value, key: &str) -> Result<bool, RpcError> {
         .ok_or_else(|| RpcError::params(format!("missing `{key}`")))
 }
 
-fn configured_context_window(model: &str) -> u64 {
+fn configured_context_limits(model: &str) -> (u64, u64) {
     load_config(None)
         .ok()
         .and_then(|config| {
-            config
-                .models
-                .get(model)
-                .and_then(|alias| alias.max_context_size)
+            config.models.get(model).map(|alias| {
+                (
+                    alias.max_context_size.unwrap_or(0),
+                    alias.max_output_size.unwrap_or(8192),
+                )
+            })
         })
-        .unwrap_or(0)
+        .unwrap_or((0, 8192))
+}
+
+fn configured_context_window(model: &str) -> u64 {
+    configured_context_limits(model).0
 }
 
 fn image_urls(params: &Value) -> Vec<String> {

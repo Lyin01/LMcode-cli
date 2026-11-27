@@ -136,8 +136,42 @@ fn write_line(value: &serde_json::Value) {
 pub struct StreamJsonCommand {
     pub resume: Option<String>,
     pub model: Option<String>,
+    pub system_prompt: Option<String>,
     pub append_system_prompt: Option<String>,
+    pub permission_mode: Option<String>,
+    pub allowed_tools: Option<String>,
+    pub disallowed_tools: Option<String>,
+    pub max_context_tokens: Option<u64>,
     pub skills_dirs: Vec<std::path::PathBuf>,
+}
+
+fn parse_tool_list(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or("")
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn filter_tools(
+    tools: Vec<std::sync::Arc<dyn lmcode_core::tools::Tool>>,
+    allowed: &[String],
+    disallowed: &[String],
+) -> Vec<std::sync::Arc<dyn lmcode_core::tools::Tool>> {
+    tools
+        .into_iter()
+        .filter(|tool| {
+            let name = tool.name();
+            if !allowed.is_empty() && !allowed.iter().any(|a| a.eq_ignore_ascii_case(name)) {
+                return false;
+            }
+            if disallowed.iter().any(|d| d.eq_ignore_ascii_case(name)) {
+                return false;
+            }
+            true
+        })
+        .collect()
 }
 
 /// Hidden `lm stream-json` entry point: reads stream-json user messages on
@@ -149,10 +183,12 @@ pub async fn run_stream_json(command: StreamJsonCommand) -> anyhow::Result<()> {
 
     let config = lmcode_core::config::load_config(None)?;
     let resolved = lmcode_core::config::resolve_model(&config, command.model.as_deref())?;
+    let max_context_size = command.max_context_tokens.or(resolved.max_context_size);
+    let max_output_size = resolved.max_output_size;
     let provider = lmcode_llm::providers::create_provider(resolved.into_provider_config())?;
 
     let cwd = std::env::current_dir()?;
-    let tools: Vec<std::sync::Arc<dyn lmcode_core::tools::Tool>> = vec![
+    let base_tools: Vec<std::sync::Arc<dyn lmcode_core::tools::Tool>> = vec![
         std::sync::Arc::new(lmcode_core::tools::ReadTool),
         std::sync::Arc::new(lmcode_core::tools::BashTool::new()),
         std::sync::Arc::new(lmcode_core::tools::WriteTool),
@@ -160,8 +196,17 @@ pub async fn run_stream_json(command: StreamJsonCommand) -> anyhow::Result<()> {
         std::sync::Arc::new(lmcode_core::tools::GrepTool),
         std::sync::Arc::new(lmcode_core::tools::GlobTool),
     ];
+    let allowed = parse_tool_list(command.allowed_tools.as_deref());
+    let disallowed = parse_tool_list(command.disallowed_tools.as_deref());
+    let tools = filter_tools(base_tools, &allowed, &disallowed);
 
-    let mut system_prompt = SYSTEM_PROMPT.to_string();
+    let mut system_prompt = command
+        .system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(SYSTEM_PROMPT)
+        .to_string();
     if let Some(extra) = &command.append_system_prompt {
         system_prompt.push_str("\n\n");
         system_prompt.push_str(extra);
@@ -178,6 +223,24 @@ pub async fn run_stream_json(command: StreamJsonCommand) -> anyhow::Result<()> {
 
     let mut agent = lmcode_core::agent::Agent::new(provider, tools, system_prompt, cwd.clone());
     agent.apply_permission_config(&config);
+    if let Some(mode) = command.permission_mode.as_deref() {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "yolo" | "bypasspermissions" | "bypass-permissions" => {
+                agent.set_permission_mode(lmcode_core::config::PermissionMode::Yolo);
+            }
+            "auto" | "acceptedits" | "accept-edits" => {
+                agent.set_permission_mode(lmcode_core::config::PermissionMode::Auto);
+            }
+            "manual" | "default" => {
+                agent.set_permission_mode(lmcode_core::config::PermissionMode::Manual);
+            }
+            _ => {}
+        }
+    }
+    agent.set_compaction_limits(
+        max_context_size.unwrap_or(0),
+        max_output_size.unwrap_or(8192),
+    );
     if let Some(id) = &command.resume {
         let store = lmcode_core::session::SessionStore::new();
         match store.load(&cwd, id) {

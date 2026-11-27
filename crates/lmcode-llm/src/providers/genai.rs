@@ -51,7 +51,7 @@ impl GenaiProvider {
                 .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
             api_key: config.api_key,
             headers: config.headers,
-            client: reqwest::Client::new(),
+            client: super::build_http_client(),
         })
     }
 }
@@ -153,10 +153,13 @@ pub(crate) fn build_parts_stream(
                         for event in state.parser.push(&tail) {
                             handle_sse_data(&mut state, &event.data);
                         }
-                        if let Some(item) = state.pending.pop_front() {
-                            state.finished = true;
-                            return Some((item, state));
-                        }
+                    }
+                    if let Some(event) = state.parser.finish() {
+                        handle_sse_data(&mut state, &event.data);
+                    }
+                    state.finished = true;
+                    if let Some(item) = state.pending.pop_front() {
+                        return Some((item, state));
                     }
                     return None;
                 }
@@ -190,12 +193,33 @@ fn handle_sse_data(state: &mut StreamState, data: &str) {
         return;
     };
 
+    if let Some(error) = value.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| error.to_string());
+        let code = error.get("code").and_then(Value::as_u64);
+        let err = match code {
+            Some(status @ (429 | 500 | 502 | 503 | 504)) => LlmError::Api {
+                status: status as u16,
+                message,
+                retry_after_ms: None,
+            },
+            _ => LlmError::Stream(message),
+        };
+        state.pending.push_back(Err(err));
+        state.finished = true;
+        return;
+    }
+
     if let Some(usage) = value.get("usageMetadata") {
         let mut summary = state.summary.lock().unwrap();
         summary.usage = Some(TokenUsage {
             input_tokens: usage["promptTokenCount"].as_u64().unwrap_or(0),
             output_tokens: usage["candidatesTokenCount"].as_u64().unwrap_or(0),
             cache_read_tokens: usage["cachedContentTokenCount"].as_u64(),
+            cache_creation_tokens: None,
         });
     }
 
@@ -398,6 +422,15 @@ fn build_contents(history: &[Message]) -> Vec<Value> {
             }
         }
     }
+    if contents.first().and_then(|entry| entry["role"].as_str()) == Some("model") {
+        contents.insert(
+            0,
+            json!({
+                "role": "user",
+                "parts": [{ "text": "[Conversation context compacted]" }],
+            }),
+        );
+    }
     contents
 }
 
@@ -455,10 +488,18 @@ pub(crate) fn convert_media_url(url: &str, fallback_mime_type: &str) -> Value {
 }
 
 pub(crate) fn extract_error_message(body: &str) -> String {
-    if let Ok(value) = serde_json::from_str::<Value>(body)
-        && let Some(message) = value.pointer("/error/message").and_then(Value::as_str)
-    {
-        return message.to_string();
+    if let Ok(value) = serde_json::from_str::<Value>(body) {
+        if let Some(message) = value.pointer("/error/message").and_then(Value::as_str) {
+            return message.to_string();
+        }
+        if let Some(message) = value
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.pointer("/error/message"))
+            .and_then(Value::as_str)
+        {
+            return message.to_string();
+        }
     }
     let trimmed = body.trim();
     if trimmed.is_empty() {

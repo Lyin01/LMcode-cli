@@ -16,7 +16,10 @@ export class PlanMode {
   protected _planId: null | string = null;
   protected _planFilePath: PlanFilePath = null;
 
-  constructor(protected readonly agent: Agent) {}
+  constructor(
+    protected readonly agent: Agent,
+    protected readonly parent?: PlanMode,
+  ) {}
 
   createPlanId(): string {
     return generateHeroSlug(randomUUID(), new Set());
@@ -95,12 +98,12 @@ export class PlanMode {
     this.agent.emitStatusUpdated();
   }
 
-  get isActive() {
-    return this._isActive;
+  get isActive(): boolean {
+    return this._isActive || this.parent?.isActive === true;
   }
 
   get planFilePath(): PlanFilePath {
-    return this._planFilePath;
+    return this._planFilePath ?? this.parent?.planFilePath ?? null;
   }
 
   async data(): Promise<PlanData> {

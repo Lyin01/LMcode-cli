@@ -47,85 +47,197 @@ fn render_transcript(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(paragraph, area);
 }
 
-/// Flatten the transcript into renderable lines for the given width.
-pub fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+fn entry_fingerprint(entry: &TranscriptEntry) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match entry {
+        TranscriptEntry::User(text) => {
+            0u8.hash(&mut hasher);
+            text.hash(&mut hasher);
+        }
+        TranscriptEntry::Assistant { text, thinking } => {
+            1u8.hash(&mut hasher);
+            text.hash(&mut hasher);
+            thinking.hash(&mut hasher);
+        }
+        TranscriptEntry::Tool {
+            name,
+            arguments,
+            result,
+        } => {
+            2u8.hash(&mut hasher);
+            name.hash(&mut hasher);
+            arguments.hash(&mut hasher);
+            if let Some(res) = result {
+                res.ok.hash(&mut hasher);
+                res.text.hash(&mut hasher);
+            } else {
+                0u8.hash(&mut hasher);
+            }
+        }
+        TranscriptEntry::Notice(text) => {
+            3u8.hash(&mut hasher);
+            text.hash(&mut hasher);
+        }
+        TranscriptEntry::Error(text) => {
+            4u8.hash(&mut hasher);
+            text.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+fn render_entry(entry: &TranscriptEntry, width: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for entry in &app.transcript {
-        match entry {
-            TranscriptEntry::User(text) => {
-                for (index, line) in wrap_text(text, width.saturating_sub(2))
-                    .into_iter()
-                    .enumerate()
-                {
-                    let prefix = if index == 0 { "❯ " } else { "  " };
-                    lines.push(Line::from(vec![
-                        Span::styled(prefix, Style::default().fg(Color::Cyan)),
-                        Span::raw(line),
-                    ]));
-                }
-            }
-            TranscriptEntry::Assistant { text, thinking } => {
-                if !thinking.is_empty() {
-                    for line in wrap_text(thinking, width.saturating_sub(4)) {
-                        lines.push(Line::from(Span::styled(
-                            format!("  💭 {line}"),
-                            Style::default().fg(Color::DarkGray),
-                        )));
-                    }
-                }
-                for line in crate::markdown::render_markdown(text, width) {
-                    lines.push(line);
-                }
-            }
-            TranscriptEntry::Tool {
-                name,
-                arguments,
-                result,
-            } => {
-                let budget = width.saturating_sub(name.chars().count() + 6).max(8);
-                let args = truncate_chars(arguments, budget);
+    match entry {
+        TranscriptEntry::User(text) => {
+            for (index, line) in wrap_text(text, width.saturating_sub(2))
+                .into_iter()
+                .enumerate()
+            {
+                let prefix = if index == 0 { "❯ " } else { "  " };
                 lines.push(Line::from(vec![
-                    Span::styled("  ⚙ ", Style::default().fg(Color::Yellow)),
-                    Span::styled(
-                        name.clone(),
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!(" {args}"), Style::default().fg(Color::DarkGray)),
+                    Span::styled(prefix, Style::default().fg(Color::Cyan)),
+                    Span::raw(line),
                 ]));
-                if let Some(result) = result {
-                    let (mark, color) = if result.ok {
-                        ("✓", Color::Green)
-                    } else {
-                        ("✗", Color::Red)
-                    };
-                    lines.push(Line::from(Span::styled(
-                        format!("    {mark} {name}"),
-                        Style::default().fg(color),
-                    )));
-                    lines.extend(crate::diff::render_tool_result(&result.text, width));
-                }
             }
-            TranscriptEntry::Notice(text) => {
-                for line in wrap_text(text, width.saturating_sub(2)) {
+        }
+        TranscriptEntry::Assistant { text, thinking } => {
+            if !thinking.is_empty() {
+                for line in wrap_text(thinking, width.saturating_sub(4)) {
                     lines.push(Line::from(Span::styled(
-                        format!("  {line}"),
+                        format!("  💭 {line}"),
                         Style::default().fg(Color::DarkGray),
                     )));
                 }
             }
-            TranscriptEntry::Error(text) => {
-                for line in wrap_text(text, width.saturating_sub(2)) {
-                    lines.push(Line::from(Span::styled(
-                        format!("  error: {line}"),
-                        Style::default().fg(Color::Red),
-                    )));
-                }
+            for line in crate::markdown::render_markdown(text, width) {
+                lines.push(line);
+            }
+        }
+        TranscriptEntry::Tool {
+            name,
+            arguments,
+            result,
+        } => {
+            let budget = width.saturating_sub(name.chars().count() + 6).max(8);
+            let clean_args = crate::markdown::sanitize_terminal_text(arguments).replace('\n', " ");
+            let args = truncate_chars(&clean_args, budget);
+            lines.push(Line::from(vec![
+                Span::styled("  ⚙ ", Style::default().fg(Color::Yellow)),
+                Span::styled(
+                    name.clone(),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" {args}"), Style::default().fg(Color::DarkGray)),
+            ]));
+            if let Some(result) = result {
+                let (mark, color) = if result.ok {
+                    ("✓", Color::Green)
+                } else {
+                    ("✗", Color::Red)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("    {mark} {name}"),
+                    Style::default().fg(color),
+                )));
+                lines.extend(crate::diff::render_tool_result(&result.text, width));
+            }
+        }
+        TranscriptEntry::Notice(text) => {
+            for line in wrap_text(text, width.saturating_sub(2)) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {line}"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+        TranscriptEntry::Error(text) => {
+            for line in wrap_text(text, width.saturating_sub(2)) {
+                lines.push(Line::from(Span::styled(
+                    format!("  error: {line}"),
+                    Style::default().fg(Color::Red),
+                )));
             }
         }
     }
     lines
+}
+
+/// Flatten the transcript into renderable lines for the given width, reusing
+/// cached per-entry lines when width and entry content are unchanged.
+pub fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let mut cache = app.render_cache.borrow_mut();
+    if cache.width != width {
+        cache.width = width;
+        cache.entries.clear();
+    }
+    cache.entries.truncate(app.transcript.len());
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (index, entry) in app.transcript.iter().enumerate() {
+        let fp = entry_fingerprint(entry);
+        let needs_render = cache
+            .entries
+            .get(index)
+            .is_none_or(|cached| cached.fingerprint != fp);
+        if needs_render {
+            let rendered = render_entry(entry, width);
+            if index < cache.entries.len() {
+                cache.entries[index] = crate::app::CachedEntry {
+                    fingerprint: fp,
+                    lines: rendered,
+                };
+            } else {
+                cache.entries.push(crate::app::CachedEntry {
+                    fingerprint: fp,
+                    lines: rendered,
+                });
+            }
+        }
+        lines.extend(cache.entries[index].lines.iter().cloned());
+    }
+    lines
+}
+
+/// Slice a single-line input buffer horizontally around the cursor so long
+/// prompts remain visible inside `viewport_width` columns. Returns the visible
+/// text slice and the cursor's column offset within the viewport.
+pub fn visible_input_slice(
+    text: &str,
+    cursor_chars: usize,
+    viewport_width: usize,
+) -> (String, u16) {
+    let viewport = viewport_width.max(1);
+    let chars: Vec<(char, usize)> = text
+        .chars()
+        .map(|ch| (ch, UnicodeWidthChar::width(ch).unwrap_or(1).max(1)))
+        .collect();
+    let cursor = cursor_chars.min(chars.len());
+    let cursor_col: usize = chars[..cursor].iter().map(|(_, w)| *w).sum();
+    let max_cursor_col = viewport.saturating_sub(1);
+    let scroll_cols = cursor_col.saturating_sub(max_cursor_col);
+
+    let mut visible = String::new();
+    let mut col = 0usize;
+    let mut visible_width = 0usize;
+    for (ch, w) in chars {
+        let next_col = col + w;
+        if next_col <= scroll_cols {
+            col = next_col;
+            continue;
+        }
+        if visible_width + w > viewport {
+            break;
+        }
+        visible.push(ch);
+        visible_width += w;
+        col = next_col;
+    }
+    let rel_cursor = cursor_col.saturating_sub(scroll_cols).min(max_cursor_col);
+    (visible, rel_cursor as u16)
 }
 
 fn render_input(frame: &mut Frame, app: &App, area: Rect) {
@@ -143,16 +255,11 @@ fn render_input(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let text = app.input.buffer();
-    frame.render_widget(Paragraph::new(text), inner);
+    let (visible, rel_cursor) =
+        visible_input_slice(app.input.buffer(), app.input.cursor(), inner.width as usize);
+    frame.render_widget(Paragraph::new(visible), inner);
 
-    // Cursor position: display width of the text before the cursor.
-    let before_cursor: String = text.chars().take(app.input.cursor()).collect();
-    let cursor_width: u16 = before_cursor
-        .chars()
-        .map(|character| UnicodeWidthChar::width(character).unwrap_or(1).max(1) as u16)
-        .sum();
-    let cursor_x = (inner.x + cursor_width).min(inner.x + inner.width.saturating_sub(1));
+    let cursor_x = (inner.x + rel_cursor).min(inner.x + inner.width.saturating_sub(1));
     frame.set_cursor_position(Position::new(cursor_x, inner.y));
 }
 
@@ -380,11 +487,13 @@ fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
     Rect::new(x, y, width, height.min(area.height))
 }
 
-/// Wrap text to `width` display columns, preserving explicit newlines.
+/// Wrap text to `width` display columns, preserving explicit newlines and
+/// sanitizing tabs and ANSI control sequences.
 pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let sanitized = crate::markdown::sanitize_terminal_text(text);
     let width = width.max(1);
     let mut result = Vec::new();
-    for raw_line in text.split('\n') {
+    for raw_line in sanitized.split('\n') {
         if raw_line.is_empty() {
             result.push(String::new());
             continue;
@@ -434,6 +543,25 @@ mod tests {
     #[test]
     fn wrap_never_loops_on_oversized_characters() {
         assert_eq!(wrap_text("你", 1), vec!["你"]);
+    }
+
+    #[test]
+    fn wrap_sanitizes_tabs_and_ansi_escape_sequences() {
+        assert_eq!(
+            wrap_text("\x1b[31mred\x1b[0m\ttext", 40),
+            vec!["red    text"]
+        );
+    }
+
+    #[test]
+    fn visible_input_scrolls_horizontally_when_cursor_exceeds_viewport() {
+        let (slice, cursor_x) = visible_input_slice("abcdefghij", 10, 5);
+        assert_eq!(slice, "ghij");
+        assert_eq!(cursor_x, 4);
+
+        let (slice, cursor_x) = visible_input_slice("abcdefghij", 2, 5);
+        assert_eq!(slice, "abcde");
+        assert_eq!(cursor_x, 2);
     }
 
     #[test]

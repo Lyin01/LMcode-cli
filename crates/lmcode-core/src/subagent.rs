@@ -70,10 +70,30 @@ impl SubagentProfile {
         }
     }
 
-    /// Whether the profile may use a given tool (collaboration tools are
-    /// never available inside a subagent — no recursive delegation).
+    /// Whether the profile may use a given tool (collaboration tools and
+    /// main-agent lifecycle/memory/interactive tools are never available inside
+    /// a subagent — no recursive delegation or session state mutation).
     pub fn allows(self, tool: &dyn Tool) -> bool {
-        if tool.name() == "Agent" || tool.name() == "WolfPack" {
+        const MAIN_AGENT_ONLY_TOOLS: &[&str] = &[
+            "Agent",
+            "WolfPack",
+            "EnterPlanMode",
+            "ExitPlanMode",
+            "CreateGoal",
+            "UpdateGoal",
+            "GetGoal",
+            "SetGoalBudget",
+            "WriteGoalNote",
+            "CronCreate",
+            "CronList",
+            "CronDelete",
+            "MemoryWrite",
+            "MemoryEdit",
+            "MemoryConsolidatePlan",
+            "MemoryConsolidateApply",
+            "AskUserQuestion",
+        ];
+        if MAIN_AGENT_ONLY_TOOLS.contains(&tool.name()) {
             return false;
         }
         match self {
@@ -372,5 +392,48 @@ mod tests {
         assert!(SubagentProfile::Explore.allows(&glob));
         assert!(SubagentProfile::Plan.allows(&read));
         assert!(SubagentProfile::Verify.allows(&read));
+    }
+
+    #[test]
+    fn main_agent_only_tools_are_blocked_for_all_profiles() {
+        let forbidden = [
+            "EnterPlanMode",
+            "ExitPlanMode",
+            "CreateGoal",
+            "GetGoal",
+            "SetGoalBudget",
+            "UpdateGoal",
+            "WriteGoalNote",
+            "CronCreate",
+            "CronDelete",
+            "CronList",
+            "MemoryWrite",
+            "MemoryEdit",
+            "MemoryConsolidatePlan",
+            "MemoryConsolidateApply",
+            "AskUserQuestion",
+            "Agent",
+            "WolfPack",
+        ];
+        let profiles = [
+            SubagentProfile::Explore,
+            SubagentProfile::Plan,
+            SubagentProfile::Verify,
+            SubagentProfile::Writer,
+            SubagentProfile::Coder,
+        ];
+        for name in forbidden {
+            let tool = FakeTool {
+                name,
+                read_only: true,
+            };
+            for profile in profiles {
+                assert!(
+                    !profile.allows(&tool),
+                    "profile {:?} must block main-agent tool `{name}`",
+                    profile
+                );
+            }
+        }
     }
 }

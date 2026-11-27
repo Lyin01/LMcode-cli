@@ -241,6 +241,7 @@ function toLiumirProviderConfig(
         baseUrl: providerValue(provider.baseUrl, provider.env, 'OPENAI_BASE_URL'),
         apiKey: providerApiKey(provider),
         reasoningKey,
+        ...(promptCacheKey !== undefined ? { promptCacheKey } : {}),
         ...(maxOutputSize !== undefined ? { maxTokens: maxOutputSize } : {}),
         ...defaultHeadersField(provider.customHeaders),
       };
@@ -250,7 +251,10 @@ function toLiumirProviderConfig(
         model,
         baseUrl: providerValue(provider.baseUrl, provider.env, 'LMCODE_BASE_URL'),
         apiKey: providerApiKey(provider),
-        generationKwargs: { prompt_cache_key: promptCacheKey },
+        generationKwargs: {
+          prompt_cache_key: promptCacheKey,
+          ...(maxOutputSize !== undefined ? { max_completion_tokens: maxOutputSize } : {}),
+        },
         ...defaultHeadersField({ ...lmcodeRequestHeaders, ...provider.customHeaders }),
       };
     case 'google-genai':
@@ -258,6 +262,7 @@ function toLiumirProviderConfig(
         type: 'google-genai',
         model,
         apiKey: providerApiKey(provider),
+        ...(maxOutputSize !== undefined ? { maxOutputTokens: maxOutputSize } : {}),
       };
     case 'openai_responses':
       return {
@@ -265,6 +270,7 @@ function toLiumirProviderConfig(
         model,
         baseUrl: providerValue(provider.baseUrl, provider.env, 'OPENAI_BASE_URL'),
         apiKey: providerApiKey(provider),
+        ...(promptCacheKey !== undefined ? { promptCacheKey } : {}),
         ...(maxOutputSize !== undefined ? { maxOutputTokens: maxOutputSize } : {}),
         ...defaultHeadersField(provider.customHeaders),
       };
@@ -277,6 +283,7 @@ function toLiumirProviderConfig(
         apiKey: useServiceAccount ? undefined : providerApiKey(provider),
         project: vertexAIProject(provider),
         location: vertexAILocation(provider),
+        ...(maxOutputSize !== undefined ? { maxOutputTokens: maxOutputSize } : {}),
       };
     }
     default: {

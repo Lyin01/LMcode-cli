@@ -473,14 +473,14 @@ export function SettingsPanel({
           {actionError !== null && (
             <div
               role="alert"
-              className="flex items-center justify-between gap-3 border-b border-[var(--lm-danger)]/25 bg-[var(--lm-danger)]/8 px-6 py-2 text-[12px] text-[var(--lm-danger)]"
+              className="flex items-center justify-between gap-3 border-b border-[var(--lm-error)]/25 bg-[var(--lm-error)]/8 px-6 py-2 text-[12px] text-[var(--lm-error)]"
             >
               <span className="truncate">{actionError}</span>
               <button
                 type="button"
                 onClick={() => setActionError(null)}
                 aria-label="关闭错误提示"
-                className="shrink-0 rounded p-0.5 hover:bg-[var(--lm-danger)]/15"
+                className="shrink-0 rounded p-0.5 hover:bg-[var(--lm-error)]/15"
               >
                 <X size={13} />
               </button>

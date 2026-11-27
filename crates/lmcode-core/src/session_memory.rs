@@ -36,6 +36,9 @@ pub struct SessionMemory {
     events: Vec<SessionEvent>,
     next_sequence: u64,
     last_injected_sequence: i64,
+    /// Set when full compaction fires so the next turn injects a one-shot
+    /// reminder without mutating the prompt on routine uncompacted turns.
+    compacted: bool,
 }
 
 impl Default for SessionMemory {
@@ -45,6 +48,7 @@ impl Default for SessionMemory {
             next_sequence: 0,
             // -1 so the first event (sequence 0) counts as new.
             last_injected_sequence: -1,
+            compacted: false,
         }
     }
 }
@@ -161,11 +165,28 @@ impl SessionMemory {
         }
     }
 
+    /// Mark that context compaction just occurred so the next turn emits a
+    /// one-shot post-compaction running-notes reminder.
+    pub fn mark_compacted(&mut self) {
+        self.compacted = true;
+    }
+
+    /// Emit the running-notes summary only when context compaction just
+    /// occurred, preserving KV-cache prefix stability on normal turns.
+    pub fn consume_post_compaction_summary(&mut self) -> String {
+        if !self.compacted {
+            return String::new();
+        }
+        self.compacted = false;
+        self.summary()
+    }
+
     /// Reset for a new session.
     pub fn clear(&mut self) {
         self.events.clear();
         self.next_sequence = 0;
         self.last_injected_sequence = -1;
+        self.compacted = false;
     }
 }
 

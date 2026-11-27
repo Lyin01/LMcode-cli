@@ -78,6 +78,14 @@ impl Tool for TaskStopTool {
         })
     }
 
+    fn is_state_gated(&self) -> bool {
+        true
+    }
+
+    fn is_available(&self) -> bool {
+        !self.manager.list().is_empty()
+    }
+
     async fn execute(&self, arguments: &Value, _cwd: &Path) -> Result<String, String> {
         let task_id = arguments["task_id"]
             .as_str()

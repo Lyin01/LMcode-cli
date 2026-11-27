@@ -740,13 +740,14 @@ export class MemoryMemoStore {
     if (this.closed || this.closing !== undefined) return;
     await this.init();
     if (this.db === undefined) return;
+    const activeModel = this.embeddingEngine.model ?? 'bge-small-zh-v1.5';
     const rows = this.db
       .prepare(
         `SELECT m.* FROM memos m
-         LEFT JOIN memory_embeddings e ON e.memory_id = m.id
+         LEFT JOIN memory_embeddings e ON e.memory_id = m.id AND e.model = ?
          WHERE e.memory_id IS NULL`,
       )
-      .all() as Array<Record<string, unknown>>;
+      .all(activeModel) as Array<Record<string, unknown>>;
     for (const row of rows) {
       this.scheduleEmbedding(rowToMemo(row));
     }
@@ -972,13 +973,14 @@ export class MemoryMemoStore {
     db: DatabaseSync,
     jobs: readonly EmbeddingJob[],
   ): Promise<'ok' | 'retry-later'> {
-    // Collect memos that still need embeddings.
+    // Collect memos that still need embeddings for the active model.
+    const engineModel = engine.model ?? 'bge-small-zh-v1.5';
     const pending: EmbeddingJob[] = [];
     for (const job of jobs) {
       if (this.embeddingJobs.get(job.id) !== job) continue;
       const row = db
-        .prepare('SELECT memory_id FROM memory_embeddings WHERE memory_id = ?')
-        .get(job.id);
+        .prepare('SELECT memory_id FROM memory_embeddings WHERE memory_id = ? AND model = ?')
+        .get(job.id, engineModel);
       if (row !== undefined) {
         this.embeddingJobs.delete(job.id);
         continue;
@@ -1023,7 +1025,6 @@ export class MemoryMemoStore {
     const insert = db.prepare(
       'INSERT OR REPLACE INTO memory_embeddings (memory_id, embedding_json, model, created_at) VALUES (?, ?, ?, ?)',
     );
-    const engineModel = engine.model ?? 'bge-small-zh-v1.5';
     const now = Date.now();
     const ready: Array<{ job: EmbeddingJob; vector: Float32Array }> = [];
     for (let index = 0; index < pending.length; index += 1) {
@@ -1040,7 +1041,7 @@ export class MemoryMemoStore {
     }
     if (ready.length === 0) return 'ok';
 
-    db.exec('BEGIN TRANSACTION');
+    db.exec('BEGIN IMMEDIATE');
     try {
       for (const { job, vector } of ready) {
         insert.run(
@@ -1056,7 +1057,7 @@ export class MemoryMemoStore {
       }
       return 'ok';
     } catch (error) {
-      db.exec('ROLLBACK');
+      safeRollback(db);
       throw new Error('Failed to persist memory embeddings', { cause: error });
     }
   }

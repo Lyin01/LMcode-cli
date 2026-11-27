@@ -53,41 +53,64 @@ export function FileActionMenu({ state, onClose }: FileActionMenuProps) {
     }
   }, [onClose])
 
+  const closeTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current)
+    }
+  }, [])
+
   const runAction = useCallback(
     async (action: MenuAction): Promise<void> => {
       const { path } = state
+      if (action === 'copy') {
+        try {
+          await navigator.clipboard.writeText(path)
+          setCopied(true)
+          if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current)
+          closeTimerRef.current = window.setTimeout(() => {
+            onClose()
+          }, 450)
+        } catch (error) {
+          console.error('copy path failed:', error)
+          reportFileActionError(`复制路径失败：${error instanceof Error ? error.message : String(error)}`)
+          onClose()
+        }
+        return
+      }
       onClose()
       try {
         switch (action) {
           case 'open':
             await openFileWithSystem(path)
             break
-          case 'reveal':
-            await window.lmcodeAPI.showItemInFolder(path)
+          case 'reveal': {
+            const err = await window.lmcodeAPI.showItemInFolder(path)
+            if (typeof err === 'string' && err.length > 0) reportFileActionError(err)
             break
-          case 'vscode':
-            await window.lmcodeAPI.openInVscode(path)
+          }
+          case 'vscode': {
+            const err = await window.lmcodeAPI.openInVscode(path)
+            if (typeof err === 'string' && err.length > 0) reportFileActionError(err)
             break
-          case 'copy':
-            await navigator.clipboard.writeText(path)
-            setCopied(true)
-            window.setTimeout(() => setCopied(false), 1500)
-            break
+          }
         }
       } catch (error) {
         console.error('file action failed:', error)
+        reportFileActionError(`文件操作失败：${error instanceof Error ? error.message : String(error)}`)
       }
     },
     [state, onClose],
   )
 
-  // 靠近右/下边缘时向内翻转，避免菜单被窗口裁掉。
+  // 靠近窗口边缘时向内翻转并夹紧到 >= 8px，避免菜单被裁切或跑出视口外。
   const estimateWidth = 190
   const estimateHeight = MENU_ITEMS.length * 32 + 12
   const usageBar = document.querySelector<HTMLElement>('[data-lm-global-usage="true"]')
   const availableBottom = usageBar?.getBoundingClientRect().top ?? window.innerHeight
-  const left = Math.min(state.x, window.innerWidth - estimateWidth - 8)
-  const top = Math.min(state.y, availableBottom - estimateHeight - 8)
+  const left = Math.max(8, Math.min(state.x, window.innerWidth - estimateWidth - 8))
+  const top = Math.max(8, Math.min(state.y, availableBottom - estimateHeight - 8))
 
   return createPortal(
     <div

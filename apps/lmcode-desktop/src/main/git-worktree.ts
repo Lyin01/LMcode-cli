@@ -84,11 +84,29 @@ export async function resolveGitWorktree(
   return worktree
 }
 
-export async function createGitWorktree(
+export async function removeGitWorktree(
+  workDir: string,
+  worktreePath: string,
+  branchToDelete?: string,
+): Promise<void> {
+  const snapshot = await inspectGitRepository(workDir).catch(() => undefined)
+  const root = snapshot?.isRepository && snapshot.root ? snapshot.root : workDir
+  await runGitCommand(root, ['worktree', 'remove', '--force', worktreePath]).catch(() => undefined)
+  if (branchToDelete) {
+    await runGitCommand(root, ['branch', '-D', branchToDelete]).catch(() => undefined)
+  }
+}
+
+export interface CreatedGitWorktree {
+  readonly worktree: GitWorktreeInfo
+  readonly createdBranch: boolean
+}
+
+export async function createGitWorktreeWithMeta(
   workDir: string,
   storageRoot: string,
   branchName: string,
-): Promise<GitWorktreeInfo> {
+): Promise<CreatedGitWorktree> {
   const branch = branchName.trim()
   if (!branch) throw new Error('请输入工作树分支名称')
 
@@ -113,9 +131,6 @@ export async function createGitWorktree(
     .slice(0, 10)
   const baseDir = path.join(storageRoot, 'worktrees', `${repositoryName}-${repositoryKey}`)
   await fs.mkdir(baseDir, { recursive: true })
-  // Reserve the target path atomically before Git ever sees it: concurrent
-  // requests for the same branch can no longer share a candidate, and the
-  // lock is held until registration and discovery below have finished.
   const reservation = await reserveWorktreePath(baseDir, branch)
   const targetPath = reservation.path
   try {
@@ -125,13 +140,12 @@ export async function createGitWorktree(
       '--quiet',
       `refs/heads/${branch}`,
     ])
+    const createdBranch = !branchExists.ok
     const args = branchExists.ok
       ? ['worktree', 'add', targetPath, branch]
       : ['worktree', 'add', '-b', branch, targetPath, 'HEAD']
     const result = await runGitCommand(snapshot.root, args)
     if (!result.ok) {
-      // Only remove the directory while it is still empty — a competing
-      // request may have legitimately populated it by now.
       await removeEmptyWorktreeDirectory(targetPath).catch(() => undefined)
       throw gitError(result.stderr, '无法创建 Git 工作树')
     }
@@ -139,8 +153,17 @@ export async function createGitWorktree(
     const worktrees = await listGitWorktrees(targetPath)
     const created = await findWorktreeByPath(worktrees, targetPath)
     if (!created) throw new Error('Git 已创建工作树，但无法从列表中读取它')
-    return created
+    return { worktree: created, createdBranch }
   } finally {
     await reservation.release().catch(() => undefined)
   }
+}
+
+export async function createGitWorktree(
+  workDir: string,
+  storageRoot: string,
+  branchName: string,
+): Promise<GitWorktreeInfo> {
+  const { worktree } = await createGitWorktreeWithMeta(workDir, storageRoot, branchName)
+  return worktree
 }

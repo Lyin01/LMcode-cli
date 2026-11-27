@@ -297,6 +297,7 @@ export interface OpenAIResponsesOptions {
   baseUrl?: string | undefined;
   model: string;
   maxOutputTokens?: number | undefined;
+  promptCacheKey?: string | undefined;
   httpClient?: unknown;
   defaultHeaders?: Record<string, string>;
   toolMessageConversion?: ToolMessageConversion | undefined;
@@ -305,6 +306,7 @@ export interface OpenAIResponsesOptions {
 
 export interface OpenAIResponsesGenerationKwargs {
   max_output_tokens?: number | undefined;
+  prompt_cache_key?: string | undefined;
   temperature?: number | undefined;
   top_p?: number | undefined;
   reasoning_effort?: string | undefined;
@@ -909,6 +911,9 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
 
     if (options.maxOutputTokens !== undefined) {
       this._generationKwargs.max_output_tokens = options.maxOutputTokens;
+    }
+    if (options.promptCacheKey !== undefined && options.promptCacheKey.length > 0) {
+      this._generationKwargs.prompt_cache_key = options.promptCacheKey;
     }
 
     this._client = this._apiKey === undefined ? undefined : this._buildClient(this._apiKey);

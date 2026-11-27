@@ -40,11 +40,15 @@ impl HttpMcpClient {
                 message: "http transport requires a `url`".to_string(),
             });
         };
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Ok(Self {
             server_name: name.to_string(),
             url,
             headers: config.headers.clone(),
-            client: reqwest::Client::new(),
+            client,
             session_id: None,
             next_id: 1,
             timeout: Duration::from_millis(config.tool_timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS)),
@@ -105,14 +109,18 @@ impl HttpMcpClient {
         Ok(all_tools)
     }
 
+    /// Invoke a tool and return the raw MCP `tools/call` result JSON.
+    pub async fn call_tool_raw(&mut self, name: &str, arguments: Value) -> Result<Value, McpError> {
+        self.request(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
+        .await
+    }
+
     /// Invoke a tool and render its result to plain text.
     pub async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<String, McpError> {
-        let result = self
-            .request(
-                "tools/call",
-                json!({ "name": name, "arguments": arguments }),
-            )
-            .await?;
+        let result = self.call_tool_raw(name, arguments).await?;
         Ok(crate::client::render_tool_result(&result))
     }
 
@@ -309,6 +317,18 @@ async fn parse_sse_response(
                 {
                     return extract_result(value, server_name);
                 }
+            }
+        }
+    }
+    if !pending_utf8.is_empty() {
+        buffer.push_str(&String::from_utf8_lossy(&pending_utf8));
+    }
+    if !buffer.trim().is_empty() {
+        for raw_line in buffer.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if let Some(data) = line.strip_prefix("data:") {
+                let data = data.strip_prefix(' ').unwrap_or(data);
+                data_lines.push(data.to_string());
             }
         }
     }

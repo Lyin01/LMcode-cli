@@ -3,6 +3,8 @@ import {
   ChatProviderError,
   classifyTransportError,
   normalizeAPIStatusError,
+  parseRetryAfterMs,
+  type HeaderSource,
 } from '#/errors';
 import type { Message, StreamedMessagePart, ToolCall } from '#/message';
 import type {
@@ -91,6 +93,7 @@ function normalizeGoogleGenAIFinishReason(raw: unknown): {
 export interface GoogleGenAIOptions {
   apiKey?: string | undefined;
   model: string;
+  maxOutputTokens?: number | undefined;
   vertexai?: boolean | undefined;
   project?: string | undefined;
   location?: string | undefined;
@@ -684,12 +687,38 @@ export class GoogleGenAIStreamedMessage implements StreamedMessage {
   }
 }
 /**
+ * Extract a server-suggested retry delay from a Google GenAI error, checking
+ * response headers first and falling back to Gemini's inline retry delay hint
+ * (e.g. `"Please retry in 12.5s"` or `"retryDelay": "12s"`).
+ */
+function extractGoogleRetryAfterMs(error: unknown): number | undefined {
+  if (typeof error !== 'object' || error === null) return undefined;
+  const record = error as {
+    headers?: HeaderSource;
+    response?: { headers?: HeaderSource };
+    message?: unknown;
+  };
+  const fromHeaders =
+    parseRetryAfterMs(record.headers) ?? parseRetryAfterMs(record.response?.headers);
+  if (fromHeaders !== undefined) return fromHeaders;
+  if (typeof record.message !== 'string') return undefined;
+  const match = /(?:please retry in\s+|retryDelay["']?\s*:\s*["']?)(\d+(?:\.\d+)?)s/i.exec(
+    record.message,
+  );
+  if (match === null) return undefined;
+  const seconds = Number(match[1]);
+  return Number.isFinite(seconds) && seconds >= 0 ? Math.ceil(seconds * 1000) : undefined;
+}
+
+/**
  * Convert a Google GenAI SDK error (or raw Error) to a liumir `ChatProviderError`.
  */
 export function convertGoogleGenAIError(error: unknown): ChatProviderError {
+  const retryAfterMs = extractGoogleRetryAfterMs(error);
+  const statusOptions = retryAfterMs !== undefined ? { retryAfterMs } : undefined;
   // Google SDK's exported ApiError carries an HTTP status code
   if (error instanceof GoogleApiError) {
-    return normalizeAPIStatusError(error.status, error.message);
+    return normalizeAPIStatusError(error.status, error.message, undefined, statusOptions);
   }
   if (error instanceof Error) {
     const transport = classifyTransportError(error);
@@ -697,7 +726,7 @@ export function convertGoogleGenAIError(error: unknown): ChatProviderError {
     // Try to extract status code from unknown error shapes
     const statusCode = (error as { code?: number }).code;
     if (typeof statusCode === 'number') {
-      return normalizeAPIStatusError(statusCode, error.message);
+      return normalizeAPIStatusError(statusCode, error.message, undefined, statusOptions);
     }
     return new ChatProviderError(`GoogleGenAI error: ${error.message}`);
   }
@@ -721,6 +750,9 @@ export class GoogleGenAIChatProvider implements ChatProvider {
     this._vertexai = options.vertexai ?? false;
     this._stream = options.stream ?? true;
     this._generationKwargs = {};
+    if (options.maxOutputTokens !== undefined) {
+      this._generationKwargs.maxOutputTokens = options.maxOutputTokens;
+    }
 
     const apiKey = options.apiKey ?? process.env['GOOGLE_API_KEY'];
     this._apiKey = apiKey === undefined || apiKey.length === 0 ? undefined : apiKey;

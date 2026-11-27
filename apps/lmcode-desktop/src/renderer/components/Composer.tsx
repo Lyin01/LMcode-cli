@@ -24,6 +24,7 @@ import {
   clampSlashIndex,
   moveSlashIndex,
   parseDesktopSlashCommand,
+  parseSkillSlashCommand,
   rankSlashCommands,
   resolveSlashAccept,
   resolveSlashPalette,
@@ -434,6 +435,22 @@ export function Composer({
 
   const executeSlashCommand = useCallback(
     async (input: string): Promise<boolean> => {
+      const skillCommand = parseSkillSlashCommand(input, skills)
+      if (skillCommand !== null) {
+        if (!currentSessionId) return true
+        if (isStreaming) {
+          showNotice('请先停止当前生成再运行技能。', 'error')
+          return true
+        }
+        try {
+          await window.lmcodeAPI.activateSkill(currentSessionId, skillCommand.name, skillCommand.args)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          showNotice(`运行技能 /${skillCommand.name} 失败：${message}`, 'error')
+        }
+        return true
+      }
+
       const command = parseDesktopSlashCommand(input)
       if (command === null) return false
       if (!currentSessionId) return true
@@ -550,6 +567,7 @@ export function Composer({
       sendMessage,
       setMessagesForSession,
       showNotice,
+      skills,
     ],
   )
 
@@ -590,7 +608,7 @@ export function Composer({
     const text = ta.value
     const pendingAttachments = attachmentsRef.current
     if ((!text.trim() && pendingAttachments.length === 0) || attachmentLoadCount > 0) return
-    if (text.trim().startsWith('/') && pendingAttachments.length > 0) {
+    if (/^\/[^\s/]+(?:\s|$)/.test(text.trim()) && pendingAttachments.length > 0) {
       setAttachmentError('斜杠命令不能携带附件，请先移除附件或发送普通消息')
       return
     }

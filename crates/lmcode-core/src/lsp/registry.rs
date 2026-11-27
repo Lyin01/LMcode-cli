@@ -76,7 +76,10 @@ impl LspRegistry {
         );
         let mut clients = self.clients.lock().await;
         if let Some(client) = clients.get(&key) {
-            return Ok(Some(Arc::clone(client)));
+            if client.lock().await.is_alive() {
+                return Ok(Some(Arc::clone(client)));
+            }
+            clients.remove(&key);
         }
         let client =
             LspClient::start(language.command, workspace_root, language.language_id).await?;

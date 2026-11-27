@@ -27,16 +27,17 @@ pub fn render_tool_result(text: &str, width: usize) -> Vec<Line<'static>> {
     if text.is_empty() {
         return Vec::new();
     }
-    let diff = is_diff(text);
+    let sanitized = crate::markdown::sanitize_terminal_text(text);
+    let diff = is_diff(&sanitized);
     let mut lines = Vec::new();
-    for raw_line in text.lines().take(MAX_RESULT_LINES) {
+    for raw_line in sanitized.lines().take(MAX_RESULT_LINES) {
         let style = line_style(raw_line, diff);
         lines.extend(wrap_spans(
             vec![Span::styled(format!("    {raw_line}"), style)],
             width,
         ));
     }
-    let total = text.lines().count();
+    let total = sanitized.lines().count();
     if total > MAX_RESULT_LINES {
         lines.push(Line::from(Span::styled(
             format!("    … ({total} lines total)"),

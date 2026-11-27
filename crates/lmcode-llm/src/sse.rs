@@ -104,6 +104,19 @@ impl SseParser {
         }
         events
     }
+
+    /// Flush any remaining buffered frame at EOF when the server closed the
+    /// stream without a trailing blank line (`\n\n`).
+    pub fn finish(&mut self) -> Option<SseEvent> {
+        if self.buffer.is_empty() {
+            return None;
+        }
+        if self.buffer.contains("\r\n") {
+            self.buffer = self.buffer.replace("\r\n", "\n");
+        }
+        let frame = std::mem::take(&mut self.buffer);
+        parse_frame(&frame)
+    }
 }
 
 fn parse_frame(frame: &str) -> Option<SseEvent> {
@@ -192,5 +205,19 @@ mod tests {
         let mut parser = SseParser::new();
         let events = parser.push("data: [DONE]\n\n");
         assert_eq!(events[0].data, "[DONE]");
+    }
+
+    #[test]
+    fn finish_flushes_trailing_frame_without_blank_line() {
+        let mut parser = SseParser::new();
+        assert!(
+            parser
+                .push("event: message_delta\ndata: {\"ok\":true}")
+                .is_empty()
+        );
+        let flushed = parser.finish().expect("trailing frame should flush");
+        assert_eq!(flushed.event.as_deref(), Some("message_delta"));
+        assert_eq!(flushed.data, "{\"ok\":true}");
+        assert!(parser.finish().is_none());
     }
 }

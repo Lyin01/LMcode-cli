@@ -75,7 +75,7 @@ export class LspTool implements BuiltinTool<LspInput> {
       accesses: ToolAccesses.readFile(path),
       description: `LSP ${args.operation} ${args.path}`,
       approvalRule: this.name,
-      execute: async () =>
+      execute: async ({ signal }) =>
         this.execution(
           args,
           await revalidateRealPathAccessPath(args.path, path, {
@@ -83,11 +83,16 @@ export class LspTool implements BuiltinTool<LspInput> {
             workspace: this.workspace,
             operation: 'read',
           }),
+          signal,
         ),
     };
   }
 
-  private async execution(args: LspInput, safePath: string): Promise<ExecutableToolResult> {
+  private async execution(
+    args: LspInput,
+    safePath: string,
+    signal: AbortSignal,
+  ): Promise<ExecutableToolResult> {
     const client = await this.lspRegistry.getClient(safePath, this.workspace.workspaceDir);
     if (client === undefined) {
       return {
@@ -112,7 +117,7 @@ export class LspTool implements BuiltinTool<LspInput> {
       };
     }
 
-    client.didOpen(safePath, content, languageId);
+    const changed = client.didOpen(safePath, content, languageId);
 
     try {
       switch (args.operation) {
@@ -128,6 +133,7 @@ export class LspTool implements BuiltinTool<LspInput> {
             args.line - 1,
             args.character,
             args.include_declaration ?? false,
+            signal,
           );
           if (locations.length === 0) {
             return { isError: false, output: 'No references found.' };
@@ -144,7 +150,7 @@ export class LspTool implements BuiltinTool<LspInput> {
               output: "'definition' requires both 'line' and 'character'.",
             };
           }
-          const locations = await client.definition(safePath, args.line - 1, args.character);
+          const locations = await client.definition(safePath, args.line - 1, args.character, signal);
           if (locations.length === 0) {
             return { isError: false, output: 'No definition found.' };
           }
@@ -154,7 +160,10 @@ export class LspTool implements BuiltinTool<LspInput> {
           };
         }
         case 'diagnostics': {
-          const diagnostics = await client.diagnostics(safePath);
+          const diagnostics = await client.diagnostics(safePath, 5000, {
+            waitForFresh: changed,
+            signal,
+          });
           if (diagnostics.length === 0) {
             return { isError: false, output: 'No diagnostics for this file.' };
           }

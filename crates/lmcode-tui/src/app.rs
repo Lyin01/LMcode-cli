@@ -243,6 +243,21 @@ pub struct PendingApproval {
     pub respond: oneshot::Sender<bool>,
 }
 
+/// Cached rendered lines for a single transcript entry at a specific width.
+#[derive(Default)]
+pub(crate) struct CachedEntry {
+    pub(crate) fingerprint: u64,
+    pub(crate) lines: Vec<ratatui::text::Line<'static>>,
+}
+
+/// Per-frame transcript rendering cache so streaming tokens only re-render the
+/// modified entry instead of re-parsing the entire conversation every frame.
+#[derive(Default)]
+pub(crate) struct RenderCache {
+    pub(crate) width: usize,
+    pub(crate) entries: Vec<CachedEntry>,
+}
+
 /// Full TUI state.
 pub struct App {
     pub transcript: Vec<TranscriptEntry>,
@@ -270,6 +285,8 @@ pub struct App {
     pub cwd: std::path::PathBuf,
     /// Lazily scanned mention candidates.
     mention_files: Option<Vec<String>>,
+    /// Width-keyed rendered transcript cache.
+    pub(crate) render_cache: std::cell::RefCell<RenderCache>,
 }
 
 impl App {
@@ -291,6 +308,7 @@ impl App {
             mcp_confirm: None,
             cwd: std::path::PathBuf::from("."),
             mention_files: None,
+            render_cache: std::cell::RefCell::new(RenderCache::default()),
         }
     }
 

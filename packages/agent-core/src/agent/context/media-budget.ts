@@ -121,11 +121,23 @@ interface MediaSlot {
  * Returns the input array when nothing needs to change; never mutates the
  * input.
  */
+export interface ApplyMediaBudgetOptions {
+  /**
+   * Monotonic message-index watermark below which tool-result inline images
+   * are always replaced with placeholders so subsequent screenshots do not
+   * shift the eviction frontier (and bust the provider KV prefix cache) on
+   * every turn.
+   */
+  readonly evictToolImagesBeforeIndex?: number | undefined;
+}
+
 export function applyMediaBudget(
   messages: Message[],
   budgetBytes: number,
   toolResultImageLimit: number = DEFAULT_MEDIA_TOOL_RESULT_IMAGE_LIMIT,
+  options?: ApplyMediaBudgetOptions,
 ): Message[] {
+  const evictBefore = options?.evictToolImagesBeforeIndex ?? 0;
   const slots: MediaSlot[] = [];
   for (let messageIndex = messages.length - 1; messageIndex >= 0; messageIndex -= 1) {
     const message = messages[messageIndex]!;
@@ -166,8 +178,11 @@ export function applyMediaBudget(
     if (slot.fromTool && slot.isImage && slot.imagePathKey !== undefined) {
       seenToolImagePaths.add(slot.imagePathKey);
     }
+    const belowWatermark =
+      evictBefore > 0 && slot.fromTool && slot.isImage && slot.messageIndex < evictBefore;
     const eligibleForToolSlot =
-      !slot.fromTool || !slot.isImage || keptToolImages < toolResultImageLimit;
+      !belowWatermark &&
+      (!slot.fromTool || !slot.isImage || keptToolImages < toolResultImageLimit);
     // The newest eligible inline media is exempt from the byte budget so the
     // model keeps sight of the most recent visual state; older parts must fit.
     const keep =

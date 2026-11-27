@@ -117,11 +117,14 @@ const BACKGROUND_AGENT_UNAVAILABLE =
 
 // ── AgentTool class ──────────────────────────────────────────────────
 
+const READ_ONLY_SUBAGENT_PROFILES = new Set(['explore', 'plan']);
+
 export class AgentTool implements BuiltinTool<AgentToolInput> {
   readonly name: string = 'Agent';
   readonly description: string;
   readonly parameters: Record<string, unknown> = toInputJsonSchema(AgentToolInputSchema);
   private readonly allowBackground: boolean;
+  private readonly getCwd?: () => string;
 
   constructor(
     private readonly subagentHost: SessionSubagentHost,
@@ -130,9 +133,11 @@ export class AgentTool implements BuiltinTool<AgentToolInput> {
     options?: {
       allowBackground?: boolean;
       log?: Logger;
+      getCwd?: () => string;
     },
   ) {
     this.allowBackground = options?.allowBackground ?? this.backgroundManager !== undefined;
+    this.getCwd = options?.getCwd;
     const log = options?.log;
     const typeLines = buildSubagentDescriptions(subagents);
     const baseDescription = `${AGENT_DESCRIPTION_BASE}\n\n${
@@ -153,9 +158,16 @@ export class AgentTool implements BuiltinTool<AgentToolInput> {
       profileName = this.subagentHost.getProfileName?.(resumeAgentId) ?? 'subagent';
     }
     const prefix = args.run_in_background === true ? 'Launching background' : 'Launching';
+    const cwd = this.getCwd?.();
+    const accesses =
+      cwd === undefined || cwd.length === 0
+        ? ToolAccesses.none()
+        : READ_ONLY_SUBAGENT_PROFILES.has(profileName.toLowerCase())
+          ? ToolAccesses.readTree(cwd)
+          : ToolAccesses.readWriteTree(cwd);
     return {
       description: `${prefix} ${profileName} agent: ${args.description}`,
-      accesses: ToolAccesses.none(),
+      accesses,
       display: {
         kind: 'agent_call',
         agent_name: profileName,

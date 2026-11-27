@@ -51,9 +51,31 @@ impl StdioMcpClient {
                 message: "stdio transport requires a `command`".to_string(),
             });
         };
-        let mut command = Command::new(executable);
+        let mut command = {
+            #[cfg(windows)]
+            {
+                let lower = executable.to_ascii_lowercase();
+                let needs_cmd = lower.ends_with(".cmd")
+                    || lower.ends_with(".bat")
+                    || matches!(lower.as_str(), "npx" | "npm" | "pnpm" | "yarn");
+                if needs_cmd {
+                    let mut cmd = Command::new("cmd");
+                    cmd.arg("/C").arg(executable).args(&config.args);
+                    cmd
+                } else {
+                    let mut cmd = Command::new(executable);
+                    cmd.args(&config.args);
+                    cmd
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let mut cmd = Command::new(executable);
+                cmd.args(&config.args);
+                cmd
+            }
+        };
         command
-            .args(&config.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -137,14 +159,18 @@ impl StdioMcpClient {
         Ok(all_tools)
     }
 
+    /// Invoke a tool and return the raw MCP `tools/call` result JSON.
+    pub async fn call_tool_raw(&mut self, name: &str, arguments: Value) -> Result<Value, McpError> {
+        self.request(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
+        .await
+    }
+
     /// Invoke a tool and render its result to plain text.
     pub async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<String, McpError> {
-        let result = self
-            .request(
-                "tools/call",
-                json!({ "name": name, "arguments": arguments }),
-            )
-            .await?;
+        let result = self.call_tool_raw(name, arguments).await?;
         Ok(render_tool_result(&result))
     }
 
@@ -201,7 +227,10 @@ impl StdioMcpClient {
         Ok(())
     }
 
-    async fn read_line_until(&mut self, deadline: tokio::time::Instant) -> Result<String, McpError> {
+    async fn read_line_until(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, McpError> {
         let mut line = String::new();
         match tokio::time::timeout_at(deadline, self.stdout.read_line(&mut line)).await {
             Ok(Ok(0)) => Err(McpError::Disconnected(self.server_name.clone())),
@@ -300,6 +329,13 @@ impl McpClient {
         match self {
             Self::Stdio(client) => client.list_tools().await,
             Self::Http(client) => client.list_tools().await,
+        }
+    }
+
+    pub async fn call_tool_raw(&mut self, name: &str, arguments: Value) -> Result<Value, McpError> {
+        match self {
+            Self::Stdio(client) => client.call_tool_raw(name, arguments).await,
+            Self::Http(client) => client.call_tool_raw(name, arguments).await,
         }
     }
 

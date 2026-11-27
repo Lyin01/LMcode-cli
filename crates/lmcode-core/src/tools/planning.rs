@@ -123,6 +123,17 @@ impl Tool for ExitPlanModeTool {
         true
     }
 
+    fn is_state_gated(&self) -> bool {
+        true
+    }
+
+    fn is_available(&self) -> bool {
+        self.plan
+            .try_lock()
+            .map(|guard| guard.is_active())
+            .unwrap_or(true)
+    }
+
     async fn execute(&self, _args: &Value, _cwd: &std::path::Path) -> Result<String, String> {
         let mut plan = self.plan.lock().await;
         if !plan.is_active() {

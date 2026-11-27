@@ -33,9 +33,16 @@ export function RemoteConnectDialog({ open, onClose }: RemoteConnectDialogProps)
     let disposed = false
     setError(null)
     setRepaired(false)
-    void window.lmcodeAPI.getRemoteState().then((next) => {
-      if (!disposed) setState(next)
-    })
+    void window.lmcodeAPI
+      .getRemoteState()
+      .then((next) => {
+        if (!disposed) setState(next)
+      })
+      .catch((loadError: unknown) => {
+        if (!disposed) {
+          setError(loadError instanceof Error ? loadError.message : '读取远程连接状态失败')
+        }
+      })
     void window.lmcodeAPI
       .getRemoteFirewallStatus()
       .then((status) => {
@@ -53,14 +60,15 @@ export function RemoteConnectDialog({ open, onClose }: RemoteConnectDialogProps)
     }
   }, [open])
 
+  const qrTarget = state === null ? null : pairingQrUrl(state)
+
   useEffect(() => {
-    const target = state === null ? null : pairingQrUrl(state)
-    if (target === null) {
+    if (qrTarget === null) {
       setQrUrl(null)
       return
     }
     let disposed = false
-    void QRCode.toDataURL(target, {
+    void QRCode.toDataURL(qrTarget, {
       width: QR_SIZE,
       margin: 1,
       color: { dark: '#1f2937', light: '#ffffff' },
@@ -74,7 +82,7 @@ export function RemoteConnectDialog({ open, onClose }: RemoteConnectDialogProps)
     return () => {
       disposed = true
     }
-  }, [state])
+  }, [qrTarget])
 
   const enable = useCallback(async (): Promise<void> => {
     setBusy(true)

@@ -229,6 +229,13 @@ async function createUntrackedPatch(root: string, filePath: string): Promise<Git
       truncated: false,
     }
   }
+  if (stat.isDirectory()) {
+    return {
+      kind: 'untracked',
+      patch: `Directory ${displayPath(filePath)} is untracked`,
+      truncated: false,
+    }
+  }
 
   if (stat.size > UNTRACKED_PREVIEW_LIMIT_BYTES) {
     return {
@@ -525,8 +532,45 @@ async function discardResolvedChange(
     return
   }
 
-  const hasTrackedSource = change.originalPath !== undefined ||
-    await pathExistsInHead(root, change.path)
+  if (change.originalPath !== undefined) {
+    // Staged rename/copy: the destination path does not exist in HEAD, so
+    // `git restore --source=HEAD -- <dest> <orig>` fails. Unstage + remove the
+    // destination (unless it also exists in HEAD), then restore `originalPath`.
+    const destInHead = await pathExistsInHead(root, change.path)
+    if (!destInHead) {
+      const unstageDest = await runGitCommand(root, [
+        'rm',
+        '--cached',
+        '--ignore-unmatch',
+        '--',
+        change.path,
+      ])
+      if (!unstageDest.ok) throw new Error(userFacingGitError(unstageDest))
+      await trashWorkingTreeEntry(root, change.path, trashItem)
+    } else {
+      const restoreDest = await runGitCommand(root, [
+        'restore',
+        '--source=HEAD',
+        '--staged',
+        '--worktree',
+        '--',
+        change.path,
+      ])
+      if (!restoreDest.ok) throw new Error(userFacingGitError(restoreDest))
+    }
+    const restoreOriginal = await runGitCommand(root, [
+      'restore',
+      '--source=HEAD',
+      '--staged',
+      '--worktree',
+      '--',
+      change.originalPath,
+    ])
+    if (!restoreOriginal.ok) throw new Error(userFacingGitError(restoreOriginal))
+    return
+  }
+
+  const hasTrackedSource = await pathExistsInHead(root, change.path)
   if (!hasTrackedSource) {
     if (change.staged) {
       const unstage = await runGitCommand(root, [

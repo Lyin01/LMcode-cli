@@ -1,4 +1,14 @@
-export type { Task, TaskKind, ScoreResult, RunResult, RunTokens, RunTelemetry } from './types';
+export type {
+  CapturedChatRequest,
+  FakeProviderStep,
+  RunResult,
+  RunTelemetry,
+  RunTokens,
+  ScoreContext,
+  ScoreResult,
+  Task,
+  TaskKind,
+} from './types';
 export { runTask, skippedResult, type ProviderSetup, type RunTaskOptions } from './runner';
 export {
   waitForSessionIdle,

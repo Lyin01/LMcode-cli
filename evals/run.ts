@@ -27,6 +27,9 @@ import { csvMedianDebugTask } from './tasks/csv-median-debug';
 import { envParserTask } from './tasks/env-parser';
 import { exprEvalTask } from './tasks/expr-eval';
 import { fixFailingFnTask } from './tasks/fix-failing-fn';
+import { kvCacheStabilityTask } from './tasks/kv-cache-stability';
+import { parallelSchedulerAndSafetyTask } from './tasks/parallel-scheduler-and-safety';
+import { resilienceRetryRecoveryTask } from './tasks/resilience-retry-recovery';
 import { searchAndPatchTask } from './tasks/search-and-patch';
 import { smokePlumbingTask } from './tasks/smoke-plumbing';
 import { specDriftTask } from './tasks/spec-drift';
@@ -34,6 +37,9 @@ import { tddMultiFixTask } from './tasks/tdd-multi-fix';
 
 const ALL_TASKS: readonly Task[] = [
   smokePlumbingTask,
+  kvCacheStabilityTask,
+  parallelSchedulerAndSafetyTask,
+  resilienceRetryRecoveryTask,
   fixFailingFnTask,
   envParserTask,
   csvMedianDebugTask,
@@ -86,9 +92,18 @@ function selectTasks(filters: readonly string[]): Task[] {
 }
 
 async function runFakeTask(task: Task): Promise<RunResult> {
-  const server = await startFakeProvider({ responseText: 'Acknowledged — plumbing smoke OK.' });
+  const server = await startFakeProvider(
+    task.fakeScript !== undefined
+      ? { steps: task.fakeScript }
+      : { responseText: 'Acknowledged — plumbing smoke OK.' },
+  );
   try {
-    return await runTask({ task, provider: fakeProviderSetup(server.baseUrl) });
+    return await runTask({
+      task,
+      provider: fakeProviderSetup(server.baseUrl),
+      turnTimeoutMs: task.turnTimeoutMs,
+      getCapturedRequests: server.requests,
+    });
   } finally {
     await server.close().catch(() => {});
   }

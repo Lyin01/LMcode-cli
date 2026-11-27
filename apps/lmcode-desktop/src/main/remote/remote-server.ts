@@ -359,6 +359,7 @@ export class RemoteServer {
       if (active !== undefined) {
         this.connections.delete(socket)
         this.options.bridge.detachConnection(active)
+        this.options.onClientsChanged?.()
       }
       this.sockets.delete(socket)
       socket.terminate()
@@ -486,6 +487,25 @@ export class RemoteServer {
       type: 'auth-ok',
       state: this.options.getState(),
     })
+    // Replay any in-flight approvals or questions so a mobile client that
+    // connects (or reconnects) mid-turn sees pending prompts immediately.
+    const pending = this.options.hub.listPending()
+    for (const approval of pending.approvals) {
+      this.safeSend(socket, {
+        type: 'approval',
+        sessionId: approval.sessionId,
+        requestId: approval.requestId,
+        request: approval.request,
+      })
+    }
+    for (const question of pending.questions) {
+      this.safeSend(socket, {
+        type: 'question',
+        sessionId: question.sessionId,
+        requestId: question.requestId,
+        request: question.request,
+      })
+    }
   }
 
   private pruneFailedAuth(ip: string, now = Date.now()): void {

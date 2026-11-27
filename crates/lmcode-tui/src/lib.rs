@@ -61,7 +61,7 @@ async fn run_loop(
         .iter()
         .map(app::McpServerInfo::from_status)
         .collect();
-    spawn_agent_worker(agent, command_rx, event_tx, model.clone(), mcp);
+    let worker = spawn_agent_worker(agent, command_rx, event_tx, model.clone(), mcp);
 
     let mut app = App::new(model, session_id);
     app.cwd = cwd;
@@ -91,6 +91,8 @@ async fn run_loop(
             },
         }
     }
+    drop(command_tx);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), worker).await;
     Ok(())
 }
 
@@ -252,13 +254,6 @@ fn handle_terminal_event(
     let generating = app.status == Status::Generating;
 
     match code {
-        KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
-            if generating {
-                cancel.notify_waiters();
-            } else {
-                app.should_quit = true;
-            }
-        }
         KeyCode::Esc => {
             if generating {
                 cancel.notify_waiters();
@@ -289,11 +284,7 @@ fn handle_terminal_event(
                             let _ = commands.send(AgentCommand::Usage);
                         }
                         SlashCommand::Mcp => {
-                            if app.mcp_servers.is_empty() {
-                                app.push_notice("no MCP servers connected");
-                            } else {
-                                app.mcp_panel = true;
-                            }
+                            app.mcp_panel = true;
                         }
                     }
                 } else if trimmed.starts_with('/') {

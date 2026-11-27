@@ -26,6 +26,7 @@ pub struct AppState {
     terminal: Arc<tokio::sync::Mutex<Option<bridge::TerminalSession>>>,
     subagents: lmcode_core::subagent::SubagentLog,
     inbox: bridge::InboxLog,
+    cron: lmcode_core::tools::cron::CronHandle,
     /// Broadcast sender for the LAN remote service.
     events_tx: tokio::sync::broadcast::Sender<String>,
     remote: Arc<tokio::sync::Mutex<Option<remote::RemoteService>>>,
@@ -181,30 +182,38 @@ struct MemoSummary {
 
 #[tauri::command]
 async fn list_memos() -> Result<Vec<MemoSummary>, String> {
-    let store = lmcode_memory::MemoStore::open(&lmcode_memory::MemoStore::default_path())
-        .map_err(|error| error.to_string())?;
-    let mut memos = store.all().map_err(|error| error.to_string())?;
-    // Newest first.
-    memos.sort_by_key(|memo| std::cmp::Reverse(memo.recorded_at));
-    Ok(memos
-        .into_iter()
-        .map(|memo| MemoSummary {
-            id: memo.id,
-            kind: memo.kind.as_str().to_string(),
-            user_need: memo.user_need,
-            outcome: memo.outcome,
-            project_dir: memo.project_dir,
-            tags: memo.tags,
-            recorded_at: memo.recorded_at,
-        })
-        .collect())
+    tokio::task::spawn_blocking(|| {
+        let store = lmcode_memory::MemoStore::open(&lmcode_memory::MemoStore::default_path())
+            .map_err(|error| error.to_string())?;
+        let mut memos = store.all().map_err(|error| error.to_string())?;
+        // Newest first.
+        memos.sort_by_key(|memo| std::cmp::Reverse(memo.recorded_at));
+        Ok(memos
+            .into_iter()
+            .map(|memo| MemoSummary {
+                id: memo.id,
+                kind: memo.kind.as_str().to_string(),
+                user_need: memo.user_need,
+                outcome: memo.outcome,
+                project_dir: memo.project_dir,
+                tags: memo.tags,
+                recorded_at: memo.recorded_at,
+            })
+            .collect())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 async fn delete_memo(id: String) -> Result<bool, String> {
-    let store = lmcode_memory::MemoStore::open(&lmcode_memory::MemoStore::default_path())
-        .map_err(|error| error.to_string())?;
-    store.delete(&id).map_err(|error| error.to_string())
+    tokio::task::spawn_blocking(move || {
+        let store = lmcode_memory::MemoStore::open(&lmcode_memory::MemoStore::default_path())
+            .map_err(|error| error.to_string())?;
+        store.delete(&id).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Working-tree changes for the Git review panel.
@@ -253,6 +262,79 @@ async fn git_diff(path: String, staged: bool) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+/// Incremental UTF-8 decoder that buffers trailing incomplete multi-byte
+/// sequences across pipe reads instead of inserting `U+FFFD` replacement chars.
+#[derive(Default)]
+struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    fn push(&mut self, chunk: &[u8]) -> String {
+        self.pending.extend_from_slice(chunk);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        out.push_str(
+                            std::str::from_utf8(&self.pending[..valid_up_to])
+                                .expect("valid UTF-8 prefix"),
+                        );
+                    }
+                    match err.error_len() {
+                        Some(invalid_len) => {
+                            out.push('\u{FFFD}');
+                            self.pending.drain(..valid_up_to + invalid_len);
+                        }
+                        None => {
+                            self.pending.drain(..valid_up_to);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let tail = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        tail
+    }
+}
+
+fn kill_terminal_tree(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}
+
 /// Start the persistent shell session backing the terminal panel.
 #[tauri::command]
 async fn terminal_start(
@@ -260,8 +342,17 @@ async fn terminal_start(
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     let mut slot = state.terminal.lock().await;
-    if slot.is_some() {
-        return Err("terminal is already running".to_string());
+    if let Some(existing) = slot.as_mut() {
+        match existing.child.try_wait() {
+            Ok(Some(_)) => {
+                // Previous shell exited; discard the dead handle and restart cleanly.
+                *slot = None;
+            }
+            Ok(None) => return Err("terminal is already running".to_string()),
+            Err(_) => {
+                *slot = None;
+            }
+        }
     }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     #[cfg(windows)]
@@ -277,7 +368,8 @@ async fn terminal_start(
         .current_dir(&cwd)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     let mut child = command
         .spawn()
         .map_err(|error| format!("failed to start shell: {error}"))?;
@@ -303,12 +395,21 @@ fn spawn_terminal_readers(
         let handle = app.clone();
         tauri::async_runtime::spawn(async move {
             let mut buffer = [0u8; 4096];
+            let mut decoder = Utf8StreamDecoder::default();
             loop {
                 match stream.read(&mut buffer).await {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => {
+                        let tail = decoder.finish();
+                        if !tail.is_empty() {
+                            let _ = handle.emit("terminal-output", tail);
+                        }
+                        break;
+                    }
                     Ok(read) => {
-                        let chunk = String::from_utf8_lossy(&buffer[..read]).to_string();
-                        let _ = handle.emit("terminal-output", chunk);
+                        let chunk = decoder.push(&buffer[..read]);
+                        if !chunk.is_empty() {
+                            let _ = handle.emit("terminal-output", chunk);
+                        }
                     }
                 }
             }
@@ -334,11 +435,13 @@ async fn terminal_write(state: tauri::State<'_, AppState>, command: String) -> R
         .map_err(|error| format!("failed to flush shell: {error}"))
 }
 
-/// Stop the shell session (kills the process).
+/// Stop the shell session (kills the process tree).
 #[tauri::command]
 async fn terminal_stop(state: tauri::State<'_, AppState>) -> Result<(), String> {
     let mut slot = state.terminal.lock().await;
     if let Some(mut session) = slot.take() {
+        let pid = session.child.id();
+        kill_terminal_tree(pid);
         let _ = session.child.kill().await;
     }
     Ok(())
@@ -356,13 +459,9 @@ struct CronTaskRow {
     last_fired_at: Option<u64>,
 }
 
-fn cron_store() -> lmcode_core::cron::CronStore {
-    lmcode_core::cron::CronStore::with_dir(lmcode_core::config::lmcode_home().join("cron"))
-}
-
 #[tauri::command]
-async fn list_cron_tasks() -> Result<Vec<CronTaskRow>, String> {
-    let store = cron_store();
+async fn list_cron_tasks(state: tauri::State<'_, AppState>) -> Result<Vec<CronTaskRow>, String> {
+    let store = state.cron.lock().await;
     Ok(store
         .list()
         .iter()
@@ -378,15 +477,20 @@ async fn list_cron_tasks() -> Result<Vec<CronTaskRow>, String> {
 }
 
 #[tauri::command]
-async fn create_cron_task(cron: String, prompt: String, recurring: bool) -> Result<String, String> {
-    let mut store = cron_store();
+async fn create_cron_task(
+    state: tauri::State<'_, AppState>,
+    cron: String,
+    prompt: String,
+    recurring: bool,
+) -> Result<String, String> {
+    let mut store = state.cron.lock().await;
     let task = store.add(&cron, &prompt, recurring)?;
     Ok(task.id)
 }
 
 #[tauri::command]
-async fn delete_cron_task(id: String) -> Result<bool, String> {
-    let mut store = cron_store();
+async fn delete_cron_task(state: tauri::State<'_, AppState>, id: String) -> Result<bool, String> {
+    let mut store = state.cron.lock().await;
     Ok(store.remove(&id))
 }
 
@@ -557,8 +661,13 @@ async fn list_artifacts() -> Result<Vec<ArtifactRow>, String> {
 
 #[tauri::command]
 async fn read_artifact(id: String) -> Result<String, String> {
-    // The id must be a bare file stem: reject separators and traversal.
-    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+    // The id must be a bare file stem: reject separators, drive/ADS colons, and traversal.
+    if id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains(':')
+        || id.contains("..")
+    {
         return Err("invalid artifact id".to_string());
     }
     let path = lmcode_core::config::lmcode_home()
@@ -672,6 +781,10 @@ fn main() {
             let subagents: lmcode_core::subagent::SubagentLog =
                 Arc::new(std::sync::Mutex::new(Vec::new()));
             let inbox: bridge::InboxLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let cron: lmcode_core::tools::cron::CronHandle =
+                Arc::new(Mutex::new(lmcode_core::cron::CronStore::with_dir(
+                    lmcode_core::config::lmcode_home().join("cron"),
+                )));
             let (events_tx, _) = tokio::sync::broadcast::channel::<String>(256);
             let cancel = Arc::new(tokio::sync::Notify::new());
             app.manage(AppState {
@@ -681,6 +794,7 @@ fn main() {
                 terminal: Arc::new(tokio::sync::Mutex::new(None)),
                 subagents: Arc::clone(&subagents),
                 inbox: Arc::clone(&inbox),
+                cron: Arc::clone(&cron),
                 events_tx: events_tx.clone(),
                 remote: Arc::new(tokio::sync::Mutex::new(None)),
                 cancel: Arc::clone(&cancel),
@@ -695,6 +809,7 @@ fn main() {
                         status,
                         subagents,
                         inbox,
+                        cron,
                         events_tx,
                         cancel,
                     },

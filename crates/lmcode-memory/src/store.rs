@@ -8,8 +8,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, params};
 
 use crate::error::MemoryError;
 use crate::memo::{MemoKind, MemoryMemo};
@@ -36,12 +37,22 @@ CREATE TABLE IF NOT EXISTS memory_embeddings (
   model TEXT NOT NULL DEFAULT 'bge-small-zh-v1.5',
   created_at INTEGER NOT NULL
 );
+CREATE VIRTUAL TABLE IF NOT EXISTS memos_fts USING fts5(
+  user_need,
+  approach,
+  what_failed,
+  what_worked,
+  source_session_title,
+  content='',
+  tokenize='unicode61'
+);
 ";
 
 /// Indexes are created after the column migrations (they may reference
 /// columns that older databases gain through `ALTER TABLE`).
 const SCHEMA_INDEXES: &str = "
 CREATE INDEX IF NOT EXISTS idx_memos_project_dir ON memos(project_dir);
+CREATE INDEX IF NOT EXISTS idx_memos_kind_recorded_at ON memos(kind, recorded_at DESC);
 CREATE INDEX IF NOT EXISTS idx_memory_embeddings_created_at ON memory_embeddings(created_at DESC);
 ";
 
@@ -62,6 +73,7 @@ pub struct MemoPatch {
 pub struct MemoStore {
     conn: Mutex<Connection>,
     path: PathBuf,
+    version: AtomicU64,
 }
 
 impl MemoStore {
@@ -96,9 +108,18 @@ impl MemoStore {
         let store = Self {
             conn: Mutex::new(connection),
             path: path.to_path_buf(),
+            version: AtomicU64::new(0),
         };
         store.init_schema()?;
         Ok(store)
+    }
+
+    /// Monotonic write counter bumped on every committed mutation (`append`,
+    /// `update`, `delete`, or transactional consolidation). Callers such as
+    /// prompt injectors can cache rendered briefings while `version()` is
+    /// unchanged.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
     }
 
     fn init_schema(&self) -> Result<(), MemoryError> {
@@ -142,33 +163,14 @@ impl MemoStore {
         &self.path
     }
 
-    /// Insert or replace a memo.
+    /// Insert or replace a memo, keeping the shared contentless FTS5 index in
+    /// sync inside the same transaction.
     pub fn append(&self, memo: &MemoryMemo) -> Result<(), MemoryError> {
-        let tags_json = serde_json::to_string(&memo.tags)
-            .map_err(|error| MemoryError::Serialization(error.to_string()))?;
-        let connection = self.conn.lock().unwrap();
-        connection.execute(
-            "INSERT OR REPLACE INTO memos (
-                id, source_session_id, source_session_title, user_need, approach,
-                outcome, what_failed, what_worked, extraction_source, recorded_at,
-                project_dir, tags, kind
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                memo.id,
-                memo.source_session_id,
-                memo.source_session_title,
-                memo.user_need,
-                memo.approach,
-                memo.outcome,
-                memo.what_failed,
-                memo.what_worked,
-                memo.extraction_source,
-                memo.recorded_at,
-                memo.project_dir,
-                tags_json,
-                memo.kind.as_str(),
-            ],
-        )?;
+        let mut connection = self.conn.lock().unwrap();
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        append_in_tx(&tx, memo)?;
+        tx.commit()?;
+        self.version.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -182,6 +184,49 @@ impl MemoStore {
              FROM memos ORDER BY recorded_at DESC",
         )?;
         let rows = statement.query_map([], row_to_memo)?;
+        let mut memos = Vec::new();
+        for row in rows {
+            memos.push(row?);
+        }
+        Ok(memos)
+    }
+
+    /// Memos filtered by `kind`, newest first (uses `idx_memos_kind_recorded_at`).
+    pub fn list_by_kind(&self, kind: MemoKind) -> Result<Vec<MemoryMemo>, MemoryError> {
+        let connection = self.conn.lock().unwrap();
+        let mut statement = connection.prepare(
+            "SELECT id, source_session_id, source_session_title, user_need, approach,
+                    outcome, what_failed, what_worked, extraction_source, recorded_at,
+                    project_dir, tags, kind
+             FROM memos WHERE kind = ?1 ORDER BY recorded_at DESC",
+        )?;
+        let rows = statement.query_map([kind.as_str()], row_to_memo)?;
+        let mut memos = Vec::new();
+        for row in rows {
+            memos.push(row?);
+        }
+        Ok(memos)
+    }
+
+    /// Search memos through the shared `memos_fts` FTS5 index (BM25-ranked),
+    /// matching the TypeScript `toFtsText` tokenization so CJK/ASCII queries
+    /// work across both runtimes.
+    pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<MemoryMemo>, MemoryError> {
+        let Some(fts_query) = build_fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let connection = self.conn.lock().unwrap();
+        let mut statement = connection.prepare(
+            "SELECT m.id, m.source_session_id, m.source_session_title, m.user_need, m.approach,
+                    m.outcome, m.what_failed, m.what_worked, m.extraction_source, m.recorded_at,
+                    m.project_dir, m.tags, m.kind
+             FROM memos_fts f
+             JOIN memos m ON m.rowid = f.rowid
+             WHERE memos_fts MATCH ?1
+             ORDER BY bm25(memos_fts)
+             LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![fts_query, limit as i64], row_to_memo)?;
         let mut memos = Vec::new();
         for row in rows {
             memos.push(row?);
@@ -207,36 +252,44 @@ impl MemoStore {
 
     /// Delete a memo; returns whether a row was removed.
     pub fn delete(&self, id: &str) -> Result<bool, MemoryError> {
-        let connection = self.conn.lock().unwrap();
-        let removed = connection.execute("DELETE FROM memos WHERE id = ?1", [id])?;
-        Ok(removed > 0)
+        let mut connection = self.conn.lock().unwrap();
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let removed = delete_in_tx(&tx, id)?;
+        tx.commit()?;
+        if removed {
+            self.version.fetch_add(1, Ordering::Release);
+        }
+        Ok(removed)
+    }
+
+    /// Run a batch of memo reads/inserts/deletes inside one `BEGIN IMMEDIATE`
+    /// SQLite transaction (used by dream consolidation so partial failures roll
+    /// back atomically).
+    pub(crate) fn run_in_tx<T, F>(&self, f: F) -> Result<T, MemoryError>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<T, MemoryError>,
+    {
+        let mut connection = self.conn.lock().unwrap();
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        self.version.fetch_add(1, Ordering::Release);
+        Ok(value)
     }
 
     /// Patch one memo. Returns `false` when the id is missing.
     ///
-    /// Only the fields set on `patch` change. The row's embedding is deleted
-    /// in the same transaction so a stale vector cannot outrank the new text.
-    /// The FTS index is owned by the TypeScript store; this method does not
-    /// rewrite it.
+    /// Only the fields set on `patch` change. Both the row's embedding and its
+    /// `memos_fts` entry are updated in the same transaction.
     pub fn update(&self, id: &str, patch: &MemoPatch) -> Result<bool, MemoryError> {
         let mut connection = self.conn.lock().unwrap();
-        let transaction = connection.transaction()?;
-        let existing = {
-            let mut statement = transaction.prepare(
-                "SELECT id, source_session_id, source_session_title, user_need, approach,
-                        outcome, what_failed, what_worked, extraction_source, recorded_at,
-                        project_dir, tags, kind
-                 FROM memos WHERE id = ?1",
-            )?;
-            let mut rows = statement.query_map([id], row_to_memo)?;
-            match rows.next() {
-                Some(row) => Some(row?),
-                None => None,
-            }
-        };
-        let Some(mut memo) = existing else {
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing = load_with_rowid_in_tx(&transaction, id)?;
+        let Some((old_rowid, old_memo)) = existing else {
             return Ok(false);
         };
+        let mut memo = old_memo.clone();
         if let Some(value) = &patch.user_need {
             memo.user_need.clone_from(value);
         }
@@ -279,8 +332,11 @@ impl MemoStore {
         if changed == 0 {
             return Ok(false);
         }
+        delete_fts_in_tx(&transaction, old_rowid, &old_memo)?;
+        insert_fts_in_tx(&transaction, old_rowid, &memo)?;
         transaction.execute("DELETE FROM memory_embeddings WHERE memory_id = ?1", [id])?;
         transaction.commit()?;
+        self.version.fetch_add(1, Ordering::Release);
         Ok(true)
     }
 
@@ -379,6 +435,178 @@ fn row_to_memo(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryMemo> {
         tags,
         kind: MemoKind::parse(&kind),
     })
+}
+
+fn load_with_rowid_in_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+) -> Result<Option<(i64, MemoryMemo)>, MemoryError> {
+    let mut statement = tx.prepare(
+        "SELECT rowid, id, source_session_id, source_session_title, user_need, approach,
+                outcome, what_failed, what_worked, extraction_source, recorded_at,
+                project_dir, tags, kind
+         FROM memos WHERE id = ?1",
+    )?;
+    let mut rows = statement.query_map([id], |row| {
+        let rowid: i64 = row.get(0)?;
+        let tags_json: String = row.get(12)?;
+        let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+        let kind: String = row.get(13)?;
+        Ok((
+            rowid,
+            MemoryMemo {
+                id: row.get(1)?,
+                source_session_id: row.get(2)?,
+                source_session_title: row.get(3)?,
+                user_need: row.get(4)?,
+                approach: row.get(5)?,
+                outcome: row.get(6)?,
+                what_failed: row.get(7)?,
+                what_worked: row.get(8)?,
+                extraction_source: row.get(9)?,
+                recorded_at: row.get(10)?,
+                project_dir: row.get(11)?,
+                tags,
+                kind: MemoKind::parse(&kind),
+            },
+        ))
+    })?;
+    match rows.next() {
+        Some(row) => Ok(Some(row?)),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn find_by_id_in_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+) -> Result<Option<MemoryMemo>, MemoryError> {
+    Ok(load_with_rowid_in_tx(tx, id)?.map(|(_, memo)| memo))
+}
+
+pub(crate) fn append_in_tx(tx: &Transaction<'_>, memo: &MemoryMemo) -> Result<(), MemoryError> {
+    if let Some((old_rowid, old_memo)) = load_with_rowid_in_tx(tx, &memo.id)? {
+        delete_fts_in_tx(tx, old_rowid, &old_memo)?;
+    }
+    let tags_json = serde_json::to_string(&memo.tags)
+        .map_err(|error| MemoryError::Serialization(error.to_string()))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO memos (
+            id, source_session_id, source_session_title, user_need, approach,
+            outcome, what_failed, what_worked, extraction_source, recorded_at,
+            project_dir, tags, kind
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            memo.id,
+            memo.source_session_id,
+            memo.source_session_title,
+            memo.user_need,
+            memo.approach,
+            memo.outcome,
+            memo.what_failed,
+            memo.what_worked,
+            memo.extraction_source,
+            memo.recorded_at,
+            memo.project_dir,
+            tags_json,
+            memo.kind.as_str(),
+        ],
+    )?;
+    let rowid: i64 = tx.query_row("SELECT rowid FROM memos WHERE id = ?1", [&memo.id], |row| {
+        row.get(0)
+    })?;
+    insert_fts_in_tx(tx, rowid, memo)?;
+    Ok(())
+}
+
+pub(crate) fn delete_in_tx(tx: &Transaction<'_>, id: &str) -> Result<bool, MemoryError> {
+    let Some((old_rowid, old_memo)) = load_with_rowid_in_tx(tx, id)? else {
+        return Ok(false);
+    };
+    delete_fts_in_tx(tx, old_rowid, &old_memo)?;
+    let removed = tx.execute("DELETE FROM memos WHERE id = ?1", [id])?;
+    Ok(removed > 0)
+}
+
+fn insert_fts_in_tx(
+    tx: &Transaction<'_>,
+    rowid: i64,
+    memo: &MemoryMemo,
+) -> Result<(), MemoryError> {
+    tx.execute(
+        "INSERT INTO memos_fts(rowid, user_need, approach, what_failed, what_worked, source_session_title)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            rowid,
+            to_fts_text(&memo.user_need),
+            to_fts_text(&memo.approach),
+            to_fts_text(&memo.what_failed),
+            to_fts_text(&memo.what_worked),
+            to_fts_text(memo.source_session_title.as_deref().unwrap_or("")),
+        ],
+    )?;
+    Ok(())
+}
+
+fn delete_fts_in_tx(
+    tx: &Transaction<'_>,
+    rowid: i64,
+    memo: &MemoryMemo,
+) -> Result<(), MemoryError> {
+    tx.execute(
+        "INSERT INTO memos_fts(memos_fts, rowid, user_need, approach, what_failed, what_worked, source_session_title)
+         VALUES ('delete', ?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            rowid,
+            to_fts_text(&memo.user_need),
+            to_fts_text(&memo.approach),
+            to_fts_text(&memo.what_failed),
+            to_fts_text(&memo.what_worked),
+            to_fts_text(memo.source_session_title.as_deref().unwrap_or("")),
+        ],
+    )?;
+    Ok(())
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(ch, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}')
+}
+
+/// Tokenize text identically to the TypeScript `toFtsText` so Rust and TS share
+/// the same contentless `memos_fts` index seamlessly.
+fn to_fts_text(text: &str) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut ascii_run = String::new();
+    for ch in text.to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            ascii_run.push(ch);
+        } else {
+            if !ascii_run.is_empty() {
+                tokens.push(std::mem::take(&mut ascii_run));
+            }
+            if is_cjk(ch) {
+                tokens.push(ch.to_string());
+            }
+        }
+    }
+    if !ascii_run.is_empty() {
+        tokens.push(ascii_run);
+    }
+    tokens.join(" ")
+}
+
+fn build_fts_query(search: &str) -> Option<String> {
+    let tokenized = to_fts_text(search);
+    let tokens: Vec<String> = tokenized
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" AND "))
+    }
 }
 
 #[cfg(test)]
@@ -616,5 +844,85 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].kind, MemoKind::Task);
         assert_eq!(loaded[0].project_dir, "/p");
+    }
+
+    #[test]
+    fn fts_search_matches_english_and_cjk_and_tracks_updates_and_deletes() {
+        let (_dir, store) = store();
+        let v0 = store.version();
+        let memo_en = MemoryMemo::new(
+            "Configure Rust cargo workspace",
+            "Use resolver 2",
+            "完成",
+            "s1",
+            "/proj",
+            MemoKind::Task,
+            vec![],
+        );
+        let memo_zh = MemoryMemo::new(
+            "排查桌面端窗口缩放闪屏问题",
+            "持久化窗口边界",
+            "完成",
+            "s2",
+            "/proj",
+            MemoKind::Task,
+            vec![],
+        );
+        store.append(&memo_en).unwrap();
+        let v1 = store.version();
+        assert!(v1 > v0);
+        store.append(&memo_zh).unwrap();
+        let v2 = store.version();
+        assert!(v2 > v1);
+
+        let en_hits = store.search_fts("cargo workspace", 10).unwrap();
+        assert_eq!(en_hits.len(), 1);
+        assert_eq!(en_hits[0].id, memo_en.id);
+
+        let zh_hits = store.search_fts("窗口缩放", 10).unwrap();
+        assert_eq!(zh_hits.len(), 1);
+        assert_eq!(zh_hits[0].id, memo_zh.id);
+
+        store
+            .update(
+                &memo_en.id,
+                &MemoPatch {
+                    user_need: Some("Optimize SQLite FTS5 indexing".to_string()),
+                    ..MemoPatch::default()
+                },
+            )
+            .unwrap();
+        assert!(store.version() > v2);
+        assert!(store.search_fts("cargo workspace", 10).unwrap().is_empty());
+        assert_eq!(store.search_fts("fts5 indexing", 10).unwrap().len(), 1);
+
+        let v3 = store.version();
+        assert!(store.delete(&memo_zh.id).unwrap());
+        assert!(store.version() > v3);
+        assert!(store.search_fts("窗口缩放", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_by_kind_returns_only_matching_kind_newest_first() {
+        let (_dir, store) = store();
+        let mut pref1 = MemoryMemo::new("p1", "a", "ok", "s1", "/p", MemoKind::Preference, vec![]);
+        pref1.recorded_at = 100;
+        let mut pref2 = MemoryMemo::new("p2", "a", "ok", "s1", "/p", MemoKind::Preference, vec![]);
+        pref2.recorded_at = 300;
+        let mut pending =
+            MemoryMemo::new("todo", "a", "open", "s1", "/p", MemoKind::Pending, vec![]);
+        pending.recorded_at = 200;
+        store.append(&pref1).unwrap();
+        store.append(&pref2).unwrap();
+        store.append(&pending).unwrap();
+
+        let prefs = store.list_by_kind(MemoKind::Preference).unwrap();
+        assert_eq!(prefs.len(), 2);
+        assert_eq!(prefs[0].user_need, "p2");
+        assert_eq!(prefs[1].user_need, "p1");
+
+        let pendings = store.list_by_kind(MemoKind::Pending).unwrap();
+        assert_eq!(pendings.len(), 1);
+        assert_eq!(pendings[0].user_need, "todo");
     }
 }

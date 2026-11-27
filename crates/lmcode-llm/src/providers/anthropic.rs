@@ -21,6 +21,20 @@ use crate::tool::Tool;
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u64 = 8192;
+const EXTENDED_MAX_TOKENS: u64 = 64_000;
+
+fn default_max_tokens(model: &str) -> u64 {
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("-4")
+        || lower.contains("claude-4")
+        || lower.contains("claude-3-7")
+        || lower.contains("claude-3.7")
+    {
+        EXTENDED_MAX_TOKENS
+    } else {
+        DEFAULT_MAX_TOKENS
+    }
+}
 
 /// Streaming provider for the Anthropic Messages API.
 pub struct AnthropicProvider {
@@ -49,7 +63,7 @@ impl AnthropicProvider {
                 .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
             api_key: config.api_key,
             headers: config.headers,
-            client: reqwest::Client::new(),
+            client: super::build_http_client(),
         })
     }
 }
@@ -142,10 +156,13 @@ fn build_parts_stream(
                         for event in state.parser.push(&tail) {
                             handle_sse_event(&mut state, &event);
                         }
-                        if let Some(item) = state.pending.pop_front() {
-                            state.finished = true;
-                            return Some((item, state));
-                        }
+                    }
+                    if let Some(event) = state.parser.finish() {
+                        handle_sse_event(&mut state, &event);
+                    }
+                    state.finished = true;
+                    if let Some(item) = state.pending.pop_front() {
+                        return Some((item, state));
                     }
                     return None;
                 }
@@ -188,6 +205,7 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
             let mut tokens = summary.usage.unwrap_or_default();
             tokens.input_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
             tokens.cache_read_tokens = usage["cache_read_input_tokens"].as_u64();
+            tokens.cache_creation_tokens = usage["cache_creation_input_tokens"].as_u64();
             summary.usage = Some(tokens);
         }
         "content_block_start" => {
@@ -271,11 +289,30 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
             }
         }
         "error" => {
+            let error_type = value["error"]["type"].as_str().unwrap_or_default();
             let message = value["error"]["message"]
                 .as_str()
                 .unwrap_or("stream error")
                 .to_string();
-            state.pending.push_back(Err(LlmError::Stream(message)));
+            let err = match error_type {
+                "overloaded_error" => LlmError::Api {
+                    status: 529,
+                    message,
+                    retry_after_ms: None,
+                },
+                "rate_limit_error" => LlmError::Api {
+                    status: 429,
+                    message,
+                    retry_after_ms: None,
+                },
+                "api_error" => LlmError::Api {
+                    status: 500,
+                    message,
+                    retry_after_ms: None,
+                },
+                _ => LlmError::Stream(message),
+            };
+            state.pending.push_back(Err(err));
             state.finished = true;
         }
         "message_stop" => {
@@ -286,34 +323,72 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
     }
 }
 
+fn inject_cache_control_on_last_block(message: &mut Value) {
+    let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for block in blocks.iter_mut().rev() {
+        let block_type = block
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if matches!(block_type, "thinking" | "redacted_thinking") {
+            continue;
+        }
+        if let Some(obj) = block.as_object_mut() {
+            obj.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
+            return;
+        }
+    }
+}
+
 fn build_request_body(
     model: &str,
     system_prompt: &str,
     tools: &[Tool],
     history: &[Message],
 ) -> Value {
+    let mut messages = build_messages(history);
+    // Prompt caching breakpoints on the last two turns (breakpoints 3 & 4),
+    // scanning backward inside each message past non-cacheable thinking blocks.
+    let len = messages.len();
+    if len >= 2 {
+        inject_cache_control_on_last_block(&mut messages[len - 2]);
+    }
+    if len >= 1 {
+        inject_cache_control_on_last_block(&mut messages[len - 1]);
+    }
+
     let mut body = json!({
         "model": model,
-        "max_tokens": DEFAULT_MAX_TOKENS,
-        "messages": build_messages(history),
+        "max_tokens": default_max_tokens(model),
+        "messages": messages,
         "stream": true,
     });
     if !system_prompt.is_empty() {
-        body["system"] = json!(system_prompt);
+        // Breakpoint 1: static system prompt block.
+        body["system"] = json!([{
+            "type": "text",
+            "text": system_prompt,
+            "cache_control": { "type": "ephemeral" }
+        }]);
     }
     if !tools.is_empty() {
-        body["tools"] = Value::Array(
-            tools
-                .iter()
-                .map(|tool| {
-                    json!({
-                        "name": tool.name,
-                        "description": tool.description,
-                        "input_schema": tool.parameters,
-                    })
+        let mut wire_tools: Vec<Value> = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.parameters,
                 })
-                .collect(),
-        );
+            })
+            .collect();
+        // Breakpoint 2: last tool definition caches the full tool prefix.
+        if let Some(last) = wire_tools.last_mut().and_then(Value::as_object_mut) {
+            last.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
+        }
+        body["tools"] = Value::Array(wire_tools);
     }
     body
 }
@@ -337,10 +412,32 @@ fn build_messages(history: &[Message]) -> Vec<Value> {
     for message in history {
         match message.role {
             Role::Tool => {
+                let has_images = message
+                    .content
+                    .iter()
+                    .any(|part| matches!(part, ContentPart::ImageUrl { .. }));
+                let content = if has_images {
+                    let parts: Vec<Value> = message
+                        .content
+                        .iter()
+                        .filter_map(|part| match part {
+                            ContentPart::Text { text } if !text.is_empty() => {
+                                Some(json!({ "type": "text", "text": text }))
+                            }
+                            ContentPart::ImageUrl { image_url } => {
+                                image_url_to_anthropic_block(&image_url.url)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    Value::Array(parts)
+                } else {
+                    json!(message.text())
+                };
                 let block = json!({
                     "type": "tool_result",
                     "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
-                    "content": message.text(),
+                    "content": content,
                 });
                 push_blocks(&mut messages, "user", vec![block]);
             }
@@ -362,11 +459,7 @@ fn build_messages(history: &[Message]) -> Vec<Value> {
             }
         }
     }
-    if messages
-        .first()
-        .and_then(|msg| msg["role"].as_str())
-        == Some("assistant")
-    {
+    if messages.first().and_then(|msg| msg["role"].as_str()) == Some("assistant") {
         messages.insert(
             0,
             json!({
@@ -430,7 +523,9 @@ fn assistant_blocks(message: &Message) -> Vec<Value> {
                 }
                 blocks.push(block);
             }
-            ContentPart::Text { text } => blocks.push(json!({ "type": "text", "text": text })),
+            ContentPart::Text { text } if !text.is_empty() => {
+                blocks.push(json!({ "type": "text", "text": text }));
+            }
             _ => {}
         }
     }
@@ -512,33 +607,129 @@ mod tests {
                     think: "unsigned".to_string(),
                     encrypted: None,
                 },
+                ContentPart::Text {
+                    text: String::new(),
+                },
             ],
             vec![],
         );
         let blocks = assistant_blocks(&message);
+        assert_eq!(blocks.len(), 2, "empty text parts must be omitted");
         assert_eq!(blocks[0]["type"], "thinking");
         assert_eq!(blocks[0]["signature"], "sig-1");
         assert!(blocks[1].get("signature").is_none());
     }
 
     #[test]
-    fn request_body_carries_system_tools_and_stream_flag() {
-        let tools = vec![Tool {
-            name: "Read".to_string(),
-            description: "Read a file".to_string(),
-            parameters: json!({"type": "object"}),
-        }];
-        let body = build_request_body(
-            "claude-sonnet-4-5",
-            "be nice",
-            &tools,
-            &[Message::user("hi")],
-        );
+    fn request_body_carries_system_tools_cache_breakpoints_and_scaled_max_tokens() {
+        let tools = vec![
+            Tool {
+                name: "Read".to_string(),
+                description: "Read a file".to_string(),
+                parameters: json!({"type": "object"}),
+            },
+            Tool {
+                name: "Grep".to_string(),
+                description: "Search files".to_string(),
+                parameters: json!({"type": "object"}),
+            },
+        ];
+        let history = vec![
+            Message::user("first"),
+            Message::assistant(
+                vec![
+                    ContentPart::Text {
+                        text: "answer".to_string(),
+                    },
+                    ContentPart::Think {
+                        think: "trailing think".to_string(),
+                        encrypted: Some("sig".to_string()),
+                    },
+                ],
+                vec![],
+            ),
+            Message::user("second"),
+        ];
+        let body = build_request_body("claude-sonnet-4-5", "be nice", &tools, &history);
         assert_eq!(body["model"], "claude-sonnet-4-5");
         assert_eq!(body["stream"], true);
-        assert_eq!(body["system"], "be nice");
+        assert_eq!(body["max_tokens"], EXTENDED_MAX_TOKENS);
+        assert_eq!(body["system"][0]["text"], "be nice");
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert!(body["tools"][0].get("cache_control").is_none());
+        assert_eq!(body["tools"][1]["cache_control"]["type"], "ephemeral");
         assert_eq!(body["tools"][0]["name"], "Read");
         assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
-        assert_eq!(body["max_tokens"], DEFAULT_MAX_TOKENS);
+        // Penultimate assistant message skips trailing thinking block and marks the text block.
+        assert_eq!(
+            body["messages"][1]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert!(
+            body["messages"][1]["content"][1]
+                .get("cache_control")
+                .is_none()
+        );
+        // Final user message carries the 4th cache breakpoint.
+        assert_eq!(
+            body["messages"][2]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+
+        let legacy = build_request_body(
+            "claude-3-5-sonnet-20241022",
+            "",
+            &[],
+            &[Message::user("hi")],
+        );
+        assert_eq!(legacy["max_tokens"], DEFAULT_MAX_TOKENS);
+    }
+
+    #[test]
+    fn tool_results_with_images_preserve_image_blocks() {
+        let history = vec![Message::tool_result_parts(
+            "call_img",
+            vec![
+                ContentPart::Text {
+                    text: "screenshot".to_string(),
+                },
+                ContentPart::ImageUrl {
+                    image_url: crate::message::ImageUrl {
+                        url: "data:image/png;base64,AAAA".to_string(),
+                        id: None,
+                    },
+                },
+            ],
+        )];
+        let messages = build_messages(&history);
+        let content = messages[0]["content"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["media_type"], "image/png");
+        assert_eq!(content[1]["source"]["data"], "AAAA");
+    }
+
+    #[test]
+    fn sse_overloaded_and_rate_limit_errors_map_to_retryable_api_status() {
+        let mut state = StreamState {
+            byte_stream: Box::pin(futures_util::stream::empty()),
+            utf8: crate::sse::Utf8StreamDecoder::new(),
+            parser: SseParser::new(),
+            pending: VecDeque::new(),
+            finished: false,
+            summary: Arc::new(Mutex::new(StreamSummary::default())),
+        };
+        handle_sse_event(
+            &mut state,
+            &SseEvent {
+                event: Some("error".to_string()),
+                data:
+                    r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#
+                        .to_string(),
+            },
+        );
+        let err = state.pending.pop_front().unwrap().unwrap_err();
+        assert!(matches!(err, LlmError::Api { status: 529, .. }));
     }
 }

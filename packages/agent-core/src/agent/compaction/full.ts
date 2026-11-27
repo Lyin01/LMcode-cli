@@ -27,6 +27,7 @@ import {
 } from '../../utils/tokens';
 import { project } from '../context/projector';
 import { isGoalResourceBudgetReached } from '../goal';
+import { GENERATE_MODEL_ALIAS } from '../turn/liumir-llm';
 import compactionInstructionTemplate from './compaction-instruction.md';
 import { renderMessagesToText } from './render-messages';
 import type { CompactionBeginData, CompactionResult } from './types';
@@ -467,7 +468,7 @@ export class FullCompaction {
             [],
             messages,
             undefined,
-            { signal },
+            { signal, [GENERATE_MODEL_ALIAS]: utility.model } as Parameters<Agent['generate']>[5],
           );
           if (response.usage !== null) {
             this.agent.usage.record(utility.model, response.usage);

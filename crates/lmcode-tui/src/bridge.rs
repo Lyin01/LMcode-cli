@@ -124,14 +124,15 @@ impl TurnUi for TuiBridge {
     }
 }
 
-/// Spawn the agent worker task.
+/// Spawn the agent worker task and return its join handle so the TUI can await
+/// clean shutdown (including exit memory extraction).
 pub fn spawn_agent_worker(
     mut agent: Agent,
     mut commands: mpsc::UnboundedReceiver<AgentCommand>,
     events: mpsc::UnboundedSender<AgentEvent>,
     display_name: String,
     mut mcp: lmcode_core::mcp_manager::McpManager,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut bridge = TuiBridge::new(events.clone());
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
@@ -329,7 +330,7 @@ pub fn spawn_agent_worker(
             }
         }
         agent.extract_memories_on_exit().await;
-    });
+    })
 }
 
 /// Broadcast the current MCP server snapshot to the UI.

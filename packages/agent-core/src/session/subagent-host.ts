@@ -306,11 +306,34 @@ export class SessionSubagentHost {
     profile: ResolvedAgentProfile,
     options: RunSubagentOptions,
   ): Promise<void> {
-    await this.configureChild(parent, child, profile);
-    if (options.fork !== true) return;
-    for (const message of parent.context.history) {
-      child.context.appendMessage(cloneContextMessage(message));
+    if (options.fork === true) {
+      // Forked subagents inherit the parent's history (which already starts
+      // with `session_context`). Configure model/profile without appending a
+      // duplicate `session_context` so the forked prompt prefix stays cache-
+      // compatible with the parent's KV cache.
+      child.config.update({
+        cwd: parent.config.cwd,
+        modelAlias: parent.config.modelAlias,
+        thinkingLevel: parent.config.thinkingLevel,
+      });
+      const parentHasSessionContext = parent.context.history.some(
+        (m) => m.origin?.kind === 'injection' && m.origin.variant === 'session_context',
+      );
+      if (parentHasSessionContext) {
+        child.useProfile(profile, undefined);
+      } else {
+        const context = await prepareSystemPromptContext(
+          child.jian,
+          this.session.options?.lmcodeHomeDir,
+        );
+        child.useProfile(profile, context);
+      }
+      for (const message of parent.context.history) {
+        child.context.appendMessage(cloneContextMessage(message));
+      }
+      return;
     }
+    await this.configureChild(parent, child, profile);
   }
 
   private async triggerSubagentStart(

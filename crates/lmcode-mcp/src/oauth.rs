@@ -381,6 +381,12 @@ impl CallbackServer {
     }
 }
 
+impl Drop for CallbackServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 pub async fn start_callback_server() -> Result<CallbackServer, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await

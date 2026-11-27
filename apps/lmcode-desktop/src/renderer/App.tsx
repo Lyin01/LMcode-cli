@@ -1,4 +1,4 @@
-import { useEffect, useCallback, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useCallback, useRef, useState } from 'react'
 import { useSessionStore } from '@/stores/session-store'
 import { useTaskStore } from '@/stores/task-store'
 import { useSubagentStore } from '@/stores/subagent-store'
@@ -12,22 +12,49 @@ import { ChatPanel } from '@/components/ChatPanel'
 import { WelcomeScreen } from '@/components/WelcomeScreen'
 import { ApprovalDialog } from '@/components/dialogs/ApprovalDialog'
 import { QuestionDialog } from '@/components/dialogs/QuestionDialog'
-import { RemoteConnectDialog } from '@/components/dialogs/RemoteConnectDialog'
-import { SettingsPanel } from '@/components/SettingsPanel'
-import { MemoryBrowser } from '@/components/MemoryBrowser'
-import { TasksPanel } from '@/components/TasksPanel'
-import { ExtensionsPanel } from '@/components/ExtensionsPanel'
-import { GitReviewPanel } from '@/components/GitReviewPanel'
-import { TerminalPanel } from '@/components/TerminalPanel'
-import { WorktreesPanel } from '@/components/WorktreesPanel'
-import { SubagentsPanel } from '@/components/SubagentsPanel'
-import { AutomationsPanel } from '@/components/AutomationsPanel'
-import { InboxPanel } from '@/components/InboxPanel'
 import { ArtifactPanel } from '@/components/ArtifactPanel'
-import { PurgePanel } from '@/components/PurgePanel'
-import { KeyboardShortcutsPanel } from '@/components/KeyboardShortcutsPanel'
 import { ErrorBoundary } from '@/components/ErrorBoundary'
 import { UsageFooter } from '@/components/UsageFooter'
+
+const RemoteConnectDialog = lazy(() =>
+  import('@/components/dialogs/RemoteConnectDialog').then((m) => ({ default: m.RemoteConnectDialog })),
+)
+const SettingsPanel = lazy(() =>
+  import('@/components/SettingsPanel').then((m) => ({ default: m.SettingsPanel })),
+)
+const MemoryBrowser = lazy(() =>
+  import('@/components/MemoryBrowser').then((m) => ({ default: m.MemoryBrowser })),
+)
+const TasksPanel = lazy(() =>
+  import('@/components/TasksPanel').then((m) => ({ default: m.TasksPanel })),
+)
+const ExtensionsPanel = lazy(() =>
+  import('@/components/ExtensionsPanel').then((m) => ({ default: m.ExtensionsPanel })),
+)
+const GitReviewPanel = lazy(() =>
+  import('@/components/GitReviewPanel').then((m) => ({ default: m.GitReviewPanel })),
+)
+const TerminalPanel = lazy(() =>
+  import('@/components/TerminalPanel').then((m) => ({ default: m.TerminalPanel })),
+)
+const WorktreesPanel = lazy(() =>
+  import('@/components/WorktreesPanel').then((m) => ({ default: m.WorktreesPanel })),
+)
+const SubagentsPanel = lazy(() =>
+  import('@/components/SubagentsPanel').then((m) => ({ default: m.SubagentsPanel })),
+)
+const AutomationsPanel = lazy(() =>
+  import('@/components/AutomationsPanel').then((m) => ({ default: m.AutomationsPanel })),
+)
+const InboxPanel = lazy(() =>
+  import('@/components/InboxPanel').then((m) => ({ default: m.InboxPanel })),
+)
+const PurgePanel = lazy(() =>
+  import('@/components/PurgePanel').then((m) => ({ default: m.PurgePanel })),
+)
+const KeyboardShortcutsPanel = lazy(() =>
+  import('@/components/KeyboardShortcutsPanel').then((m) => ({ default: m.KeyboardShortcutsPanel })),
+)
 import { applyTheme, getStoredTheme, type ThemePref } from '@/lib/theme'
 import { summarizeUsage } from '@/lib/usage'
 import { historyToMessages } from '@/lib/history'
@@ -101,7 +128,19 @@ export default function App() {
   const createSession = useSessionStore((s) => s.createSession)
 
   const [activePanel, setActivePanel] = useState<ActivePanel | null>(null)
+  const [terminalMounted, setTerminalMounted] = useState(false)
+  const [windowWidth, setWindowWidth] = useState(() => window.innerWidth)
   const [sidebarOpen, setSidebarOpen] = useState(() => getStoredSidebarOpen())
+
+  useEffect(() => {
+    if (activePanel === 'terminal') setTerminalMounted(true)
+  }, [activePanel])
+
+  useEffect(() => {
+    const onResize = (): void => setWindowWidth(window.innerWidth)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
   const [theme, setThemeState] = useState<ThemePref>(() => getStoredTheme())
   const [searchRequestNonce, setSearchRequestNonce] = useState(0)
   const [renameRequest, setRenameRequest] = useState<RenameConversationRequest | null>(null)
@@ -512,46 +551,50 @@ export default function App() {
   const drawerWidth = activePanel ? (DRAWER_WIDTH[activePanel] ?? 0) : 0
   // Reserving space only helps while the drawer is narrow enough to leave a
   // usable column; wide drawers keep overlaying instead of squeezing it.
-  const drawerInset = drawerWidth > 0 && drawerWidth <= window.innerWidth * 0.45 ? drawerWidth : 0
+  const drawerInset = drawerWidth > 0 && drawerWidth <= windowWidth * 0.45 ? drawerWidth : 0
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-[var(--lm-bg-base)] text-[var(--lm-text-primary)]">
       <div className="flex min-h-0 w-full flex-1 overflow-hidden">
-        <Sidebar
-          open={sidebarOpen}
-          onOpenSettings={handleOpenSettings}
-          onOpenMemory={handleOpenMemory}
-          onOpenExtensions={handleOpenExtensions}
-          searchRequestNonce={searchRequestNonce}
-          renameRequest={renameRequest}
-          onRenameRequestConsumed={handleRenameRequestConsumed}
-        />
+        <ErrorBoundary name="侧边栏" resetKey={currentSessionId}>
+          <Sidebar
+            open={sidebarOpen}
+            onOpenSettings={handleOpenSettings}
+            onOpenMemory={handleOpenMemory}
+            onOpenExtensions={handleOpenExtensions}
+            searchRequestNonce={searchRequestNonce}
+            renameRequest={renameRequest}
+            onRenameRequestConsumed={handleRenameRequestConsumed}
+          />
+        </ErrorBoundary>
 
         <div
           className="flex min-w-0 flex-1 flex-col overflow-hidden transition-[padding] duration-200 ease-out"
           style={{ paddingRight: drawerInset || undefined }}
         >
-          <TopBar
-            sidebarOpen={sidebarOpen}
-            onToggleSidebar={() => setSidebarOpen((v) => !v)}
-            canFindInConversation={messageCount > 0}
-            onConversationCommand={handleMenuCommand}
-            onOpenInbox={handleOpenInbox}
-            onOpenTasks={handleToggleTasks}
-            onOpenGitReview={handleOpenGitReview}
-            onOpenTerminal={handleOpenTerminal}
-            onOpenWorktrees={handleOpenWorktrees}
-            onOpenSubagents={handleOpenSubagents}
-            onOpenAutomations={handleOpenAutomations}
-            onOpenSettings={handleOpenSettings}
-            onOpenRemote={handleOpenRemote}
-            onOpenPurge={() => setActivePanel((panel) => (panel === 'purge' ? null : 'purge'))}
-            theme={theme}
-            onToggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
-          />
+          <ErrorBoundary name="顶栏" resetKey={currentSessionId}>
+            <TopBar
+              sidebarOpen={sidebarOpen}
+              onToggleSidebar={() => setSidebarOpen((v) => !v)}
+              canFindInConversation={messageCount > 0}
+              onConversationCommand={handleMenuCommand}
+              onOpenInbox={handleOpenInbox}
+              onOpenTasks={handleToggleTasks}
+              onOpenGitReview={handleOpenGitReview}
+              onOpenTerminal={handleOpenTerminal}
+              onOpenWorktrees={handleOpenWorktrees}
+              onOpenSubagents={handleOpenSubagents}
+              onOpenAutomations={handleOpenAutomations}
+              onOpenSettings={handleOpenSettings}
+              onOpenRemote={handleOpenRemote}
+              onOpenPurge={() => setActivePanel((panel) => (panel === 'purge' ? null : 'purge'))}
+              theme={theme}
+              onToggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+            />
+          </ErrorBoundary>
 
           {currentSessionId ? (
-            <ErrorBoundary name="对话">
+            <ErrorBoundary name="对话" resetKey={currentSessionId}>
               <ChatPanel
                 onOpenGitReview={handleOpenGitReview}
                 findRequest={findRequest}
@@ -568,63 +611,88 @@ export default function App() {
           )}
         </div>
 
-        {/* Overlays */}
-        <ErrorBoundary name="设置">
-          <SettingsPanel
-            open={activePanel === 'settings'}
-            onClose={() => setActivePanel(null)}
-            onOpenExtensions={handleOpenExtensions}
-            onOpenKeyboardShortcuts={handleOpenKeyboardShortcuts}
-            theme={theme}
-            onThemeChange={setTheme}
-          />
-        </ErrorBoundary>
-        <ErrorBoundary name="记忆库">
-          <MemoryBrowser open={activePanel === 'memory'} onClose={() => setActivePanel(null)} />
-        </ErrorBoundary>
-        <ErrorBoundary name="任务">
-          <TasksPanel open={activePanel === 'tasks'} onClose={() => setActivePanel(null)} />
-        </ErrorBoundary>
-        <ErrorBoundary name="扩展">
-          <ExtensionsPanel open={activePanel === 'extensions'} onClose={() => setActivePanel(null)} />
-        </ErrorBoundary>
-        <ErrorBoundary name="Git 审查">
-          <GitReviewPanel
-            open={activePanel === 'git-review'}
-            onClose={() => setActivePanel(null)}
-            onAddCommentsToChat={handleAddReviewCommentsToChat}
-          />
-        </ErrorBoundary>
-        <ErrorBoundary name="终端">
-          <TerminalPanel open={activePanel === 'terminal'} onClose={() => setActivePanel(null)} />
-        </ErrorBoundary>
-        <ErrorBoundary name="Worktrees">
-          <WorktreesPanel open={activePanel === 'worktrees'} onClose={() => setActivePanel(null)} />
-        </ErrorBoundary>
-        <ErrorBoundary name="子代理">
-          <SubagentsPanel open={activePanel === 'subagents'} onClose={() => setActivePanel(null)} />
-        </ErrorBoundary>
-        <ErrorBoundary name="自动化">
-          <AutomationsPanel open={activePanel === 'automations'} onClose={() => setActivePanel(null)} />
-        </ErrorBoundary>
-        <ErrorBoundary name="通知中心">
-          <InboxPanel open={activePanel === 'inbox'} onClose={() => setActivePanel(null)} />
-        </ErrorBoundary>
-        <ErrorBoundary name="文档审阅">
+        {/* Overlays — lazily loaded and mounted only when opened to keep startup lean */}
+        <Suspense fallback={null}>
+          {activePanel === 'settings' && (
+            <ErrorBoundary name="设置" resetKey={activePanel} onClose={() => setActivePanel(null)}>
+              <SettingsPanel
+                open
+                onClose={() => setActivePanel(null)}
+                onOpenExtensions={handleOpenExtensions}
+                onOpenKeyboardShortcuts={handleOpenKeyboardShortcuts}
+                theme={theme}
+                onThemeChange={setTheme}
+              />
+            </ErrorBoundary>
+          )}
+          {activePanel === 'memory' && (
+            <ErrorBoundary name="记忆库" resetKey={activePanel} onClose={() => setActivePanel(null)}>
+              <MemoryBrowser open onClose={() => setActivePanel(null)} />
+            </ErrorBoundary>
+          )}
+          {activePanel === 'tasks' && (
+            <ErrorBoundary name="任务" resetKey={activePanel} onClose={() => setActivePanel(null)}>
+              <TasksPanel open onClose={() => setActivePanel(null)} />
+            </ErrorBoundary>
+          )}
+          {activePanel === 'extensions' && (
+            <ErrorBoundary name="扩展" resetKey={activePanel} onClose={() => setActivePanel(null)}>
+              <ExtensionsPanel open onClose={() => setActivePanel(null)} />
+            </ErrorBoundary>
+          )}
+          {activePanel === 'git-review' && (
+            <ErrorBoundary name="Git 审查" resetKey={activePanel} onClose={() => setActivePanel(null)}>
+              <GitReviewPanel
+                open
+                onClose={() => setActivePanel(null)}
+                onAddCommentsToChat={handleAddReviewCommentsToChat}
+              />
+            </ErrorBoundary>
+          )}
+          {terminalMounted && (
+            <ErrorBoundary name="终端" resetKey={activePanel} onClose={() => setActivePanel(null)}>
+              <TerminalPanel open={activePanel === 'terminal'} onClose={() => setActivePanel(null)} />
+            </ErrorBoundary>
+          )}
+          {activePanel === 'worktrees' && (
+            <ErrorBoundary name="Worktrees" resetKey={activePanel} onClose={() => setActivePanel(null)}>
+              <WorktreesPanel open onClose={() => setActivePanel(null)} />
+            </ErrorBoundary>
+          )}
+          {activePanel === 'subagents' && (
+            <ErrorBoundary name="子代理" resetKey={activePanel} onClose={() => setActivePanel(null)}>
+              <SubagentsPanel open onClose={() => setActivePanel(null)} />
+            </ErrorBoundary>
+          )}
+          {activePanel === 'automations' && (
+            <ErrorBoundary name="自动化" resetKey={activePanel} onClose={() => setActivePanel(null)}>
+              <AutomationsPanel open onClose={() => setActivePanel(null)} />
+            </ErrorBoundary>
+          )}
+          {activePanel === 'inbox' && (
+            <ErrorBoundary name="通知中心" resetKey={activePanel} onClose={() => setActivePanel(null)}>
+              <InboxPanel open onClose={() => setActivePanel(null)} />
+            </ErrorBoundary>
+          )}
+          {activePanel === 'purge' && (
+            <ErrorBoundary name="规则与技能库" resetKey={activePanel} onClose={() => setActivePanel(null)}>
+              <PurgePanel open onClose={() => setActivePanel(null)} />
+            </ErrorBoundary>
+          )}
+          {activePanel === 'keyboard-shortcuts' && (
+            <ErrorBoundary name="键盘快捷键" resetKey={activePanel} onClose={() => setActivePanel(null)}>
+              <KeyboardShortcutsPanel open onClose={() => setActivePanel(null)} />
+            </ErrorBoundary>
+          )}
+          {activePanel === 'remote-connect' && (
+            <ErrorBoundary name="远程连接" resetKey={activePanel} onClose={() => setActivePanel(null)}>
+              <RemoteConnectDialog open onClose={() => setActivePanel(null)} />
+            </ErrorBoundary>
+          )}
+        </Suspense>
+
+        <ErrorBoundary name="文档审阅" resetKey={currentSessionId}>
           <ArtifactPanel onSendFeedback={handleAddReviewCommentsToChat} />
-          <PurgePanel open={activePanel === 'purge'} onClose={() => setActivePanel(null)} />
-        </ErrorBoundary>
-        <ErrorBoundary name="键盘快捷键">
-          <KeyboardShortcutsPanel
-            open={activePanel === 'keyboard-shortcuts'}
-            onClose={() => setActivePanel(null)}
-          />
-        </ErrorBoundary>
-        <ErrorBoundary name="远程连接">
-          <RemoteConnectDialog
-            open={activePanel === 'remote-connect'}
-            onClose={() => setActivePanel(null)}
-          />
         </ErrorBoundary>
 
         {/* Dialogs */}
@@ -636,7 +704,9 @@ export default function App() {
         </ErrorBoundary>
       </div>
 
-      <UsageFooter />
+      <ErrorBoundary name="额度底栏">
+        <UsageFooter />
+      </ErrorBoundary>
     </div>
   )
 }

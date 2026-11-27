@@ -74,6 +74,8 @@ const DEFAULT_TIMEOUT_MS = 300_000
 export class InteractionHub {
   private readonly pendingApprovals = new PendingInteractionRegistry<ApprovalResponse>()
   private readonly pendingQuestions = new PendingInteractionRegistry<QuestionResult>()
+  private readonly approvalPayloads = new Map<string, ApprovalRequestPayload>()
+  private readonly questionPayloads = new Map<string, QuestionRequestPayload>()
   private readonly surfaces = new Map<string, InteractionSurface>()
   private readonly timeoutMs: number
 
@@ -105,16 +107,35 @@ export class InteractionHub {
   }
 
   /**
+   * Snapshot of all currently pending approvals and questions so newly
+   * authenticated / reconnected remote clients can immediately display live
+   * prompts raised before they connected.
+   */
+  listPending(): {
+    readonly approvals: readonly ApprovalRequestPayload[]
+    readonly questions: readonly QuestionRequestPayload[]
+  } {
+    return {
+      approvals: Array.from(this.approvalPayloads.values()),
+      questions: Array.from(this.questionPayloads.values()),
+    }
+  }
+
+  /**
    * Reverse-RPC handler for one session: broadcast the approval to every
    * surface and resolve when any of them responds (or on cancel/timeout).
    */
   requestApproval(sessionId: string, request: ApprovalRequest): Promise<ApprovalResponse> {
     const requestId = `approval:${sessionId}:${randomUUID()}`
+    const payload: ApprovalRequestPayload = { sessionId, requestId, request }
+    this.approvalPayloads.set(requestId, payload)
     const promise = this.pendingApprovals.request(requestId, sessionId, {
       timeoutMs: this.timeoutMs,
       timeoutValue: CANCELLED_APPROVAL,
-      onSettled: (settledRequestId, settledSessionId) =>
-        this.broadcastSettled(settledSessionId, settledRequestId),
+      onSettled: (settledRequestId, settledSessionId) => {
+        this.approvalPayloads.delete(settledRequestId)
+        this.broadcastSettled(settledSessionId, settledRequestId)
+      },
     })
     if (!this.broadcastApproval(sessionId, requestId, request)) {
       this.pendingApprovals.settle(requestId, CANCELLED_APPROVAL)
@@ -128,11 +149,15 @@ export class InteractionHub {
    */
   requestQuestion(sessionId: string, request: QuestionRequest): Promise<QuestionResult> {
     const requestId = `question:${sessionId}:${randomUUID()}`
+    const payload: QuestionRequestPayload = { sessionId, requestId, request }
+    this.questionPayloads.set(requestId, payload)
     const promise = this.pendingQuestions.request(requestId, sessionId, {
       timeoutMs: this.timeoutMs,
       timeoutValue: null,
-      onSettled: (settledRequestId, settledSessionId) =>
-        this.broadcastSettled(settledSessionId, settledRequestId),
+      onSettled: (settledRequestId, settledSessionId) => {
+        this.questionPayloads.delete(settledRequestId)
+        this.broadcastSettled(settledSessionId, settledRequestId)
+      },
     })
     if (!this.broadcastQuestion(sessionId, requestId, request)) {
       this.pendingQuestions.settle(requestId, null)

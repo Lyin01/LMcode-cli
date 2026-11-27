@@ -51,6 +51,7 @@ import { ContextMemory } from './context';
 import {
   applyMediaBudget,
   DEFAULT_MEDIA_BUDGET_BYTES,
+  DEFAULT_MEDIA_TOOL_RESULT_IMAGE_LIMIT,
   mediaPayloadBytes,
   REQUEST_TOO_LARGE_HEAL_BUDGET_BYTES,
 } from './context/media-budget';
@@ -88,6 +89,7 @@ import { SkillManager } from './skill';
 import { ToolManager } from './tool/index';
 import { TurnFlow } from './turn';
 import {
+  GENERATE_MODEL_ALIAS,
   GENERATE_REQUEST_LOG_CONTEXT,
   LiumirLLM,
   type GenerateOptionsWithRequestLog,
@@ -156,6 +158,7 @@ export interface AgentOptions {
    * owns activation and teardown.
    */
   readonly computerUse?: ComputerUseController | undefined;
+  readonly parentPlanMode?: PlanMode | undefined;
   readonly hookEngine?: HookEngine;
   readonly permission?: PermissionManagerOptions | undefined;
   readonly log?: Logger;
@@ -204,6 +207,7 @@ export class Agent {
 
   private readonly lmcodeHomeDir: string | undefined;
   private lastLlmConfigLogSignature?: string;
+  private mediaToolImageWatermark = 0;
   private readonly memoStoreReady: Promise<void> | undefined;
   private exitMemoryExtraction: ExitMemoryExtraction | undefined;
   /**
@@ -255,7 +259,7 @@ export class Agent {
     this.turn = new TurnFlow(this);
     this.injection = new InjectionManager(this);
     this.bootstrap = new AnchoredBootstrap(this);
-    this.planMode = new PlanMode(this);
+    this.planMode = new PlanMode(this, options.parentPlanMode);
     this.wolfpackMode = new WolfPackMode(this);
     this.permission = new PermissionManager(this, options.permission);
     this.usage = new UsageRecorder(this);
@@ -265,10 +269,11 @@ export class Agent {
     this.cron = this.type === 'sub' ? null : new CronManager(this);
     this.goal = new GoalMode(this);
     // Use a global memory store shared across all sessions/workDirs.
+    // Subagents do not have memory tools or exit extraction; skipping SQLite
+    // and fastembed initialization avoids per-subagent startup and memory cost.
     const lmcodeHomeDir = options.lmcodeHomeDir;
-    this.memoStore = lmcodeHomeDir
-      ? new MemoryMemoStore(lmcodeHomeDir)
-      : undefined;
+    this.memoStore =
+      this.type !== 'sub' && lmcodeHomeDir ? new MemoryMemoStore(lmcodeHomeDir) : undefined;
     if (this.memoStore !== undefined && lmcodeHomeDir !== undefined) {
       this.memoStoreReady = this.memoStore.init().then(
         () =>
@@ -305,9 +310,10 @@ export class Agent {
 
   get generate(): typeof generate {
     return async (provider, systemPrompt, tools, history, callbacks, options) => {
+      const resolvedModelAlias = requestModelAlias(options) ?? this.config.modelAlias;
       const run = async (messages: Message[]): Promise<GenerateResult> => {
         if (options?.auth !== undefined) {
-          this.logLlmRequest(provider, systemPrompt, tools, messages, options);
+          this.logLlmRequest(provider, systemPrompt, tools, messages, options, resolvedModelAlias);
           const result = await this.rawGenerate(
             provider,
             systemPrompt,
@@ -318,13 +324,12 @@ export class Agent {
           );
           return normalizeGenerateResultUsage(result);
         }
-        const modelAlias = this.config.modelAlias;
         const withAuth =
-          modelAlias === undefined
+          resolvedModelAlias === undefined
             ? undefined
-            : this.modelProvider?.resolveAuth?.(modelAlias, { log: this.log });
+            : this.modelProvider?.resolveAuth?.(resolvedModelAlias, { log: this.log });
         if (withAuth === undefined) {
-          this.logLlmRequest(provider, systemPrompt, tools, messages, options);
+          this.logLlmRequest(provider, systemPrompt, tools, messages, options, resolvedModelAlias);
           const result = await this.rawGenerate(
             provider,
             systemPrompt,
@@ -337,7 +342,14 @@ export class Agent {
         }
         const result = await withAuth((auth) => {
           const requestOptions = { ...options, auth };
-          this.logLlmRequest(provider, systemPrompt, tools, messages, requestOptions);
+          this.logLlmRequest(
+            provider,
+            systemPrompt,
+            tools,
+            messages,
+            requestOptions,
+            resolvedModelAlias,
+          );
           return this.rawGenerate(provider, systemPrompt, tools, messages, callbacks, requestOptions);
         });
         return normalizeGenerateResultUsage(result);
@@ -346,7 +358,35 @@ export class Agent {
       const mediaBudgetBytes =
         this.lmcodeConfig?.loopControl?.mediaBudgetBytes ?? DEFAULT_MEDIA_BUDGET_BYTES;
       const mediaToolResultImageLimit = this.lmcodeConfig?.loopControl?.mediaToolResultImageLimit;
-      const budgeted = applyMediaBudget(history, mediaBudgetBytes, mediaToolResultImageLimit);
+      const effectiveToolImageLimit =
+        mediaToolResultImageLimit ?? DEFAULT_MEDIA_TOOL_RESULT_IMAGE_LIMIT;
+      let evictToolImagesBeforeIndex: number | undefined;
+      if (mediaBudgetBytes > 0 && effectiveToolImageLimit >= 2) {
+        if (history.length < this.mediaToolImageWatermark) {
+          this.mediaToolImageWatermark = 0;
+        }
+        let activeToolImages = 0;
+        let newestToolImageMessageIndex = -1;
+        for (let i = history.length - 1; i >= this.mediaToolImageWatermark; i -= 1) {
+          const msg = history[i];
+          if (msg === undefined || msg.role !== 'tool') continue;
+          for (const part of msg.content) {
+            if (part.type === 'image_url' && part.imageUrl.url.startsWith('data:')) {
+              activeToolImages += 1;
+              if (newestToolImageMessageIndex === -1) newestToolImageMessageIndex = i;
+            }
+          }
+        }
+        if (activeToolImages > effectiveToolImageLimit && newestToolImageMessageIndex > 0) {
+          this.mediaToolImageWatermark = newestToolImageMessageIndex;
+        }
+        if (this.mediaToolImageWatermark > 0) {
+          evictToolImagesBeforeIndex = this.mediaToolImageWatermark;
+        }
+      }
+      const budgeted = applyMediaBudget(history, mediaBudgetBytes, mediaToolResultImageLimit, {
+        evictToolImagesBeforeIndex,
+      });
       try {
         return await run(budgeted);
       } catch (error) {
@@ -414,11 +454,12 @@ export class Agent {
     tools: readonly Tool[],
     history: readonly Message[],
     options: Parameters<typeof generate>[5],
+    modelAlias: string | undefined = this.config.modelAlias,
   ): void {
     const context = buildLlmRequestContext(options);
     const configMetadata = buildLlmConfigMetadata(
       provider,
-      this.config.modelAlias,
+      modelAlias,
       systemPrompt,
       tools,
     );
@@ -855,7 +896,7 @@ export class Agent {
           },
         ],
         undefined,
-        { signal },
+        { signal, [GENERATE_MODEL_ALIAS]: utility.model } as Parameters<Agent['generate']>[5],
       );
       if (response.usage !== null) {
         this.usage.record(utility.model, response.usage);
@@ -1033,6 +1074,8 @@ export class Agent {
       system,
       [],
       [{ role: 'user', content: [{ type: 'text' as const, text: question }], toolCalls: [] }],
+      undefined,
+      { [GENERATE_MODEL_ALIAS]: utility.model } as Parameters<Agent['generate']>[5],
     );
     if (response.usage !== null) {
       this.usage.record(utility.model, response.usage);
@@ -1252,6 +1295,10 @@ function fingerprint(content: string): string {
 
 function requestLogContext(options: Parameters<typeof generate>[5]) {
   return (options as GenerateOptionsWithRequestLog | undefined)?.[GENERATE_REQUEST_LOG_CONTEXT];
+}
+
+function requestModelAlias(options: Parameters<typeof generate>[5]): string | undefined {
+  return (options as GenerateOptionsWithRequestLog | undefined)?.[GENERATE_MODEL_ALIAS];
 }
 
 /** Derive the owning session id from an agent homedir (`<sessionDir>/agents/<agentId>`). */

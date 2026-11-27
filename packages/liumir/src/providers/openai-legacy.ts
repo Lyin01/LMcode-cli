@@ -67,12 +67,22 @@ function extractReasoningContent(
   return undefined;
 }
 
+function isOfficialOpenAIBaseUrl(baseUrl: string | undefined): boolean {
+  if (baseUrl === undefined || baseUrl.trim().length === 0) return true;
+  try {
+    return new URL(baseUrl).hostname.toLowerCase() === 'api.openai.com';
+  } catch {
+    return false;
+  }
+}
+
 export interface OpenAILegacyOptions {
   apiKey?: string | undefined;
   baseUrl?: string | undefined;
   model: string;
   stream?: boolean | undefined;
   maxTokens?: number | undefined;
+  promptCacheKey?: string | undefined;
   reasoningKey?: string | undefined;
   httpClient?: unknown;
   defaultHeaders?: Record<string, string>;
@@ -358,6 +368,7 @@ export class OpenAILegacyChatProvider implements ChatProvider {
   private _apiKey: string | undefined;
   private _baseUrl: string | undefined;
   private _defaultHeaders: Record<string, string> | undefined;
+  private _promptCacheKey: string | undefined;
   private _reasoningKey: string | undefined;
   private _reasoningEffort: string | undefined;
   private _thinkingDisabled = false;
@@ -372,6 +383,11 @@ export class OpenAILegacyChatProvider implements ChatProvider {
     this._apiKey = apiKey === undefined || apiKey.length === 0 ? undefined : apiKey;
     this._baseUrl = options.baseUrl ?? 'https://api.openai.com/v1';
     this._defaultHeaders = options.defaultHeaders;
+    const normalizedCacheKey = options.promptCacheKey?.trim();
+    this._promptCacheKey =
+      normalizedCacheKey !== undefined && normalizedCacheKey.length > 0
+        ? normalizedCacheKey
+        : undefined;
     this._model = options.model;
     this._stream = options.stream ?? true;
     // Normalize blank/whitespace reasoningKey to unset. ModelAliasSchema
@@ -509,6 +525,14 @@ export class OpenAILegacyChatProvider implements ChatProvider {
 
     if (this._stream) {
       createParams['stream_options'] = { include_usage: true };
+    }
+
+    if (
+      this._promptCacheKey !== undefined &&
+      createParams['prompt_cache_key'] === undefined &&
+      isOfficialOpenAIBaseUrl(this._baseUrl)
+    ) {
+      createParams['prompt_cache_key'] = this._promptCacheKey;
     }
 
     if (reasoningEffort !== undefined) {

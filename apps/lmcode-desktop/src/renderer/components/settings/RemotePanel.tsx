@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import {
+  Eye,
+  EyeOff,
   KeyRound,
   RefreshCw,
   ShieldAlert,
   Users,
 } from 'lucide-react'
 import { CopyButton } from '@/components/CopyButton'
-import type { RemoteState } from '../../../shared/remote-types'
+import type { RemoteFirewallStatus, RemoteState } from '../../../shared/remote-types'
 import { buildPairingUrl, pairingQrUrl } from '../../../shared/remote-pairing'
 
 const inputClass =
@@ -54,15 +56,33 @@ export function RemotePanel() {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [qrUrl, setQrUrl] = useState<string | null>(null)
+  const [showToken, setShowToken] = useState(false)
+  const [firewall, setFirewall] = useState<RemoteFirewallStatus | null>(null)
+  const [repairingFirewall, setRepairingFirewall] = useState(false)
   const portInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     let disposed = false
-    void window.lmcodeAPI.getRemoteState().then((remoteState) => {
-      if (disposed) return
-      setState(remoteState)
-      setPortDraft(String(remoteState.port))
-    })
+    void window.lmcodeAPI
+      .getRemoteState()
+      .then((remoteState) => {
+        if (disposed) return
+        setState(remoteState)
+        setPortDraft(String(remoteState.port))
+      })
+      .catch((err: unknown) => {
+        if (!disposed) {
+          setError(err instanceof Error ? err.message : '读取远程连接状态失败')
+        }
+      })
+    void window.lmcodeAPI
+      .getRemoteFirewallStatus?.()
+      .then((status) => {
+        if (!disposed) setFirewall(status)
+      })
+      .catch(() => {
+        if (!disposed) setFirewall(null)
+      })
     const unsubscribe = window.lmcodeAPI.onRemoteStateChanged((remoteState) => {
       setState(remoteState)
       // Do not clobber an in-progress port edit: only sync the draft when the
@@ -78,16 +98,17 @@ export function RemotePanel() {
     }
   }, [])
 
+  const qrTarget = state === null ? null : pairingQrUrl(state)
+
   useEffect(() => {
-    const target = state === null ? null : pairingQrUrl(state)
-    if (target === null) {
+    if (qrTarget === null) {
       setQrUrl(null)
       return
     }
     // The QR points at the LAN base URL with a trailing #token fragment. The
     // page it opens is served by this app and pairs straight from the fragment.
     let disposed = false
-    void QRCode.toDataURL(target, {
+    void QRCode.toDataURL(qrTarget, {
       width: 200,
       margin: 1,
       color: { dark: '#1f2937', light: '#ffffff' },
@@ -101,7 +122,7 @@ export function RemotePanel() {
     return () => {
       disposed = true
     }
-  }, [state])
+  }, [qrTarget])
 
   const runMutation = async (action: () => Promise<RemoteState>): Promise<void> => {
     setBusy(true)
@@ -220,7 +241,20 @@ export function RemotePanel() {
                 <div className="lm-settings-row-control lm-remote-token-control">
                   <div className="lm-remote-token-box">
                     <KeyRound size={14} />
-                    <code>{state.token}</code>
+                    <code>
+                      {showToken
+                        ? state.token
+                        : `${state.token.slice(0, 6)}••••••••••••••••${state.token.slice(-4)}`}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => setShowToken((v) => !v)}
+                      aria-label={showToken ? '隐藏令牌' : '显示令牌'}
+                      title={showToken ? '隐藏令牌' : '显示令牌'}
+                      className="rounded p-0.5 text-[var(--lm-text-muted)] transition-colors hover:text-[var(--lm-text-primary)]"
+                    >
+                      {showToken ? <EyeOff size={13} /> : <Eye size={13} />}
+                    </button>
                   </div>
                   <div className="lm-remote-token-actions">
                     <CopyButton text={state.token} label="复制令牌" />
@@ -238,6 +272,48 @@ export function RemotePanel() {
               </div>
             </div>
           </section>
+
+          {firewall !== null && firewall.supported && !firewall.allowed && (
+            <section className="lm-settings-section">
+              <h2>防火墙放行</h2>
+              <div className="lm-settings-card">
+                <div className="lm-settings-row">
+                  <div className="lm-settings-row-copy">
+                    <span className="lm-settings-row-title">Windows 防火墙</span>
+                    <p>手机扫码无法打开页面时，点击一键添加入站放行规则（需要管理员确认）。</p>
+                    {firewall.error !== undefined && (
+                      <p className="mt-1 text-[12px] text-[var(--lm-error)]" role="alert">
+                        {firewall.error}
+                      </p>
+                    )}
+                  </div>
+                  <div className="lm-settings-row-control">
+                    <button
+                      type="button"
+                      className="lm-settings-action"
+                      disabled={repairingFirewall}
+                      onClick={() => {
+                        setRepairingFirewall(true)
+                        void window.lmcodeAPI
+                          .repairRemoteFirewall()
+                          .then((next) => setFirewall(next))
+                          .catch((err: unknown) => {
+                            setFirewall({
+                              supported: true,
+                              allowed: false,
+                              error: err instanceof Error ? err.message : '修复防火墙失败',
+                            })
+                          })
+                          .finally(() => setRepairingFirewall(false))
+                      }}
+                    >
+                      {repairingFirewall ? '等待授权…' : '一键放行'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          )}
 
           <section className="lm-settings-section">
             <h2>端口</h2>

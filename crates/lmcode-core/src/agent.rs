@@ -262,8 +262,12 @@ pub struct Agent {
     permission: PermissionHandle,
     /// Memo database shared with the memory tools. Absent when it failed to open.
     memo_store: Option<Arc<MemoStore>>,
+    /// Store write version last observed when rendering user preferences.
+    last_pref_store_version: Option<u64>,
     /// Fingerprint of the history snapshot last scanned by exit extraction.
     last_exit_fingerprint: Option<u64>,
+    /// Non-cumulative context occupancy reported on the most recent LLM step.
+    last_step_context_tokens: Option<u64>,
     /// Set when a finished compaction could not store every parsed memo.
     compaction_memo_warning: Option<String>,
     /// Attempts per model call, including the first. Overflow is not retried.
@@ -307,7 +311,9 @@ impl Agent {
             approvals: SessionApprovals::default(),
             permission: Arc::new(std::sync::RwLock::new(PermissionRuntime::default())),
             memo_store: None,
+            last_pref_store_version: None,
             last_exit_fingerprint: None,
+            last_step_context_tokens: None,
             compaction_memo_warning: None,
             max_retries: DEFAULT_MAX_RETRY_ATTEMPTS,
             steer: Arc::new(SteerSlot::new()),
@@ -341,12 +347,19 @@ impl Agent {
             }
         }
 
-        let preferences = self.preference_lines();
-        self.preferences_injector.inject(
-            crate::injection::AgentKind::Main,
-            &mut self.history,
-            preferences,
-        );
+        let current_version = self.memo_store.as_ref().map(|store| store.version());
+        let prefs_unchanged = self.preferences_injector.is_current()
+            && current_version.is_some()
+            && self.last_pref_store_version == current_version;
+        if !prefs_unchanged {
+            let preferences = self.preference_lines();
+            self.preferences_injector.inject(
+                crate::injection::AgentKind::Main,
+                &mut self.history,
+                preferences,
+            );
+            self.last_pref_store_version = current_version;
+        }
 
         let todo_active = self.tools.iter().any(|tool| tool.name() == "TodoList");
         let todos = self
@@ -376,7 +389,7 @@ impl Agent {
         let Some(store) = &self.memo_store else {
             return Ok(String::new());
         };
-        let memos = store.all().map_err(|_| ())?;
+        let memos = store.list_by_kind(MemoKind::Preference).map_err(|_| ())?;
         Ok(crate::injection::render_user_preference_lines(&memos))
     }
 
@@ -384,7 +397,7 @@ impl Agent {
         let Some(store) = &self.memo_store else {
             return Ok(String::new());
         };
-        let memos = store.all().map_err(|_| ())?;
+        let memos = store.list_by_kind(MemoKind::Pending).map_err(|_| ())?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_millis() as i64)
@@ -444,6 +457,7 @@ impl Agent {
                 }
             }
         }
+        self.last_step_context_tokens = None;
     }
 
     /// Conversation history (user / assistant / tool messages).
@@ -451,9 +465,18 @@ impl Agent {
         &self.history
     }
 
-    /// Drop all history and session-scoped approvals.
+    /// Drop all history and session-scoped runtime state.
     pub fn clear_history(&mut self) {
         self.history.clear();
+        self.reset_session_runtime();
+    }
+
+    /// Clear session-scoped caches, approvals, injectors, and running notes
+    /// whenever history is wiped or a different session is attached.
+    fn reset_session_runtime(&mut self) {
+        self.pipeline.reset_micro();
+        self.session_memory.clear();
+        self.turn_reminder.clear();
         self.approvals.clear();
         self.permission
             .write()
@@ -461,6 +484,12 @@ impl Agent {
             .session_patterns
             .clear();
         self.last_exit_fingerprint = None;
+        self.last_step_context_tokens = None;
+        self.last_pref_store_version = None;
+        self.compaction_memo_warning = None;
+        self.computer_use_injector.reset();
+        self.preferences_injector.reset();
+        self.pending_injector.reset();
     }
 
     /// Share this agent's live permission posture (used by subagent runners).
@@ -550,12 +579,12 @@ impl Agent {
         self.pipeline = CompactionPipeline::new(max_context_tokens, max_output_tokens);
     }
 
-    /// Attach a persisted session; the history is seeded from it.
+    /// Attach a persisted session; the history is seeded from it and
+    /// session-scoped runtime state is reset to avoid leaking across sessions.
     pub fn attach_session(&mut self, session: Session) {
+        self.reset_session_runtime();
         self.history = session.messages.clone();
         self.session = Some(session);
-        // A restored transcript is a new extraction boundary.
-        self.last_exit_fingerprint = None;
     }
 
     /// Share the memo store used by the memory tools. Compaction and session
@@ -579,6 +608,64 @@ impl Agent {
             .iter()
             .map(|tool| tool.name().to_string())
             .collect()
+    }
+
+    /// Tools visible to the model on this step: always-available base tools
+    /// first, followed by active state-gated tools at the tail so toggling
+    /// plan/goal/cron/background state never invalidates the cached base prefix.
+    fn active_tools(&self) -> Vec<Arc<dyn Tool>> {
+        let mut base = Vec::with_capacity(self.tools.len());
+        let mut gated = Vec::new();
+        for tool in &self.tools {
+            if !tool.is_available() {
+                continue;
+            }
+            if tool.is_state_gated() {
+                gated.push(Arc::clone(tool));
+            } else {
+                base.push(Arc::clone(tool));
+            }
+        }
+        base.extend(gated);
+        base
+    }
+
+    /// Tool definitions advertised on this step.
+    pub fn active_tool_definitions(&self) -> Vec<ToolDefinition> {
+        self.active_tools()
+            .into_iter()
+            .map(|tool| ToolDefinition {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                parameters: tool.parameters_schema(),
+            })
+            .collect()
+    }
+
+    fn active_tool_tokens(&self) -> u64 {
+        self.active_tools()
+            .into_iter()
+            .map(|tool| {
+                estimate_tokens(tool.name())
+                    + estimate_tokens(tool.description())
+                    + estimate_tokens(&tool.parameters_schema().to_string())
+            })
+            .sum()
+    }
+
+    /// Estimated current context size in tokens (system prompt + active tool schemas + history).
+    pub fn estimated_context_tokens(&self) -> u64 {
+        estimate_tokens(&self.system_prompt)
+            + self.active_tool_tokens()
+            + estimate_tokens_for_messages(&self.history)
+    }
+
+    /// Current context occupancy in tokens: prefers the latest non-cumulative
+    /// step usage reported by the provider and falls back to the local token
+    /// estimate after compaction, undo, or session restore.
+    pub fn current_context_tokens(&self) -> u64 {
+        self.last_step_context_tokens
+            .unwrap_or_else(|| self.estimated_context_tokens())
     }
 
     /// Session usage snapshot (tokens, steps, tool calls, compactions).
@@ -631,9 +718,11 @@ impl Agent {
         self.evidence_snapshot = snapshot;
     }
 
-    /// Base system prompt plus the active plan/goal reminders.
-    async fn system_prompt_with_injections(&self) -> String {
-        let mut prompt = self.system_prompt.clone();
+    /// Append volatile turn/step state (active plan mode, active goal,
+    /// post-compaction session summary) at the tail of the projected message
+    /// list so `self.system_prompt` stays byte-identical for KV-cache reuse.
+    async fn append_dynamic_injections(&self, projected: &mut Vec<Message>) {
+        let mut sections: Vec<String> = Vec::new();
         {
             let plan = self.plan.lock().await;
             if plan.is_active() {
@@ -641,8 +730,8 @@ impl Agent {
                     .plan_path()
                     .map(|path| path.display().to_string())
                     .unwrap_or_default();
-                prompt.push_str(&format!(
-                    "\n\nPlan mode is active. Write your plan to `{plan_path}`. \
+                sections.push(format!(
+                    "Plan mode is active. Write your plan to `{plan_path}`. \
                      Read-only tools are preferred; file writes outside the plan file \
                      are blocked. Do not write code yet — explore, then call \
                      ExitPlanMode when the plan is ready."
@@ -654,15 +743,15 @@ impl Agent {
             if let Some(snapshot) = goal.snapshot()
                 && let Some(injection) = crate::goal::goal_injection(&snapshot)
             {
-                prompt.push_str("\n\n");
-                prompt.push_str(&injection);
+                sections.push(injection);
             }
         }
         if !self.turn_reminder.is_empty() {
-            prompt.push_str("\n\n");
-            prompt.push_str(&self.turn_reminder);
+            sections.push(self.turn_reminder.clone());
         }
-        prompt
+        if !sections.is_empty() {
+            projected.push(variant_injection(sections.join("\n\n"), "runtime_state"));
+        }
     }
 
     /// Remove every tool whose name starts with `prefix` (used when an MCP
@@ -765,8 +854,9 @@ impl Agent {
     ) -> Result<TurnOutcome, CoreError> {
         let started = std::time::Instant::now();
         let tokens_before = self.usage_totals();
-        // Turn-scoped session-memory reminder (consumed by the system prompt).
-        self.turn_reminder = self.session_memory.summary();
+        // One-shot session-memory reminder injected only after compaction so
+        // routine turns keep prompt prefixes 100% cache-stable.
+        self.turn_reminder = self.session_memory.consume_post_compaction_summary();
         let outcome = self.run_turn_inner(input, images, ui).await;
         // Goal-mode accounting: tokens and wall clock for this turn.
         {
@@ -834,7 +924,7 @@ impl Agent {
         let _cancel_guard = CancelGuard(cancel_listener);
 
         let mut steps = 0usize;
-        loop {
+        'step: loop {
             if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
                 self.steer.clear();
                 self.history.truncate(checkpoint);
@@ -857,127 +947,167 @@ impl Agent {
             }
             steps += 1;
 
-            let tool_definitions: Vec<ToolDefinition> = self
-                .tools
-                .iter()
-                .map(|tool| ToolDefinition {
-                    name: tool.name().to_string(),
-                    description: tool.description().to_string(),
-                    parameters: tool.parameters_schema(),
-                })
-                .collect();
+            let tool_definitions = self.active_tool_definitions();
 
-            // Shape the outgoing history (micro projection + full compaction).
-            let projected = self.prepare_history(ui).await?;
-            let system_prompt = self.system_prompt_with_injections().await;
+            // Shape the outgoing history (micro projection + full compaction),
+            // then append volatile state at the tail so `self.system_prompt`
+            // remains byte-identical across steps for KV-cache reuse.
+            let mut projected = self.prepare_history(ui).await?;
+            self.append_dynamic_injections(&mut projected).await;
 
-            let stream = tokio::select! {
-                biased;
-                () = self.wait_cancel() => {
-                    self.steer.clear();
-                    self.history.truncate(checkpoint);
-                    return Ok(TurnOutcome {
-                        steps: steps - 1,
-                        interrupted: true,
-                        hit_step_limit: false,
-                    });
-                }
-                () = wait_for_ctrl_c() => {
-                    self.steer.clear();
-                    self.history.truncate(checkpoint);
-                    return Ok(TurnOutcome {
-                        steps: steps - 1,
-                        interrupted: true,
-                        hit_step_limit: false,
-                    });
-                }
-                stream_res = self.generate_with_retry(
-                    &system_prompt,
-                    &tool_definitions,
-                    &projected,
-                ) => match stream_res {
-                    Ok(stream) => stream,
-                    Err(error) if is_context_overflow(&error) => {
-                        // One attempt was enough. Compact and continue, or surface
-                        // the overflow when there is nothing safe to summarize.
-                        match self.run_full_compaction().await {
-                            Ok(true) => {
-                                self.usage.record_compaction();
-                                ui.notice("compacted conversation after context overflow")
-                                    .await;
-                                continue;
+            let mut stream_attempt = 1u32;
+            let (summary_handle, parts) = loop {
+                let stream = tokio::select! {
+                    biased;
+                    () = self.wait_cancel() => {
+                        self.steer.clear();
+                        self.history.truncate(checkpoint);
+                        return Ok(TurnOutcome {
+                            steps: steps - 1,
+                            interrupted: true,
+                            hit_step_limit: false,
+                        });
+                    }
+                    () = wait_for_ctrl_c() => {
+                        self.steer.clear();
+                        self.history.truncate(checkpoint);
+                        return Ok(TurnOutcome {
+                            steps: steps - 1,
+                            interrupted: true,
+                            hit_step_limit: false,
+                        });
+                    }
+                    stream_res = self.generate_with_retry(
+                        &self.system_prompt,
+                        &tool_definitions,
+                        &projected,
+                    ) => match stream_res {
+                        Ok(stream) => stream,
+                        Err(error) if is_context_overflow(&error) => {
+                            // One attempt was enough. Compact and continue, or surface
+                            // the overflow when there is nothing safe to summarize.
+                            match self.run_full_compaction().await {
+                                Ok(true) => {
+                                    self.usage.record_compaction();
+                                    ui.notice("compacted conversation after context overflow")
+                                        .await;
+                                    continue 'step;
+                                }
+                                Ok(false) => {
+                                    self.steer.clear();
+                                    self.history.truncate(checkpoint);
+                                    return Err(error.into());
+                                }
+                                Err(compact_error) => {
+                                    self.steer.clear();
+                                    self.history.truncate(checkpoint);
+                                    return Err(compact_error);
+                                }
                             }
-                            Ok(false) => {
+                        }
+                        Err(error) => {
+                            self.session_memory.record_error(&error.to_string());
+                            self.steer.clear();
+                            self.history.truncate(checkpoint);
+                            return Err(error.into());
+                        }
+                    }
+                };
+
+                let summary_handle = stream.summary();
+                let mut parts = Vec::new();
+                let mut parts_stream = stream.into_parts();
+                let mut interrupted = false;
+                let mut retry_delay: Option<u64> = None;
+                loop {
+                    tokio::select! {
+                        item = parts_stream.next() => match item {
+                            None => break,
+                            Some(Ok(part)) => {
+                                match &part {
+                                    StreamedMessagePart::Content(ContentPart::Text { text }) => {
+                                        ui.text_delta(text).await;
+                                    }
+                                    StreamedMessagePart::Content(ContentPart::Think { think, .. }) => {
+                                        ui.think_delta(think).await;
+                                    }
+                                    _ => {}
+                                }
+                                parts.push(part);
+                            }
+                            Some(Err(error)) => {
+                                if parts.is_empty()
+                                    && stream_attempt < self.max_retries
+                                    && is_retryable_llm_error(&error)
+                                {
+                                    let backoff = crate::retry::backoff_delay_ms(stream_attempt);
+                                    retry_delay = Some(crate::retry::retry_delay_ms(&error, backoff));
+                                    break;
+                                }
+                                self.session_memory.record_error(&error.to_string());
                                 self.steer.clear();
                                 self.history.truncate(checkpoint);
                                 return Err(error.into());
                             }
-                            Err(compact_error) => {
+                        },
+                        () = wait_for_ctrl_c() => {
+                            interrupted = true;
+                            break;
+                        }
+                        () = self.wait_cancel() => {
+                            interrupted = true;
+                            break;
+                        }
+                    }
+                }
+
+                if interrupted {
+                    self.steer.clear();
+                    self.history.truncate(checkpoint);
+                    return Ok(TurnOutcome {
+                        steps: steps - 1,
+                        interrupted: true,
+                        hit_step_limit: false,
+                    });
+                }
+
+                if let Some(delay_ms) = retry_delay {
+                    stream_attempt += 1;
+                    if delay_ms > 0 {
+                        tokio::select! {
+                            biased;
+                            () = self.wait_cancel() => {
                                 self.steer.clear();
                                 self.history.truncate(checkpoint);
-                                return Err(compact_error);
+                                return Ok(TurnOutcome {
+                                    steps: steps - 1,
+                                    interrupted: true,
+                                    hit_step_limit: false,
+                                });
                             }
+                            () = wait_for_ctrl_c() => {
+                                self.steer.clear();
+                                self.history.truncate(checkpoint);
+                                return Ok(TurnOutcome {
+                                    steps: steps - 1,
+                                    interrupted: true,
+                                    hit_step_limit: false,
+                                });
+                            }
+                            () = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
                         }
                     }
-                    Err(error) => {
-                        self.session_memory.record_error(&error.to_string());
-                        self.steer.clear();
-                        self.history.truncate(checkpoint);
-                        return Err(error.into());
-                    }
+                    continue;
                 }
+
+                break (summary_handle, parts);
             };
-
-            let summary_handle = stream.summary();
-            let mut parts = Vec::new();
-            let mut parts_stream = stream.into_parts();
-            let mut interrupted = false;
-            loop {
-                tokio::select! {
-                    item = parts_stream.next() => match item {
-                        None => break,
-                        Some(Ok(part)) => {
-                            match &part {
-                                StreamedMessagePart::Content(ContentPart::Text { text }) => {
-                                    ui.text_delta(text).await;
-                                }
-                                StreamedMessagePart::Content(ContentPart::Think { think, .. }) => {
-                                    ui.think_delta(think).await;
-                                }
-                                _ => {}
-                            }
-                            parts.push(part);
-                        }
-                        Some(Err(error)) => {
-                            self.history.truncate(checkpoint);
-                            return Err(error.into());
-                        }
-                    },
-                    () = wait_for_ctrl_c() => {
-                        interrupted = true;
-                        break;
-                    }
-                    () = self.wait_cancel() => {
-                        interrupted = true;
-                        break;
-                    }
-                }
-            }
-
-            if interrupted {
-                self.steer.clear();
-                self.history.truncate(checkpoint);
-                return Ok(TurnOutcome {
-                    steps: steps - 1,
-                    interrupted: true,
-                    hit_step_limit: false,
-                });
-            }
 
             self.usage.record_llm_step();
             if let Some(usage) = summary_handle.lock().expect("summary lock").usage {
                 let model_name = self.provider.model_name().to_string();
                 self.usage.record(&model_name, usage);
+                self.last_step_context_tokens = Some(usage.total());
             }
 
             let (content, tool_calls) = assemble_parts(parts);
@@ -997,25 +1127,114 @@ impl Agent {
                 });
             }
 
-            for call in &tool_calls {
-                let arguments = call.arguments.clone().unwrap_or_else(|| "{}".to_string());
-                self.usage.record_tool_call(&call.name);
-                ui.tool_start(&call.name, &arguments).await;
-                match self.execute_tool(call, &arguments, ui).await {
-                    ToolExec::Interrupted => {
-                        ui.tool_end(&call.name, false, "interrupted").await;
-                        self.steer.clear();
-                        self.history.truncate(checkpoint);
-                        return Ok(TurnOutcome {
-                            steps,
-                            interrupted: true,
-                            hit_step_limit: false,
-                        });
+            let mut idx = 0usize;
+            while idx < tool_calls.len() {
+                let mut batch: Vec<(usize, Arc<dyn Tool>, String, serde_json::Value)> = Vec::new();
+                let (plan_active, plan_file) = {
+                    let plan = self.plan.lock().await;
+                    (
+                        plan.is_active(),
+                        plan.plan_path().map(|path| path.display().to_string()),
+                    )
+                };
+                let perm_state = self.permission_state(plan_active, plan_file, None);
+                let mut scan = idx;
+                while scan < tool_calls.len() {
+                    let call = &tool_calls[scan];
+                    if call.name == "AskUserQuestion" {
+                        break;
                     }
-                    ToolExec::Finished(result) => {
+                    let Some(tool) = self.tools.iter().find(|t| t.name() == call.name).cloned()
+                    else {
+                        break;
+                    };
+                    if !tool.concurrent_safe() {
+                        break;
+                    }
+                    let arguments = call.arguments.clone().unwrap_or_else(|| "{}".to_string());
+                    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&arguments) else {
+                        break;
+                    };
+                    let accesses = tool.declared_file_accesses(&parsed);
+                    let session_approved = self.approvals.is_approved(&call.name, &arguments);
+                    let arg_matcher = |pattern: &str| tool.matches_rule(&parsed, pattern);
+                    let decision = decide(
+                        &PermissionRequest {
+                            tool_name: call.name.as_str(),
+                            accesses: &accesses,
+                            unrestricted: tool.unrestricted(),
+                            declares_no_approval: !tool.requires_approval(),
+                            session_approved,
+                            matches_rule: tool
+                                .supports_arg_rule()
+                                .then_some(&arg_matcher as &dyn Fn(&str) -> bool),
+                        },
+                        &perm_state,
+                    );
+                    if !matches!(
+                        decision.kind,
+                        crate::permission_chain::PermissionOutcome::Approve
+                    ) {
+                        break;
+                    }
+                    batch.push((scan, tool, arguments, parsed));
+                    scan += 1;
+                }
+
+                if batch.len() >= 2 {
+                    for (call_idx, _, arguments, _) in &batch {
+                        let call = &tool_calls[*call_idx];
+                        self.usage.record_tool_call(&call.name);
+                        ui.tool_start(&call.name, arguments).await;
+                    }
+                    let cwd = self.cwd.clone();
+                    let batch_fut =
+                        futures_util::future::join_all(batch.iter().map(|(_, tool, _, parsed)| {
+                            let tool = Arc::clone(tool);
+                            let parsed = parsed.clone();
+                            let cwd = cwd.clone();
+                            async move { tool.execute_rich(&parsed, &cwd).await }
+                        }));
+                    let batch_results = tokio::select! {
+                        biased;
+                        () = self.wait_cancel() => {
+                            for (call_idx, _, _, _) in &batch {
+                                ui.tool_end(&tool_calls[*call_idx].name, false, "interrupted")
+                                    .await;
+                            }
+                            self.steer.clear();
+                            self.history.truncate(checkpoint);
+                            return Ok(TurnOutcome {
+                                steps,
+                                interrupted: true,
+                                hit_step_limit: false,
+                            });
+                        }
+                        () = wait_for_ctrl_c() => {
+                            for (call_idx, _, _, _) in &batch {
+                                ui.tool_end(&tool_calls[*call_idx].name, false, "interrupted")
+                                    .await;
+                            }
+                            self.steer.clear();
+                            self.history.truncate(checkpoint);
+                            return Ok(TurnOutcome {
+                                steps,
+                                interrupted: true,
+                                hit_step_limit: false,
+                            });
+                        }
+                        results = batch_fut => results,
+                    };
+                    for ((call_idx, _, arguments, _), exec_result) in
+                        batch.into_iter().zip(batch_results)
+                    {
+                        let call = &tool_calls[call_idx];
+                        let result = match exec_result {
+                            Ok(result) => result,
+                            Err(error) => ToolResult::failure(format!("error: {error}")),
+                        };
                         ui.tool_end(&call.name, result.ok, &truncate_for_ui(&result.text))
                             .await;
-                        // Session running notes (post-compaction context retention).
                         let args_summary: String = arguments.chars().take(80).collect();
                         self.session_memory.record_tool_execution(
                             &call.name,
@@ -1024,11 +1243,45 @@ impl Agent {
                         );
                         self.history
                             .push(Message::tool_result_parts(call.id.clone(), result.content));
-                        // Keep the grader's evidence snapshot current mid-turn: the
-                        // model may call UpdateGoal(complete) before the turn ends.
-                        let evidence = crate::grader::recent_evidence(&self.history, 8000);
-                        *self.evidence_snapshot.lock().await = evidence;
                     }
+                    let evidence = crate::grader::recent_evidence(&self.history, 8000);
+                    *self.evidence_snapshot.lock().await = evidence;
+                    idx = scan;
+                } else {
+                    let call = &tool_calls[idx];
+                    let arguments = call.arguments.clone().unwrap_or_else(|| "{}".to_string());
+                    self.usage.record_tool_call(&call.name);
+                    ui.tool_start(&call.name, &arguments).await;
+                    match self.execute_tool(call, &arguments, ui).await {
+                        ToolExec::Interrupted => {
+                            ui.tool_end(&call.name, false, "interrupted").await;
+                            self.steer.clear();
+                            self.history.truncate(checkpoint);
+                            return Ok(TurnOutcome {
+                                steps,
+                                interrupted: true,
+                                hit_step_limit: false,
+                            });
+                        }
+                        ToolExec::Finished(result) => {
+                            ui.tool_end(&call.name, result.ok, &truncate_for_ui(&result.text))
+                                .await;
+                            // Session running notes (post-compaction context retention).
+                            let args_summary: String = arguments.chars().take(80).collect();
+                            self.session_memory.record_tool_execution(
+                                &call.name,
+                                &args_summary,
+                                !result.ok,
+                            );
+                            self.history
+                                .push(Message::tool_result_parts(call.id.clone(), result.content));
+                            // Keep the grader's evidence snapshot current mid-turn: the
+                            // model may call UpdateGoal(complete) before the turn ends.
+                            let evidence = crate::grader::recent_evidence(&self.history, 8000);
+                            *self.evidence_snapshot.lock().await = evidence;
+                        }
+                    }
+                    idx += 1;
                 }
             }
         }
@@ -1057,11 +1310,7 @@ impl Agent {
         if self.pipeline.max_context_tokens() == 0 {
             return Ok(self.history.clone());
         }
-        let tool_tokens: u64 = self
-            .tools
-            .iter()
-            .map(|tool| estimate_tokens(tool.name()) + estimate_tokens(tool.description()))
-            .sum();
+        let tool_tokens = self.active_tool_tokens();
         let base = estimate_tokens(&self.system_prompt) + tool_tokens;
         let used = base + estimate_tokens_for_messages(&self.history);
 
@@ -1148,6 +1397,9 @@ impl Agent {
         self.preferences_injector.on_context_compacted(split);
         self.computer_use_injector.on_context_compacted();
         self.pipeline.reset_micro();
+        self.session_memory.mark_compacted();
+        self.last_pref_store_version = None;
+        self.last_step_context_tokens = None;
         // Memo extraction must not sink a summary that is already committed.
         self.compaction_memo_warning = self.store_compaction_memos(summary);
     }
@@ -1532,12 +1784,12 @@ fn project_dir_key(path: &std::path::Path) -> String {
 const PENDING_TASK_SCAN_LIMIT: usize = 12;
 
 fn load_pending_refs(store: &MemoStore) -> Vec<PendingTaskRef> {
-    let Ok(memos) = store.all() else {
+    let Ok(memos) = store.list_by_kind(MemoKind::Pending) else {
         return Vec::new();
     };
     memos
         .into_iter()
-        .filter(|memo| memo.kind == MemoKind::Pending && !memo.id.is_empty())
+        .filter(|memo| !memo.id.is_empty())
         .take(PENDING_TASK_SCAN_LIMIT)
         .map(|memo| PendingTaskRef {
             id: memo.id,
@@ -3182,6 +3434,115 @@ mod tests {
                 .filter(|text| text.contains("MemoryWrite"))
                 .count(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_pre_output_mid_stream_error_without_duplicating_text() {
+        struct StreamFailOnceProvider {
+            calls: Arc<std::sync::atomic::AtomicU32>,
+        }
+
+        #[async_trait]
+        impl ChatProvider for StreamFailOnceProvider {
+            fn name(&self) -> &str {
+                "stream-fail-once"
+            }
+            fn model_name(&self) -> &str {
+                "stream-fail-model"
+            }
+            async fn generate(
+                &self,
+                _system_prompt: &str,
+                _tools: &[ToolDefinition],
+                _history: &[Message],
+                _options: GenerateOptions,
+            ) -> Result<StreamedMessage, LlmError> {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let stream: BoxStream<Result<StreamedMessagePart, LlmError>> = if n == 0 {
+                    Box::pin(futures_util::stream::iter(vec![Err(LlmError::Api {
+                        status: 529,
+                        message: "overloaded_error".to_string(),
+                        retry_after_ms: Some(0),
+                    })]))
+                } else {
+                    Box::pin(futures_util::stream::iter(vec![Ok(text_part("recovered"))]))
+                };
+                Ok(StreamedMessage::new(
+                    stream,
+                    Arc::new(Mutex::new(StreamSummary {
+                        finish_reason: Some(FinishReason::Completed),
+                        ..StreamSummary::default()
+                    })),
+                ))
+            }
+        }
+
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut agent = Agent::new(
+            Arc::new(StreamFailOnceProvider {
+                calls: Arc::clone(&calls),
+            }),
+            Vec::new(),
+            "system",
+            PathBuf::from("."),
+        );
+        let mut ui = MockUi::default();
+        let outcome = agent.run_turn("hello", &mut ui).await.unwrap();
+        assert!(!outcome.interrupted);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(ui.text, "recovered");
+    }
+
+    #[tokio::test]
+    async fn reset_session_runtime_clears_injectors_and_approvals_on_session_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(lmcode_memory::MemoStore::open(&dir.path().join("memos.sqlite")).unwrap());
+        let pref = lmcode_memory::MemoryMemo::new(
+            "所有会话",
+            "偏好中文",
+            "已记录",
+            "s1",
+            "",
+            MemoKind::Preference,
+            vec![],
+        );
+        store.append(&pref).unwrap();
+
+        let sessions = crate::session::SessionStore::with_root(dir.path().join("sessions"));
+        let session_a = sessions.create(dir.path(), "mock").unwrap();
+        let session_b = sessions.create(dir.path(), "mock").unwrap();
+
+        let mut agent = agent_with(
+            vec![vec![text_part("one")], vec![text_part("two")]],
+            EchoTool {
+                requires_approval: true,
+            },
+            4,
+        );
+        agent.attach_memo_store(Arc::clone(&store));
+        agent.attach_session(session_a);
+        agent.approvals.record("Echo", "{}");
+        let mut ui = MockUi::default();
+        agent.run_turn("first", &mut ui).await.unwrap();
+        assert!(
+            agent
+                .history()
+                .iter()
+                .any(|m| m.text().contains("偏好中文"))
+        );
+
+        // Switching to a fresh session must wipe session approvals and re-inject
+        // preferences cleanly on the new session's first turn.
+        agent.attach_session(session_b);
+        assert!(!agent.approvals.is_approved("Echo", "{}"));
+        agent.run_turn("second", &mut ui).await.unwrap();
+        assert!(
+            agent
+                .history()
+                .iter()
+                .any(|m| m.text().contains("偏好中文"))
         );
     }
 }

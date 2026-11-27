@@ -28,7 +28,13 @@ import { LmcodeHarness } from '@lmcode-cli/lmcode-sdk';
 import type { LmcodeConfigPatch, SessionUsage } from '@lmcode-cli/lmcode-sdk';
 
 import { abnormalTurnMessage, waitForSessionIdle } from './session-idle';
-import type { RunResult, RunTelemetry, RunTokens, Task } from './types';
+import type {
+  CapturedChatRequest,
+  RunResult,
+  RunTelemetry,
+  RunTokens,
+  Task,
+} from './types';
 
 const TEST_IDENTITY = {
   userAgentProduct: 'lmcode-cli',
@@ -48,6 +54,8 @@ export interface RunTaskOptions {
   readonly provider: ProviderSetup;
   /** Hard ceiling on the prompt-to-idle window before we give up (ms). */
   readonly turnTimeoutMs?: number;
+  /** Optional provider-level wire request capture accessor (offline scripted evals). */
+  readonly getCapturedRequests?: () => readonly CapturedChatRequest[];
 }
 
 const DEFAULT_TURN_TIMEOUT_MS = 300_000;
@@ -186,7 +194,7 @@ export async function runTask(options: RunTaskOptions): Promise<RunResult> {
     await harness.setConfig({
       ...provider.config,
       enableSelfHealing: false,
-      enableSpecCritic: true,
+      enableSpecCritic: task.enableSpecCritic ?? task.kind === 'real',
       anchoredBootstrap: { enabled: false },
       defaultPlanMode: false,
       // Evals run in isolated temp workdirs and require `Bash` to run test/check
@@ -206,7 +214,7 @@ export async function runTask(options: RunTaskOptions): Promise<RunResult> {
       planMode: false,
       additionalSystemPrompt: EVAL_SESSION_PROMPT,
     });
-    await session.setActiveTools(EVAL_TOOLS);
+    await session.setActiveTools(task.activeTools ?? EVAL_TOOLS);
 
     const stopTelemetry = session.onEvent((event) => {
       if (event.type === 'turn.step.started') {
@@ -255,7 +263,11 @@ export async function runTask(options: RunTaskOptions): Promise<RunResult> {
       tokens = undefined;
     }
 
-    const score = await task.score(workDir);
+    const telemetry = snapshotTelemetry();
+    const score = await task.score(workDir, {
+      requests: options.getCapturedRequests?.(),
+      telemetry,
+    });
     const durationMs = Date.now() - started;
 
     return {
@@ -265,7 +277,7 @@ export async function runTask(options: RunTaskOptions): Promise<RunResult> {
       details: score.details,
       durationMs,
       tokens,
-      telemetry: snapshotTelemetry(),
+      telemetry,
     };
   } catch (error) {
     return {
@@ -279,7 +291,7 @@ export async function runTask(options: RunTaskOptions): Promise<RunResult> {
     };
   } finally {
     // Skip memory extraction on close — it would fire an extra LLM turn.
-    await harness?.close().catch(() => {});
+    await harness?.close({ extractMemories: false }).catch(() => {});
     await removeTempDir(workDir);
     await removeTempDir(homeDir);
   }

@@ -207,6 +207,10 @@ impl Tool for ReadMediaFileTool {
         true
     }
 
+    fn concurrent_safe(&self) -> bool {
+        true
+    }
+
     fn declared_file_accesses(&self, arguments: &Value) -> Vec<crate::permission::FileAccess> {
         super::path_access(arguments, "path", crate::permission::FileOperation::Read)
     }

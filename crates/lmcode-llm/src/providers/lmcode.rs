@@ -101,7 +101,7 @@ impl LmcodeProvider {
             base_url,
             api_key: config.api_key,
             headers: config.headers,
-            client: reqwest::Client::new(),
+            client: super::build_http_client(),
         })
     }
 

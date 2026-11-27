@@ -9,9 +9,23 @@ pub mod vertex;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::error::LlmError;
 use crate::provider::ChatProvider;
+
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Build a `reqwest::Client` configured with bounded connect and per-chunk read
+/// timeouts so wedged connections never hang a turn forever.
+pub(crate) fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
 
 /// Provider backend type, mirroring `ProviderTypeSchema` in the TS config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

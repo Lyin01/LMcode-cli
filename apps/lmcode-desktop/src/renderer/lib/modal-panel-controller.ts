@@ -1,15 +1,10 @@
 /**
- * Focus management for the sidebar drawer dialogs (记忆库 / 扩展).
+ * Focus management for modal drawers and dialogs.
  *
- * One activation owns everything a modal dialog needs while it is open:
- * initial focus, Escape to close, a Tab/Shift+Tab focus ring, focusin
- * containment (focus that escapes the panel is pulled back in), and focus
- * restoration to the element that was focused before the panel opened.
- *
- * The returned disposer is idempotent and removes every listener; components
- * call it from their effect cleanup. The background is kept reachable via
- * `aria-modal` plus this containment rather than native `inert`, which is
- * still being validated against stacked popovers.
+ * Maintains a LIFO modal stack and respects higher-layer portaled dialogs
+ * (such as Radix UI ApprovalDialog / QuestionDialog / RemoteConnectDialog),
+ * so an underlying drawer never steals focus from or intercepts Escape meant
+ * for a foreground dialog.
  */
 
 const FOCUSABLE_SELECTOR = [
@@ -23,13 +18,20 @@ const FOCUSABLE_SELECTOR = [
 ].join(',')
 
 export interface ModalPanelOptions {
-  /** Called when the user presses Escape. */
+  /** Called when the user presses Escape while this panel is the top modal. */
   readonly onClose?: () => void
   /** Selector for the control that receives initial focus; defaults to `[data-lm-autofocus]`. */
   readonly initialFocusSelector?: string
   /** Document override for tests; defaults to the panel's ownerDocument. */
   readonly document?: Document
 }
+
+interface ActiveModalEntry {
+  readonly panel: HTMLElement
+  readonly doc: Document
+}
+
+const activeModalStack: ActiveModalEntry[] = []
 
 function focusElement(element: Element | null | undefined): boolean {
   if (!element || typeof (element as HTMLElement).focus !== 'function') return false
@@ -50,6 +52,62 @@ function focusableElements(panel: HTMLElement): HTMLElement[] {
   )
 }
 
+function isTopOfModalStack(entry: ActiveModalEntry): boolean {
+  for (let i = activeModalStack.length - 1; i >= 0; i -= 1) {
+    const candidate = activeModalStack[i]!
+    if (candidate.doc === entry.doc) return candidate === entry
+  }
+  return false
+}
+
+const DOCUMENT_POSITION_FOLLOWING = 4
+
+/**
+ * Detect whether a higher-layer dialog (e.g., a Radix portal rendered later in
+ * `document.body`) is open above `panel`, or whether `target` already lives
+ * inside a separate dialog/alertdialog portal. Uses duck typing so headless
+ * unit tests without a global DOM `Element`/`Node` class work cleanly.
+ */
+function hasHigherLayerDialog(
+  panel: HTMLElement,
+  doc: Document,
+  target?: Node | null,
+): boolean {
+  if (
+    target !== null &&
+    target !== undefined &&
+    typeof (target as { closest?: unknown }).closest === 'function'
+  ) {
+    const dialogAncestor = (target as Element).closest('[role="dialog"], [role="alertdialog"]')
+    if (
+      dialogAncestor !== null &&
+      !panel.contains(dialogAncestor) &&
+      (typeof dialogAncestor.contains !== 'function' || !dialogAncestor.contains(panel))
+    ) {
+      return true
+    }
+  }
+  if (typeof doc.querySelectorAll !== 'function') return false
+  const dialogs = doc.querySelectorAll('[role="dialog"], [role="alertdialog"]')
+  for (const dialog of dialogs) {
+    if (
+      dialog === panel ||
+      panel.contains(dialog) ||
+      (typeof dialog.contains === 'function' && dialog.contains(panel))
+    ) {
+      continue
+    }
+    if (dialog.getAttribute('aria-hidden') === 'true') continue
+    if (typeof panel.compareDocumentPosition === 'function') {
+      const relation = panel.compareDocumentPosition(dialog)
+      if ((relation & DOCUMENT_POSITION_FOLLOWING) !== 0) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 /**
  * Activates modal behavior on an already-mounted panel. Returns the disposer.
  * Throws if the panel is not attached to a document — callers must run this
@@ -66,6 +124,8 @@ export function activateModalPanel(
 
   const previouslyFocused = documentObject.activeElement
   const initialFocusSelector = options.initialFocusSelector ?? '[data-lm-autofocus]'
+  const entry: ActiveModalEntry = { panel, doc: documentObject }
+  activeModalStack.push(entry)
   let disposed = false
 
   const focusInitial = (): boolean => {
@@ -74,6 +134,9 @@ export function activateModalPanel(
   }
 
   const onKeyDown = (event: KeyboardEvent): void => {
+    if (!isTopOfModalStack(entry)) return
+    if (hasHigherLayerDialog(panel, documentObject, event.target as Node | null)) return
+
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()
@@ -99,22 +162,31 @@ export function activateModalPanel(
   }
 
   const onFocusIn = (event: FocusEvent): void => {
-    if (!panel.contains(event.target as Node | null)) focusInitial()
+    if (!isTopOfModalStack(entry)) return
+    const target = event.target as Node | null
+    if (panel.contains(target)) return
+    if (hasHigherLayerDialog(panel, documentObject, target)) return
+    focusInitial()
   }
 
   documentObject.addEventListener('keydown', onKeyDown, true)
   documentObject.addEventListener('focusin', onFocusIn, true)
-  focusInitial()
+  if (!hasHigherLayerDialog(panel, documentObject, documentObject.activeElement)) {
+    focusInitial()
+  }
 
   return () => {
     if (disposed) return
     disposed = true
+    const idx = activeModalStack.lastIndexOf(entry)
+    if (idx >= 0) activeModalStack.splice(idx, 1)
     documentObject.removeEventListener('keydown', onKeyDown, true)
     documentObject.removeEventListener('focusin', onFocusIn, true)
     if (
       previouslyFocused &&
       previouslyFocused !== documentObject.body &&
-      previouslyFocused.isConnected !== false
+      previouslyFocused.isConnected !== false &&
+      !hasHigherLayerDialog(panel, documentObject, documentObject.activeElement)
     ) {
       focusElement(previouslyFocused)
     }

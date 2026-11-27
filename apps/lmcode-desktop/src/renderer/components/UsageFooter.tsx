@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { Command, Gauge, RefreshCw, WalletCards } from 'lucide-react'
+import { Command, Download, Gauge, RefreshCw, RotateCcw, WalletCards, X } from 'lucide-react'
 import { useSessionStore } from '@/stores/session-store'
 import {
   buildCommandCodeUsageDisplay,
@@ -12,6 +12,7 @@ import {
 } from '@/lib/provider-usage'
 import { cn } from '@/lib/utils'
 import type { ProviderUsageSnapshot } from '../../shared/provider-usage-types'
+import type { DesktopUpdateState } from '../../shared/update-types'
 
 const REFRESH_INTERVAL_MS = 60_000
 
@@ -134,9 +135,33 @@ export function UsageFooter() {
   const [snapshot, setSnapshot] = useState<ProviderUsageSnapshot | null>(null)
   const [loading, setLoading] = useState(true)
   const [ipcError, setIpcError] = useState<string | null>(null)
+  const [updateState, setUpdateState] = useState<DesktopUpdateState>({ phase: 'idle' })
+  const [updateDismissed, setUpdateDismissed] = useState(false)
   const mountedRef = useRef(false)
   const requestIdRef = useRef(0)
   const previousStreamingRef = useRef(isStreaming)
+
+  useEffect(() => {
+    const api = window.lmcodeAPI
+    if (typeof api.getUpdateState !== 'function' || typeof api.onUpdateStateChanged !== 'function') {
+      return
+    }
+    let active = true
+    void api.getUpdateState().then((initial) => {
+      if (active) setUpdateState(initial)
+    }).catch(() => {})
+    const unsubscribe = api.onUpdateStateChanged((next) => {
+      if (!active) return
+      setUpdateState(next)
+      if (next.phase === 'available' || next.phase === 'ready' || next.phase === 'downloading') {
+        setUpdateDismissed(false)
+      }
+    })
+    return () => {
+      active = false
+      unsubscribe()
+    }
+  }, [])
 
   const refresh = useCallback(async (force: boolean) => {
     const requestId = ++requestIdRef.current
@@ -224,6 +249,73 @@ export function UsageFooter() {
           ))
         )}
       </div>
+
+      {!updateDismissed && updateState.phase === 'available' && (
+        <div className="flex shrink-0 items-center gap-1 rounded-full border border-[var(--lm-accent)]/40 bg-[var(--lm-accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--lm-accent-text)]">
+          <button
+            type="button"
+            onClick={() => void window.lmcodeAPI.downloadUpdate?.()}
+            className="flex items-center gap-1 hover:underline"
+            title={`下载新版本 v${updateState.version ?? ''}`}
+          >
+            <Download size={11} />
+            新版本 v{updateState.version} · 下载
+          </button>
+          <button
+            type="button"
+            onClick={() => setUpdateDismissed(true)}
+            aria-label="忽略更新提示"
+            className="rounded p-0.5 hover:bg-[var(--lm-bg-hover)]"
+          >
+            <X size={10} />
+          </button>
+        </div>
+      )}
+
+      {!updateDismissed && updateState.phase === 'downloading' && (
+        <span className="flex shrink-0 items-center gap-1 rounded-full border border-[var(--lm-border)] bg-[var(--lm-bg-surface)] px-2 py-0.5 text-[10px] tabular-nums text-[var(--lm-text-secondary)]">
+          <Download size={11} className="lm-spin" />
+          下载更新 {Math.round(updateState.percent ?? 0)}%
+        </span>
+      )}
+
+      {!updateDismissed && updateState.phase === 'ready' && (
+        <div className="flex shrink-0 items-center gap-1 rounded-full border border-[var(--lm-success)]/40 bg-[var(--lm-success)]/12 px-2 py-0.5 text-[10px] font-medium text-[var(--lm-success)]">
+          <button
+            type="button"
+            onClick={() => void window.lmcodeAPI.installUpdate?.()}
+            className="flex items-center gap-1 hover:underline"
+            title={`立即重启安装 v${updateState.version ?? ''}`}
+          >
+            <RotateCcw size={11} />
+            v{updateState.version} 就绪 · 重启安装
+          </button>
+          <button
+            type="button"
+            onClick={() => setUpdateDismissed(true)}
+            aria-label="稍后安装"
+            className="rounded p-0.5 hover:bg-[var(--lm-bg-hover)]"
+          >
+            <X size={10} />
+          </button>
+        </div>
+      )}
+
+      {!updateDismissed && updateState.phase === 'error' && updateState.manual === true && (
+        <div className="flex shrink-0 items-center gap-1 rounded-full border border-[var(--lm-error)]/40 bg-[var(--lm-error)]/10 px-2 py-0.5 text-[10px] text-[var(--lm-error)]">
+          <span className="max-w-[180px] truncate" title={updateState.error}>
+            更新失败：{updateState.error}
+          </span>
+          <button
+            type="button"
+            onClick={() => setUpdateDismissed(true)}
+            aria-label="关闭更新错误"
+            className="rounded p-0.5 hover:bg-[var(--lm-bg-hover)]"
+          >
+            <X size={10} />
+          </button>
+        </div>
+      )}
 
       {display !== null && (
         <div

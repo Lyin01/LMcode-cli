@@ -249,11 +249,7 @@ impl Default for SessionStore {
 /// Validate that a session id is a single safe path segment with no traversal
 /// (`..`, `.`), separators (`/`, `\`), drive/ADS colons (`:`), or NUL bytes.
 pub fn validate_session_id(id: &str) -> Result<(), CoreError> {
-    if id.is_empty()
-        || id == "."
-        || id == ".."
-        || id.contains(['/', '\\', ':', '\0'])
-    {
+    if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\', ':', '\0']) {
         return Err(CoreError::Session(format!("invalid session id `{id}`")));
     }
     let mut components = Path::new(id).components();
@@ -772,9 +768,21 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let work_dir = tempfile::tempdir().unwrap();
         let store = SessionStore::with_root(root.path());
-        for bad in ["", ".", "..", "../../important", "a/b", r"a\b", "a:b", "id\0x"] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../../important",
+            "a/b",
+            r"a\b",
+            "a:b",
+            "id\0x",
+        ] {
             assert!(store.load(work_dir.path(), bad).is_err(), "load `{bad}`");
-            assert!(store.delete(work_dir.path(), bad).is_err(), "delete `{bad}`");
+            assert!(
+                store.delete(work_dir.path(), bad).is_err(),
+                "delete `{bad}`"
+            );
             assert!(
                 store
                     .fork_into(work_dir.path(), "valid", work_dir.path(), bad, None, None)

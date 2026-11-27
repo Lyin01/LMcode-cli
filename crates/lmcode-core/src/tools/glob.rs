@@ -61,6 +61,10 @@ impl Tool for GlobTool {
         true
     }
 
+    fn concurrent_safe(&self) -> bool {
+        true
+    }
+
     fn supports_arg_rule(&self) -> bool {
         true
     }
