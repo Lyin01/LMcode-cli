@@ -86,7 +86,12 @@ impl Tool for GlobTool {
             .ok_or("missing `pattern` argument")?
             .to_string();
         let root = match arguments["path"].as_str() {
-            Some(path) => resolve_path(path, cwd),
+            Some(path) => {
+                if let Some(message) = crate::permission::sensitive_file_block_in(path, cwd) {
+                    return Err(message);
+                }
+                resolve_path(path, cwd)
+            }
             None => cwd.to_path_buf(),
         };
         let include_dirs = arguments["include_dirs"].as_bool().unwrap_or(true);
@@ -216,7 +221,7 @@ fn build_walker(root: &Path) -> ignore::Walk {
                         | ".cache"
                 )
             } else {
-                true
+                !crate::permission::is_sensitive_file(&entry.path().to_string_lossy())
             }
         });
     builder.build()

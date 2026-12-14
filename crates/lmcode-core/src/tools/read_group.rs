@@ -144,11 +144,23 @@ impl Tool for ReadGroupTool {
         let results = futures_util::future::join_all(path_strings.iter().map(|path| {
             let total_bytes = std::sync::Arc::clone(&total_bytes);
             async move {
-                if let Some(message) = crate::permission::sensitive_file_block(path) {
+                use std::sync::atomic::Ordering;
+                use tokio::io::AsyncReadExt;
+
+                if let Some(message) = crate::permission::sensitive_file_block_in(path, cwd) {
                     return (path.as_str(), Err(message));
                 }
                 let resolved = resolve_path(path, cwd);
-                let meta = match tokio::fs::metadata(&resolved).await {
+                let file = match tokio::fs::File::open(&resolved).await {
+                    Ok(file) => file,
+                    Err(error) => {
+                        return (
+                            path.as_str(),
+                            Err(format!("failed to read `{path}`: {error}")),
+                        );
+                    }
+                };
+                let meta = match file.metadata().await {
                     Ok(meta) => meta,
                     Err(error) => {
                         return (
@@ -157,8 +169,18 @@ impl Tool for ReadGroupTool {
                         );
                     }
                 };
-                let prev = total_bytes.fetch_add(meta.len(), std::sync::atomic::Ordering::Relaxed);
-                if prev.saturating_add(meta.len()) > MAX_TOTAL_READ_BYTES {
+                if !meta.is_file() {
+                    return (
+                        path.as_str(),
+                        Err(format!("`{path}` is not a regular file")),
+                    );
+                }
+                let file_len = meta.len();
+                let reserved = total_bytes.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    let next = cur.checked_add(file_len)?;
+                    (next <= MAX_TOTAL_READ_BYTES).then_some(next)
+                });
+                if reserved.is_err() {
                     return (
                         path.as_str(),
                         Err(format!(
@@ -166,11 +188,41 @@ impl Tool for ReadGroupTool {
                         )),
                     );
                 }
-                match tokio::fs::read_to_string(&resolved).await {
+                let mut buf = Vec::with_capacity(file_len as usize);
+                if let Err(error) = file
+                    .take(file_len.saturating_add(1))
+                    .read_to_end(&mut buf)
+                    .await
+                {
+                    total_bytes.fetch_sub(file_len, Ordering::AcqRel);
+                    return (
+                        path.as_str(),
+                        Err(format!("failed to read `{path}`: {error}")),
+                    );
+                }
+                if buf.len() as u64 > file_len {
+                    let extra = (buf.len() as u64) - file_len;
+                    if total_bytes
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                            let next = cur.checked_add(extra)?;
+                            (next <= MAX_TOTAL_READ_BYTES).then_some(next)
+                        })
+                        .is_err()
+                    {
+                        total_bytes.fetch_sub(file_len, Ordering::AcqRel);
+                        return (
+                            path.as_str(),
+                            Err(format!(
+                                "total ReadGroup size exceeds {MAX_TOTAL_READ_BYTES} bytes limit while reading `{path}`"
+                            )),
+                        );
+                    }
+                }
+                match String::from_utf8(buf) {
                     Ok(text) => (path.as_str(), Ok(read_window(&text, line_offset, n_lines))),
                     Err(error) => (
                         path.as_str(),
-                        Err(format!("failed to read `{path}`: {error}")),
+                        Err(format!("failed to read `{path}` as UTF-8: {error}")),
                     ),
                 }
             }

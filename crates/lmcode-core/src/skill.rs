@@ -33,12 +33,49 @@ pub struct SkillDefinition {
     pub source: SkillSource,
 }
 
+const MAX_SKILL_BYTES: u64 = 256 * 1024;
+
+fn read_skill_file_bounded(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+
+    if let Some(blocked) = crate::permission::sensitive_file_block(&path.to_string_lossy()) {
+        return Err(blocked);
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("failed to read skill file {}: {error}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("failed to inspect skill file {}: {error}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "skill file {} is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_SKILL_BYTES {
+        return Err(format!(
+            "skill file {} exceeds maximum size ({MAX_SKILL_BYTES} bytes)",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_SKILL_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|error| format!("failed to read skill file {}: {error}", path.display()))?;
+    if buf.len() as u64 > MAX_SKILL_BYTES {
+        return Err(format!(
+            "skill file {} exceeds maximum size ({MAX_SKILL_BYTES} bytes)",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|error| format!("skill file {} is not valid UTF-8: {error}", path.display()))
+}
+
 impl SkillDefinition {
     /// Load the full instructions (the file body, frontmatter stripped).
     pub fn load_body(&self) -> Result<String, String> {
-        let content = std::fs::read_to_string(&self.path).map_err(|error| {
-            format!("failed to read skill file {}: {error}", self.path.display())
-        })?;
+        let content = read_skill_file_bounded(&self.path)?;
         Ok(strip_frontmatter(&content).to_string())
     }
 }
@@ -115,7 +152,7 @@ fn collect_directory(
 }
 
 fn parse_skill_file(path: &Path, source: SkillSource) -> Option<SkillDefinition> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = read_skill_file_bounded(path).ok()?;
     let frontmatter = extract_frontmatter(&content)?;
     let name = frontmatter_field(&frontmatter, "name")?;
     if name.trim().is_empty() {
@@ -130,25 +167,51 @@ fn parse_skill_file(path: &Path, source: SkillSource) -> Option<SkillDefinition>
     })
 }
 
+/// Find the byte offsets `(fm_start, fm_end, body_start)` for YAML frontmatter
+/// delimited by exact `---` lines (handling both LF and CRLF line endings).
+fn locate_frontmatter(content: &str) -> Option<(usize, usize, usize)> {
+    let bytes = content.as_bytes();
+    let first_nl = content.find('\n')?;
+    let first_line = content[..first_nl].trim_end_matches('\r');
+    if first_line != "---" {
+        return None;
+    }
+    let mut offset = first_nl + 1;
+    let fm_start = offset;
+    while offset <= bytes.len() {
+        let rest = &content[offset..];
+        let (line, next_offset) = match rest.find('\n') {
+            Some(nl) => (&rest[..nl], offset + nl + 1),
+            None => (rest, bytes.len() + 1),
+        };
+        if line.trim_end_matches('\r') == "---" {
+            let fm_end = offset;
+            let body_start = next_offset.min(bytes.len());
+            return Some((fm_start, fm_end, body_start));
+        }
+        if next_offset > bytes.len() {
+            break;
+        }
+        offset = next_offset;
+    }
+    None
+}
+
 /// Extract the text between the opening and closing `---` fences.
 fn extract_frontmatter(content: &str) -> Option<String> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let rest = content.strip_prefix("---")?;
-    let end = rest.find("\n---")?;
-    Some(rest[..end].to_string())
+    let (fm_start, fm_end, _) = locate_frontmatter(content)?;
+    Some(content[fm_start..fm_end].to_string())
 }
 
 /// Strip the frontmatter block from a skill file body.
 fn strip_frontmatter(content: &str) -> &str {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    if let Some(rest) = content.strip_prefix("---")
-        && let Some(end) = rest.find("\n---")
-    {
-        let body_start = 3 + end + 4; // opening fence + block + closing fence line
+    if let Some((_, _, body_start)) = locate_frontmatter(content) {
         return content
             .get(body_start..)
             .unwrap_or(content)
-            .trim_start_matches('\n');
+            .trim_start_matches(['\r', '\n']);
     }
     content
 }
@@ -318,5 +381,22 @@ mod tests {
         let body = skill.load_body().unwrap();
         assert!(body.starts_with("# Body"), "got: {body:?}");
         assert!(!body.contains("name: demo"));
+    }
+
+    #[test]
+    fn parses_crlf_frontmatter_and_preserves_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crlf.md");
+        std::fs::write(
+            &path,
+            "---\r\nname: crlf-skill\r\ndescription: works on windows\r\n---\r\n# Instructions\r\nUse --- inline safely\r\n",
+        )
+        .unwrap();
+        let skill = parse_skill_file(&path, SkillSource::Project).unwrap();
+        assert_eq!(skill.name, "crlf-skill");
+        assert_eq!(skill.description, "works on windows");
+        let body = skill.load_body().unwrap();
+        assert!(body.starts_with("# Instructions"), "got: {body:?}");
+        assert!(body.contains("Use --- inline safely"), "got: {body:?}");
     }
 }

@@ -19,14 +19,26 @@ export class MenuCommandDispatcher {
     this.cancelPending?.()
     this.cancelPending = null
 
+    const webContents = target.webContents
+    const isDestroyed = (): boolean =>
+      target.isDestroyed() ||
+      (typeof webContents.isDestroyed === 'function' && webContents.isDestroyed())
+
+    if (isDestroyed()) return
+
     const send = (): void => {
-      if (!target.isDestroyed()) {
-        target.webContents.send('lmcode:menuCommand', { command })
+      if (!isDestroyed()) {
+        webContents.send('lmcode:menuCommand', { command })
       }
     }
 
-    const webContents = target.webContents
-    if (!webContents.isLoadingMainFrame()) {
+    const currentUrl =
+      typeof webContents.getURL === 'function' ? webContents.getURL() : undefined
+    const awaitingInitialLoad =
+      webContents.isLoadingMainFrame() ||
+      currentUrl === '' ||
+      currentUrl === 'about:blank'
+    if (!awaitingInitialLoad) {
       send()
       return
     }
@@ -34,6 +46,7 @@ export class MenuCommandDispatcher {
     const cleanup = (): void => {
       webContents.removeListener('did-finish-load', onFinished)
       webContents.removeListener('did-fail-load', onFailed)
+      webContents.removeListener('destroyed', onDestroyed)
       if (this.cancelPending === cleanup) this.cancelPending = null
     }
     const onFinished = (): void => {
@@ -43,8 +56,12 @@ export class MenuCommandDispatcher {
     const onFailed = (): void => {
       cleanup()
     }
+    const onDestroyed = (): void => {
+      cleanup()
+    }
     this.cancelPending = cleanup
     webContents.once('did-finish-load', onFinished)
     webContents.once('did-fail-load', onFailed)
+    webContents.once('destroyed', onDestroyed)
   }
 }

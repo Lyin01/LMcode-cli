@@ -499,10 +499,19 @@ async function trashWorkingTreeEntry(
     () => undefined,
   )
   if (stat === undefined) return
+
+  // Always validate the resolved parent directory so an intermediate symlink
+  // or Windows NTFS junction cannot redirect `trashItem()` outside the repo.
+  const realRoot = await fs.realpath(root)
+  const realParent = await fs.realpath(path.dirname(absolutePath))
+  const parentRelative = path.relative(realRoot, realParent)
+  if (parentRelative.startsWith('..') || path.isAbsolute(parentRelative)) {
+    throw new Error('拒绝操作 Git 工作区之外的文件')
+  }
+
   if (stat.isSymbolicLink()) {
     const realPath = await fs.realpath(absolutePath).catch(() => undefined)
     if (realPath !== undefined) {
-      const realRoot = await fs.realpath(root)
       const realRelative = path.relative(realRoot, realPath)
       if (realRelative.startsWith('..') || path.isAbsolute(realRelative)) {
         throw new Error('拒绝操作 Git 工作区之外的文件')
@@ -527,7 +536,9 @@ async function discardResolvedChange(
 
   if (scope === 'unstaged') {
     if (!change.unstaged) return
-    const result = await runGitCommand(root, ['restore', '--worktree', '--', ...paths])
+    // Restore only the current working-tree path; for staged renames (`RM`),
+    // `originalPath` is no longer in the index and passing it causes git restore to fail.
+    const result = await runGitCommand(root, ['restore', '--worktree', '--', change.path])
     if (!result.ok) throw new Error(userFacingGitError(result))
     return
   }

@@ -42,20 +42,142 @@ async fn get_status(
     Ok(state.status.lock().await.clone())
 }
 
+const MAX_IMAGE_ATTACHMENTS: usize = 8;
+const MAX_IMAGE_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Hide console flash windows when spawning helper subprocesses from a Windows GUI app.
+fn hide_console(command: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Convert local image paths into validated `data:<mime>;base64,...` URLs.
+fn resolve_image_attachments(raw: Vec<String>) -> Result<Vec<String>, String> {
+    if raw.len() > MAX_IMAGE_ATTACHMENTS {
+        return Err(format!(
+            "too many image attachments (max {MAX_IMAGE_ATTACHMENTS})"
+        ));
+    }
+    let mut resolved = Vec::with_capacity(raw.len());
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("data:image/") {
+            if trimmed.len() as u64 > MAX_IMAGE_ATTACHMENT_BYTES * 2 {
+                return Err("inline image data URL exceeds size limit".to_string());
+            }
+            resolved.push(trimmed.to_string());
+            continue;
+        }
+        let path = std::path::Path::new(trimmed);
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+            return Err(format!(
+                "unsupported image attachment extension for {}",
+                path.display()
+            ));
+        }
+        let meta = std::fs::metadata(path)
+            .map_err(|error| format!("cannot read image {}: {error}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "image attachment is not a regular file: {}",
+                path.display()
+            ));
+        }
+        if meta.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+            return Err(format!(
+                "image {} exceeds {} MiB limit",
+                path.display(),
+                MAX_IMAGE_ATTACHMENT_BYTES / (1024 * 1024)
+            ));
+        }
+        let bytes = std::fs::read(path)
+            .map_err(|error| format!("cannot read image {}: {error}", path.display()))?;
+        let Some(mime) = sniff_image_mime(&bytes) else {
+            return Err(format!(
+                "file {} is not a recognized PNG/JPEG/GIF/WebP image",
+                path.display()
+            ));
+        };
+        resolved.push(format!("data:{mime};base64,{}", encode_base64(&bytes)));
+    }
+    Ok(resolved)
+}
+
 #[tauri::command]
 async fn send_message(
     state: tauri::State<'_, AppState>,
     message: String,
     images: Option<Vec<String>>,
 ) -> Result<(), String> {
-    if message.trim().is_empty() && images.as_deref().unwrap_or(&[]).is_empty() {
+    let raw_images = images.unwrap_or_default();
+    if message.trim().is_empty() && raw_images.is_empty() {
         return Ok(());
     }
+    let resolved_images = if raw_images.is_empty() {
+        Vec::new()
+    } else {
+        tokio::task::spawn_blocking(move || resolve_image_attachments(raw_images))
+            .await
+            .map_err(|error| error.to_string())??
+    };
     state
         .commands
         .send(AgentCommand::Turn {
             text: message,
-            images: images.unwrap_or_default(),
+            images: resolved_images,
         })
         .map_err(|error| error.to_string())
 }
@@ -71,6 +193,9 @@ async fn approve_tool(state: tauri::State<'_, AppState>, approved: bool) -> Resu
 
 #[tauri::command]
 async fn cancel_turn(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    if let Some(respond) = state.approval.lock().await.take() {
+        let _ = respond.send(false);
+    }
     state.cancel.notify_waiters();
     Ok(())
 }
@@ -220,9 +345,12 @@ async fn delete_memo(id: String) -> Result<bool, String> {
 #[tauri::command]
 async fn git_status() -> Result<Vec<bridge::GitChange>, String> {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let output = tokio::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(&cwd)
+    let mut command = tokio::process::Command::new("git");
+    command
+        .args(["-c", "core.quotepath=false", "status", "--porcelain", "-z"])
+        .current_dir(&cwd);
+    hide_console(&mut command);
+    let output = command
         .output()
         .await
         .map_err(|error| format!("failed to run git: {error}"))?;
@@ -232,9 +360,7 @@ async fn git_status() -> Result<Vec<bridge::GitChange>, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(bridge::parse_git_status(&String::from_utf8_lossy(
-        &output.stdout,
-    )))
+    Ok(bridge::parse_git_status_z(&output.stdout))
 }
 
 /// Unified diff for one path (staged or worktree).
@@ -247,9 +373,10 @@ async fn git_diff(path: String, staged: bool) -> Result<String, String> {
     }
     args.push("--".to_string());
     args.push(path);
-    let output = tokio::process::Command::new("git")
-        .args(&args)
-        .current_dir(&cwd)
+    let mut command = tokio::process::Command::new("git");
+    command.args(&args).current_dir(&cwd);
+    hide_console(&mut command);
+    let output = command
         .output()
         .await
         .map_err(|error| format!("failed to run git: {error}"))?;
@@ -314,27 +441,6 @@ impl Utf8StreamDecoder {
     }
 }
 
-fn kill_terminal_tree(pid: Option<u32>) {
-    let Some(pid) = pid else {
-        return;
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = pid;
-    }
-}
-
 /// Start the persistent shell session backing the terminal panel.
 #[tauri::command]
 async fn terminal_start(
@@ -360,10 +466,16 @@ async fn terminal_start(
         let mut command = tokio::process::Command::new("cmd");
         // Quiet echo, UTF-8 code page, then clear the (OEM-encoded) banner.
         command.args(["/Q", "/K", "chcp 65001>nul & cls"]);
+        hide_console(&mut command);
         command
     };
     #[cfg(not(windows))]
-    let mut command = tokio::process::Command::new("sh");
+    let mut command = {
+        use std::os::unix::process::CommandExt;
+        let mut command = tokio::process::Command::new("sh");
+        command.process_group(0);
+        command
+    };
     command
         .current_dir(&cwd)
         .stdin(std::process::Stdio::piped())
@@ -377,7 +489,10 @@ async fn terminal_start(
     let stdout = child.stdout.take().ok_or("shell has no stdout")?;
     let stderr = child.stderr.take().ok_or("shell has no stderr")?;
     spawn_terminal_readers(app, stdout, stderr);
-    *slot = Some(bridge::TerminalSession { stdin, child });
+    *slot = Some(bridge::TerminalSession {
+        stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
+        child,
+    });
     Ok(())
 }
 
@@ -421,27 +536,29 @@ fn spawn_terminal_readers(
 #[tauri::command]
 async fn terminal_write(state: tauri::State<'_, AppState>, command: String) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
-    let mut slot = state.terminal.lock().await;
-    let session = slot.as_mut().ok_or("terminal is not running".to_string())?;
-    session
-        .stdin
+    let stdin = {
+        let slot = state.terminal.lock().await;
+        let session = slot.as_ref().ok_or("terminal is not running".to_string())?;
+        Arc::clone(&session.stdin)
+    };
+    let mut writer = stdin.lock().await;
+    writer
         .write_all(format!("{command}\n").as_bytes())
         .await
         .map_err(|error| format!("failed to write to shell: {error}"))?;
-    session
-        .stdin
+    writer
         .flush()
         .await
         .map_err(|error| format!("failed to flush shell: {error}"))
 }
 
-/// Stop the shell session (kills the process tree).
+/// Stop the shell session (kills the process tree without waiting on stalled stdin writes).
 #[tauri::command]
 async fn terminal_stop(state: tauri::State<'_, AppState>) -> Result<(), String> {
     let mut slot = state.terminal.lock().await;
     if let Some(mut session) = slot.take() {
         let pid = session.child.id();
-        kill_terminal_tree(pid);
+        bridge::kill_process_tree_sync(pid);
         let _ = session.child.kill().await;
     }
     Ok(())
@@ -498,9 +615,12 @@ async fn delete_cron_task(state: tauri::State<'_, AppState>, id: String) -> Resu
 #[tauri::command]
 async fn worktree_list() -> Result<Vec<bridge::WorktreeInfo>, String> {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let output = tokio::process::Command::new("git")
+    let mut command = tokio::process::Command::new("git");
+    command
         .args(["worktree", "list", "--porcelain"])
-        .current_dir(&cwd)
+        .current_dir(&cwd);
+    hide_console(&mut command);
+    let output = command
         .output()
         .await
         .map_err(|error| format!("failed to run git: {error}"))?;
@@ -533,9 +653,10 @@ async fn worktree_add(path: String, branch: Option<String>) -> Result<String, St
     }
     args.push("--".to_string());
     args.push(path_trimmed.to_string());
-    let output = tokio::process::Command::new("git")
-        .args(&args)
-        .current_dir(&cwd)
+    let mut command = tokio::process::Command::new("git");
+    command.args(&args).current_dir(&cwd);
+    hide_console(&mut command);
+    let output = command
         .output()
         .await
         .map_err(|error| format!("failed to run git: {error}"))?;
@@ -556,9 +677,12 @@ async fn worktree_remove(path: String) -> Result<(), String> {
         return Err("invalid worktree path".to_string());
     }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let output = tokio::process::Command::new("git")
+    let mut command = tokio::process::Command::new("git");
+    command
         .args(["worktree", "remove", "--", path_trimmed])
-        .current_dir(&cwd)
+        .current_dir(&cwd);
+    hide_console(&mut command);
+    let output = command
         .output()
         .await
         .map_err(|error| format!("failed to run git: {error}"))?;

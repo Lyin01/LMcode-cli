@@ -27,7 +27,7 @@ import {
   upsertUserMcpServer,
 } from '#/tui/utils/mcp-config';
 import { printableChar } from '#/tui/utils/printable-key';
-import { replaceTabs } from '#/tui/utils/render-text';
+import { sanitizeTerminalLine } from '#/tui/utils/render-text';
 import { MCP_RECOMMENDED_STARTUP_TIMEOUT_MS } from '../constant/lmcode-tui';
 import { SELECT_POINTER } from '../constant/symbols';
 import type { SlashCommandHost } from './dispatch';
@@ -127,12 +127,20 @@ async function openMcpPanel(host: SlashCommandHost): Promise<void> {
 
   let picker: McpPickerComponent;
 
+  const sessionAtOpen = host.session;
+  const canRemountPicker = (): boolean =>
+    host.session === sessionAtOpen &&
+    host.state.activeDialog === null &&
+    host.state.editorContainer.children[0] === host.state.editor;
+
   const refreshPanel = async () => {
     const s = await loadServers(host);
     const r = buildRows(s, host.session?.workDir ?? host.state.appState.workDir);
     const cc = s.filter((x) => x.status === 'connected').length;
     picker.refresh(r, `MCP 管理（${cc}/${s.length} 已连接）`);
-    host.mountEditorReplacement(picker);
+    if (canRemountPicker()) {
+      host.mountEditorReplacement(picker);
+    }
   };
 
   picker = new McpPickerComponent({
@@ -144,14 +152,20 @@ async function openMcpPanel(host: SlashCommandHost): Promise<void> {
         host.restoreEditor();
         await handleEnter(host, row);
         await refreshPanel();
-      })();
+      })().catch((error: unknown) => {
+        const msg = sanitizeDesc(error instanceof Error ? error.message : String(error));
+        host.showError(`MCP 操作失败：${msg}`);
+      });
     },
     onDelete: (row) => {
       void (async () => {
         host.restoreEditor();
         await handleDelete(host, row);
         await refreshPanel();
-      })();
+      })().catch((error: unknown) => {
+        const msg = sanitizeDesc(error instanceof Error ? error.message : String(error));
+        host.showError(`MCP 卸载失败：${msg}`);
+      });
     },
     onCancel: () => {
       host.restoreEditor();
@@ -229,9 +243,9 @@ async function loadPluginMcpSources(
   return sources;
 }
 
-/** Replace newlines so error messages don't break single-line terminal rendering. */
+/** Strip escapes and collapse whitespace so untrusted text cannot spoof single-line rendering. */
 function sanitizeDesc(s: string): string {
-  return replaceTabs(s).replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
+  return sanitizeTerminalLine(s).replace(/\s+/g, ' ').trim();
 }
 
 function describeMcpSource(source: McpRowSource | undefined, workDir: string): string {

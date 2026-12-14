@@ -229,11 +229,19 @@ impl Tool for ReadMediaFileTool {
             .as_str()
             .filter(|path| !path.is_empty())
             .ok_or("File path cannot be empty.")?;
-        if let Some(message) = crate::permission::sensitive_file_block(path) {
+        if let Some(message) = crate::permission::sensitive_file_block_in(path, cwd) {
             return Ok(ToolResult::failure(message));
         }
         let resolved = resolve_path(path, cwd);
-        let meta = match tokio::fs::metadata(&resolved).await {
+        let file = match tokio::fs::File::open(&resolved).await {
+            Ok(file) => file,
+            Err(error) => {
+                return Ok(ToolResult::failure(format!(
+                    "Failed to read {path}: {error}"
+                )));
+            }
+        };
+        let meta = match file.metadata().await {
             Ok(meta) => meta,
             Err(error) => {
                 return Ok(ToolResult::failure(format!(
@@ -241,17 +249,27 @@ impl Tool for ReadMediaFileTool {
                 )));
             }
         };
+        if !meta.is_file() {
+            return Ok(ToolResult::failure(format!(
+                "\"{path}\" is not a regular file."
+            )));
+        }
         if let Some(message) = media_size_error(path, meta.len()) {
             return Ok(ToolResult::failure(message));
         }
-        let data = match tokio::fs::read(&resolved).await {
-            Ok(data) => data,
-            Err(error) => {
+        let mut data = Vec::with_capacity(meta.len() as usize);
+        {
+            use tokio::io::AsyncReadExt;
+            if let Err(error) = file
+                .take(MAX_MEDIA_BYTES.saturating_add(1))
+                .read_to_end(&mut data)
+                .await
+            {
                 return Ok(ToolResult::failure(format!(
                     "Failed to read {path}: {error}"
                 )));
             }
-        };
+        }
         if let Some(message) = media_size_error(path, data.len() as u64) {
             return Ok(ToolResult::failure(message));
         }

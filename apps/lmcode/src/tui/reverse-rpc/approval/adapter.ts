@@ -33,6 +33,58 @@ interface ResolvedDisplay {
   description: string;
 }
 
+const MAX_GENERIC_DETAIL_CHARS = 2_000;
+
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeValue(item));
+  }
+  if (isRecord(value)) {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value).toSorted()) {
+      sorted[key] = canonicalizeValue(value[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function serializeGenericDetail(detail: Record<string, unknown>): string {
+  let json: string;
+  try {
+    json = JSON.stringify(canonicalizeValue(detail), null, 2);
+  } catch {
+    json = '[unserializable detail]';
+  }
+  if (json.length <= MAX_GENERIC_DETAIL_CHARS) return json;
+  return `${json.slice(0, MAX_GENERIC_DETAIL_CHARS)}…`;
+}
+
+function unconsumedDetailEntries(
+  detail: Record<string, unknown>,
+  consumedKeys: readonly string[],
+): Record<string, unknown> | undefined {
+  const consumed = new Set(consumedKeys);
+  const extra: Record<string, unknown> = {};
+  let hasExtra = false;
+  for (const [key, value] of Object.entries(detail)) {
+    if (consumed.has(key) || value === undefined) continue;
+    extra[key] = value;
+    hasExtra = true;
+  }
+  return hasExtra ? extra : undefined;
+}
+
+function withExtraArgsBlock(
+  blocks: DisplayBlock[],
+  detail: Record<string, unknown>,
+  consumedKeys: readonly string[],
+): DisplayBlock[] {
+  const extra = unconsumedDetailEntries(detail, consumedKeys);
+  if (extra === undefined) return blocks;
+  return [...blocks, { type: 'brief', text: serializeGenericDetail(extra) }];
+}
+
 function resolveDisplay(
   toolName: string,
   display: ToolInputDisplay,
@@ -41,6 +93,12 @@ function resolveDisplay(
   if (display.kind === 'generic' && isRecord(display.detail)) {
     const extracted = extractFromArgs(toolName, display.detail);
     if (extracted !== null) return extracted;
+    if (Object.keys(display.detail).length > 0) {
+      return {
+        blocks: [{ type: 'brief', text: serializeGenericDetail(display.detail) }],
+        description: display.summary ?? action,
+      };
+    }
   }
   return {
     blocks: adaptDisplay(display),
@@ -68,16 +126,20 @@ function extractFromArgs(
     const danger = detectDanger(command);
     const language = stringField(detail, 'language') ?? 'bash';
     return {
-      blocks: [
-        {
-          type: 'shell',
-          language,
-          command,
-          cwd,
-          description: toolDescription,
-          danger,
-        },
-      ],
+      blocks: withExtraArgsBlock(
+        [
+          {
+            type: 'shell',
+            language,
+            command,
+            cwd,
+            description: toolDescription,
+            danger,
+          },
+        ],
+        detail,
+        ['command', 'cwd', 'description', 'language'],
+      ),
       description: toolDescription ?? '',
     };
   }
@@ -89,7 +151,11 @@ function extractFromArgs(
     // Diff block carries its own `+N -M path` header — no separate
     // file_op title row needed.
     return {
-      blocks: [{ type: 'diff', path, old_text: oldString, new_text: newString }],
+      blocks: withExtraArgsBlock(
+        [{ type: 'diff', path, old_text: oldString, new_text: newString }],
+        detail,
+        ['file_path', 'path', 'old_string', 'new_string'],
+      ),
       description: '',
     };
   }
@@ -100,7 +166,11 @@ function extractFromArgs(
     // Write is a brand-new file: render the content as a syntax-
     // highlighted code block, not a diff full of `+` markers.
     return {
-      blocks: [{ type: 'file_content', path: filePath, content }],
+      blocks: withExtraArgsBlock(
+        [{ type: 'file_content', path: filePath, content }],
+        detail,
+        ['file_path', 'path', 'content'],
+      ),
       description: '',
     };
   }
@@ -109,7 +179,11 @@ function extractFromArgs(
   if (url !== undefined) {
     const method = stringField(detail, 'method');
     return {
-      blocks: [{ type: 'url_fetch', url, method }],
+      blocks: withExtraArgsBlock(
+        [{ type: 'url_fetch', url, method }],
+        detail,
+        ['url', 'method'],
+      ),
       description: '',
     };
   }
@@ -117,7 +191,7 @@ function extractFromArgs(
   const query = stringField(detail, 'query');
   if (query !== undefined) {
     return {
-      blocks: [{ type: 'search', query }],
+      blocks: withExtraArgsBlock([{ type: 'search', query }], detail, ['query']),
       description: '',
     };
   }
@@ -126,7 +200,10 @@ function extractFromArgs(
   if (pattern !== undefined) {
     const scope = stringField(detail, 'path');
     return {
-      blocks: [{ type: 'search', query: pattern, scope }],
+      blocks: withExtraArgsBlock([{ type: 'search', query: pattern, scope }], detail, [
+        'pattern',
+        'path',
+      ]),
       description: '',
     };
   }
@@ -134,7 +211,10 @@ function extractFromArgs(
   if (filePath !== undefined) {
     const operation = inferFileOp(toolName);
     return {
-      blocks: [{ type: 'file_op', operation, path: filePath }],
+      blocks: withExtraArgsBlock([{ type: 'file_op', operation, path: filePath }], detail, [
+        'file_path',
+        'path',
+      ]),
       description: '',
     };
   }

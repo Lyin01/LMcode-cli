@@ -48,7 +48,10 @@ function appendToWindow(window: string, chunk: string): string {
 }
 
 function run(program: string, args: readonly string[], timeoutMs: number): ProcessRun {
-  const child = spawn(program, [...args], { windowsHide: true })
+  const child = spawn(program, [...args], {
+    windowsHide: true,
+    detached: process.platform !== 'win32',
+  })
   const outcome = Promise.withResolvers<ProcessResult>()
   const exited = Promise.withResolvers<void>()
   let stdout = ''

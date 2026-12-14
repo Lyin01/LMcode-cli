@@ -12,6 +12,7 @@ import {
   matchesKey,
   Key,
   Markdown,
+  truncateToWidth,
   type Focusable,
   type MarkdownTheme,
 } from '@earendil-works/pi-tui';
@@ -106,29 +107,32 @@ class BtwOverlayComponent extends Container implements Focusable {
     const lines: string[] = [];
 
     // ── Title ──
-    const truncated = this.question.length > width - 10
-      ? this.question.slice(0, width - 13) + '…'
-      : this.question;
-    lines.push(
-      chalk.hex(c.primary)('/btw') +
-        chalk.hex(c.textMuted)(' — ') +
-        chalk.hex(c.text)(truncated),
-    );
+    const cleanQuestion = this.question
+      .replaceAll('\r', '')
+      .replaceAll('\n', ' ')
+      .replaceAll('\t', '  ');
+    const titlePrefix = chalk.hex(c.primary)('/btw') + chalk.hex(c.textMuted)(' — ');
+    lines.push(truncateToWidth(titlePrefix + chalk.hex(c.text)(cleanQuestion), width));
 
     lines.push('');
 
     // ── Content ──
     if (this.status === 'loading') {
       const spinner = SPINNER_FRAMES[this.spinnerFrame];
-      lines.push(chalk.hex(c.textMuted)(`${spinner} Answering…`));
+      lines.push(truncateToWidth(chalk.hex(c.textMuted)(`${spinner} Answering…`), width));
     } else if (this.status === 'done' && this.markdown !== undefined) {
       const contentWidth = Math.max(20, width - 2);
       const mdLines = this.markdown.render(contentWidth);
       for (const line of mdLines) {
-        lines.push(`  ${line}`);
+        lines.push(truncateToWidth(`  ${line}`, width));
       }
     } else if (this.status === 'error') {
-      lines.push(chalk.hex(c.error)(this.answer || 'Something went wrong.'));
+      const rawError = (this.answer || 'Something went wrong.')
+        .replaceAll('\r', '')
+        .replaceAll('\t', '  ');
+      for (const errLine of rawError.split('\n')) {
+        lines.push(truncateToWidth(chalk.hex(c.error)(errLine), width));
+      }
     }
 
     lines.push('');

@@ -247,6 +247,11 @@ export class ProjectTerminalManager {
     return this.toInfo(entry, true)
   }
 
+  isRunning(sessionId: string): boolean {
+    const entry = this.terminals.get(sessionId)
+    return entry !== undefined && entry.child.exitCode === null
+  }
+
   write(sessionId: string, input: string): void {
     const entry = this.terminals.get(sessionId)
     if (!entry || entry.child.exitCode !== null) throw new Error('当前项目终端未运行')

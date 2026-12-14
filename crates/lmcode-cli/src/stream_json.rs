@@ -15,10 +15,13 @@ use serde_json::json;
 pub struct StreamJsonUi {
     pending_text: String,
     pending_thinking: String,
+    /// Only true when the caller explicitly opted into yolo / bypass-permissions
+    /// mode. Otherwise headless `Ask` outcomes fail closed.
+    allow_headless_approve: bool,
 }
 
 impl StreamJsonUi {
-    /// Emit the `system/init` event and return the UI.
+    /// Emit the `system/init` event and return the UI (fail-closed approvals by default).
     pub fn new(session_id: Option<&str>) -> Self {
         write_line(&json!({
             "type": "system",
@@ -28,7 +31,14 @@ impl StreamJsonUi {
         Self {
             pending_text: String::new(),
             pending_thinking: String::new(),
+            allow_headless_approve: false,
         }
+    }
+
+    /// Allow headless auto-approval (only for explicit yolo / bypass-permissions mode).
+    pub fn with_headless_approval(mut self, allow: bool) -> Self {
+        self.allow_headless_approve = allow;
+        self
     }
 
     fn flush_thinking(&mut self) {
@@ -68,6 +78,18 @@ impl StreamJsonUi {
             "subtype": if interrupted { "error" } else { "success" },
             "is_error": interrupted,
             "result": if interrupted { "interrupted" } else { "ok" },
+        }));
+    }
+
+    /// Emit an error `result` event without crashing the persistent stream-json loop.
+    pub fn finish_error(&mut self, message: &str) {
+        self.flush_thinking();
+        self.flush_text();
+        write_line(&json!({
+            "type": "result",
+            "subtype": "error",
+            "is_error": true,
+            "result": message,
         }));
     }
 }
@@ -111,10 +133,15 @@ impl TurnUi for StreamJsonUi {
         }));
     }
 
-    async fn approve(&mut self, _name: &str, _arguments: &str) -> bool {
-        // Prompt mode is headless: approval is automatic (the legacy CLI
-        // forces auto permission with headless approval in prompt mode too).
-        true
+    async fn approve(&mut self, name: &str, _arguments: &str) -> bool {
+        if self.allow_headless_approve {
+            return true;
+        }
+        self.notice(&format!(
+            "headless stream-json mode denied interactive approval for {name} (use yolo permission mode to auto-approve)"
+        ))
+        .await;
+        false
     }
 
     async fn notice(&mut self, message: &str) {
@@ -223,16 +250,23 @@ pub async fn run_stream_json(command: StreamJsonCommand) -> anyhow::Result<()> {
 
     let mut agent = lmcode_core::agent::Agent::new(provider, tools, system_prompt, cwd.clone());
     agent.apply_permission_config(&config);
+    let mut allow_headless_approve = matches!(
+        config.default_permission_mode,
+        Some(lmcode_core::config::PermissionMode::Yolo)
+    );
     if let Some(mode) = command.permission_mode.as_deref() {
         match mode.trim().to_ascii_lowercase().as_str() {
             "yolo" | "bypasspermissions" | "bypass-permissions" => {
                 agent.set_permission_mode(lmcode_core::config::PermissionMode::Yolo);
+                allow_headless_approve = true;
             }
             "auto" | "acceptedits" | "accept-edits" => {
                 agent.set_permission_mode(lmcode_core::config::PermissionMode::Auto);
+                allow_headless_approve = false;
             }
             "manual" | "default" => {
                 agent.set_permission_mode(lmcode_core::config::PermissionMode::Manual);
+                allow_headless_approve = false;
             }
             _ => {}
         }
@@ -251,7 +285,8 @@ pub async fn run_stream_json(command: StreamJsonCommand) -> anyhow::Result<()> {
         }
     }
 
-    let mut ui = StreamJsonUi::new(agent.session_id());
+    let mut ui =
+        StreamJsonUi::new(agent.session_id()).with_headless_approval(allow_headless_approve);
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let mut lines = stdin.lines();
     while let Some(line) = lines.next_line().await? {
@@ -268,8 +303,10 @@ pub async fn run_stream_json(command: StreamJsonCommand) -> anyhow::Result<()> {
                 if let Some(text) = extract_user_text(&value)
                     && !text.trim().is_empty()
                 {
-                    let outcome = agent.run_turn(&text, &mut ui).await?;
-                    ui.finish(outcome.interrupted);
+                    match agent.run_turn(&text, &mut ui).await {
+                        Ok(outcome) => ui.finish(outcome.interrupted),
+                        Err(error) => ui.finish_error(&error.to_string()),
+                    }
                 }
             }
             Some("control_request") => {
@@ -333,5 +370,22 @@ mod tests {
             None
         );
         assert_eq!(extract_user_text(&json!(null)), None);
+    }
+
+    #[tokio::test]
+    async fn headless_approval_fails_closed_unless_explicitly_enabled() {
+        let mut denied_ui = StreamJsonUi {
+            pending_text: String::new(),
+            pending_thinking: String::new(),
+            allow_headless_approve: false,
+        };
+        assert!(!denied_ui.approve("Bash", r#"{"command":"rm -rf /"}"#).await);
+
+        let mut yolo_ui = StreamJsonUi {
+            pending_text: String::new(),
+            pending_thinking: String::new(),
+            allow_headless_approve: true,
+        };
+        assert!(yolo_ui.approve("Bash", r#"{"command":"echo ok"}"#).await);
     }
 }

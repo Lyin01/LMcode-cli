@@ -130,10 +130,26 @@ function addBlock(className, text) {
   return node;
 }
 
+const pendingRichNodes = new Set();
+let richRenderScheduled = false;
+
+function flushRichRenders() {
+  richRenderScheduled = false;
+  if (pendingRichNodes.size === 0) return;
+  for (const node of pendingRichNodes) {
+    node.innerHTML = renderRich(node.dataset.raw || "");
+  }
+  pendingRichNodes.clear();
+  scrollToBottom();
+}
+
 function appendText(node, text) {
   node.dataset.raw = (node.dataset.raw || "") + text;
-  node.innerHTML = renderRich(node.dataset.raw);
-  scrollToBottom();
+  pendingRichNodes.add(node);
+  if (!richRenderScheduled) {
+    richRenderScheduled = true;
+    requestAnimationFrame(flushRichRenders);
+  }
 }
 
 function addRendered(className, text) {
@@ -171,8 +187,11 @@ function ensureThink() {
 }
 
 function addTool(name, args) {
+  flushRichRenders();
   const node = addBlock("msg tool");
   node.innerHTML = "";
+  node.dataset.toolName = name;
+  node.dataset.done = "false";
   const title = document.createElement("span");
   title.className = "tool-name";
   title.textContent = name;
@@ -191,18 +210,32 @@ function markTool(name, ok, result) {
   marker.className = ok ? "tool-ok" : "tool-fail";
   marker.textContent = ok ? " ✓" : " ✗";
   const nodes = transcript.querySelectorAll(".msg.tool");
-  if (nodes.length > 0) {
-    const last = nodes[nodes.length - 1];
-    if (last.querySelector(".tool-name").textContent.includes(name)) {
-      last.appendChild(marker);
-      if (result && result.length > 0) {
-        const pre = document.createElement("pre");
-        pre.className = "tool-result";
-        pre.textContent = result.length > 1200 ? result.slice(0, 1200) + "…" : result;
-        last.appendChild(pre);
-      }
-      scrollToBottom();
+  let target = null;
+  for (let i = nodes.length - 1; i >= 0; i -= 1) {
+    const candidate = nodes[i];
+    if (candidate.dataset.done !== "true" && candidate.dataset.toolName === name) {
+      target = candidate;
+      break;
     }
+  }
+  if (!target) {
+    for (let i = nodes.length - 1; i >= 0; i -= 1) {
+      if (nodes[i].dataset.done !== "true") {
+        target = nodes[i];
+        break;
+      }
+    }
+  }
+  if (target) {
+    target.dataset.done = "true";
+    target.appendChild(marker);
+    if (result && result.length > 0) {
+      const pre = document.createElement("pre");
+      pre.className = "tool-result";
+      pre.textContent = result.length > 1200 ? result.slice(0, 1200) + "…" : result;
+      target.appendChild(pre);
+    }
+    scrollToBottom();
   }
 }
 
@@ -531,9 +564,20 @@ const terminalInput = document.getElementById("terminal-input");
 const terminalStatus = document.getElementById("terminal-status");
 let terminalRunning = false;
 
-listen("terminal-output", (event) => {
-  terminalOutput.textContent += event.payload;
+const MAX_TERMINAL_CHARS = 256 * 1024;
+let terminalBuffer = "";
+
+function appendTerminalOutput(chunk) {
+  terminalBuffer += chunk;
+  if (terminalBuffer.length > MAX_TERMINAL_CHARS) {
+    terminalBuffer = terminalBuffer.slice(terminalBuffer.length - MAX_TERMINAL_CHARS);
+  }
+  terminalOutput.textContent = terminalBuffer;
   terminalOutput.scrollTop = terminalOutput.scrollHeight;
+}
+
+listen("terminal-output", (event) => {
+  appendTerminalOutput(String(event.payload ?? ""));
 });
 
 async function startTerminal() {
@@ -542,7 +586,7 @@ async function startTerminal() {
     terminalRunning = true;
     terminalStatus.textContent = "running";
   } catch (error) {
-    terminalOutput.textContent += `failed to start terminal: ${String(error)}\n`;
+    appendTerminalOutput(`failed to start terminal: ${String(error)}\n`);
   }
 }
 
@@ -571,12 +615,11 @@ document
     const command = terminalInput.value;
     terminalInput.value = "";
     if (!command.trim() || !terminalRunning) return;
-    terminalOutput.textContent += `> ${command}\n`;
-    terminalOutput.scrollTop = terminalOutput.scrollHeight;
+    appendTerminalOutput(`> ${command}\n`);
     try {
       await invoke("terminal_write", { command });
     } catch (error) {
-      terminalOutput.textContent += `failed to write: ${String(error)}\n`;
+      appendTerminalOutput(`failed to write: ${String(error)}\n`);
     }
   });
 
@@ -974,16 +1017,32 @@ function renderRemote(state) {
   remoteSummary.textContent = `running on port ${state.port}`;
   const tokenItem = document.createElement("li");
   tokenItem.className = "memo-item";
-  tokenItem.innerHTML =
-    '<div class="memo-head"><span class="memo-kind">token</span></div>' +
-    `<div class="memo-need"><code>${state.token}</code></div>`;
+  const tokenHead = document.createElement("div");
+  tokenHead.className = "memo-head";
+  const tokenKind = document.createElement("span");
+  tokenKind.className = "memo-kind";
+  tokenKind.textContent = "token";
+  tokenHead.appendChild(tokenKind);
+  const tokenNeed = document.createElement("div");
+  tokenNeed.className = "memo-need";
+  const tokenCode = document.createElement("code");
+  tokenCode.textContent = String(state.token ?? "");
+  tokenNeed.appendChild(tokenCode);
+  tokenItem.append(tokenHead, tokenNeed);
   remoteList.appendChild(tokenItem);
   for (const url of state.lanUrls) {
     const item = document.createElement("li");
     item.className = "memo-item";
-    item.innerHTML =
-      '<div class="memo-head"><span class="memo-kind memo-kind-success">url</span></div>' +
-      `<div class="memo-need">${url}/#token=${state.token}</div>`;
+    const head = document.createElement("div");
+    head.className = "memo-head";
+    const kind = document.createElement("span");
+    kind.className = "memo-kind memo-kind-success";
+    kind.textContent = "url";
+    head.appendChild(kind);
+    const need = document.createElement("div");
+    need.className = "memo-need";
+    need.textContent = `${url}/#token=${state.token}`;
+    item.append(head, need);
     remoteList.appendChild(item);
   }
 }
@@ -1055,6 +1114,8 @@ listen("agent-event", (event) => {
       showApproval(payload.name, payload.arguments);
       break;
     case "turnFinished":
+      flushRichRenders();
+      hideApproval();
       currentAssistant = null;
       currentThink = null;
       setStatus("ok", modelLabel || "ready");
@@ -1152,12 +1213,28 @@ document.getElementById("deny-btn").addEventListener("click", async () => {
 });
 
 window.addEventListener("keydown", async (event) => {
-  if (event.key === "Escape") {
-    try {
-      await invoke("cancel_turn");
-    } catch {
-      // ignore
-    }
+  if (event.key !== "Escape") return;
+  const openDrawers = [
+    settingsPanel,
+    memoryPanel,
+    gitPanel,
+    terminalPanel,
+    cronPanel,
+    worktreePanel,
+    subagentPanel,
+    inboxPanel,
+    artifactPanel,
+    remotePanel,
+  ].filter((panel) => panel && !panel.classList.contains("hidden"));
+  if (openDrawers.length > 0) {
+    openDrawers[openDrawers.length - 1].classList.add("hidden");
+    return;
+  }
+  hideApproval();
+  try {
+    await invoke("cancel_turn");
+  } catch {
+    // ignore
   }
 });
 

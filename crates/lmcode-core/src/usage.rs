@@ -48,7 +48,9 @@ impl UsageRecorder {
     /// Add one model response's usage.
     pub fn record(&mut self, model: &str, usage: TokenUsage) {
         let entry = self.by_model.entry(model.to_string()).or_default();
-        entry.input_tokens += usage.input_tokens;
+        // Normalize Anthropic's cache-excluded input count so totals across
+        // providers consistently measure full prompt + output tokens.
+        entry.input_tokens += usage.total_input();
         entry.output_tokens += usage.output_tokens;
         if let Some(cache_read) = usage.cache_read_tokens {
             let current = entry.cache_read_tokens.unwrap_or(0);
@@ -137,6 +139,7 @@ mod tests {
                 output_tokens: 5,
                 cache_read_tokens: Some(3),
                 cache_creation_tokens: Some(4),
+                input_excludes_cache: false,
             },
         );
         recorder.record(
@@ -146,6 +149,7 @@ mod tests {
                 output_tokens: 2,
                 cache_read_tokens: None,
                 cache_creation_tokens: None,
+                input_excludes_cache: false,
             },
         );
         recorder.record(
@@ -155,6 +159,7 @@ mod tests {
                 output_tokens: 0,
                 cache_read_tokens: None,
                 cache_creation_tokens: Some(2),
+                input_excludes_cache: false,
             },
         );
         recorder.record_llm_step();

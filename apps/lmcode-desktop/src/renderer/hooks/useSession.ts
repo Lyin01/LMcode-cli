@@ -75,6 +75,10 @@ export function useSession() {
         setSessionStreaming(currentSessionId, false)
       } finally {
         endSessionSend(currentSessionId)
+        // `turn.ended` can arrive over IPC before `sendMessage()` resolves,
+        // so its queue-drain attempt may have been skipped while this send
+        // latch was held. Kick the drain once the latch releases.
+        useSessionStore.getState().drainMessageQueue(currentSessionId)
       }
     },
     [currentSessionId, enqueueMessage, addMessageToSession, setSessionStreaming],

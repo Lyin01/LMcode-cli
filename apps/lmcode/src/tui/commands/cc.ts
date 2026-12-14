@@ -8,11 +8,12 @@
  *   - Windows (no daemon, pm2)     → pm2 start/stop/restart cc-connect
  */
 
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 
 import {
   ccConnectSupportsDaemon,
   detectCcConnectEntry,
+  detectPm2Entry,
 } from '../../cli/cc-connect-daemon';
 import { ChoicePickerComponent } from '../components/dialogs/choice-picker';
 import type { ChoiceOption } from '../components/dialogs/choice-picker';
@@ -36,8 +37,86 @@ const ACTIONS: ActionDef[] = [
 
 interface DaemonMode {
   method: string;
-  buildCmd: (action: Action) => string;
-  useShell?: boolean;
+  run: (action: Action) => Promise<{ ok: boolean; output: string }>;
+}
+
+// oxlint-disable-next-line no-control-regex -- rejects NUL and Windows cmd.exe metacharacters
+const UNSAFE_WINDOWS_CMD_ARG_RE = /["&|<>^%\r\n!\u0000]/;
+
+function execDirect(
+  file: string,
+  args: readonly string[],
+): Promise<{ ok: boolean; output: string }> {
+  return new Promise((resolve) => {
+    execFile(
+      file,
+      [...args],
+      { timeout: 15_000, windowsHide: true },
+      (error, stdout, stderr) => {
+        if (error) {
+          resolve({ ok: false, output: stderr.trim() || error.message });
+        } else {
+          resolve({ ok: true, output: stdout.trim() });
+        }
+      },
+    );
+  });
+}
+
+function runPm2Args(args: readonly string[]): Promise<{ ok: boolean; output: string }> {
+  if (process.platform !== 'win32') {
+    return execDirect('pm2', args);
+  }
+  const pm2Entry = detectPm2Entry();
+  if (pm2Entry !== null) {
+    return execDirect(process.execPath, [pm2Entry, ...args]);
+  }
+  // Fallback when pm2 is not in global npm root: refuse any cmd.exe
+  // metacharacters before delegating to pm2.cmd.
+  if (args.some((arg) => UNSAFE_WINDOWS_CMD_ARG_RE.test(arg))) {
+    return Promise.resolve({
+      ok: false,
+      output: 'Refused to pass unsafe shell characters to pm2',
+    });
+  }
+  return new Promise((resolve) => {
+    execFile(
+      process.env['ComSpec'] || 'cmd.exe',
+      ['/d', '/s', '/c', 'pm2', ...args],
+      { timeout: 15_000, windowsHide: true },
+      (error, stdout, stderr) => {
+        if (error) {
+          resolve({ ok: false, output: stderr.trim() || error.message });
+        } else {
+          resolve({ ok: true, output: stdout.trim() });
+        }
+      },
+    );
+  });
+}
+
+function runCcConnectDaemon(action: Action): Promise<{ ok: boolean; output: string }> {
+  if (process.platform !== 'win32') {
+    return execDirect('cc-connect', ['daemon', action]);
+  }
+  const entry = detectCcConnectEntry();
+  if (entry !== null) {
+    return execDirect(process.execPath, [entry, 'daemon', action]);
+  }
+  return new Promise((resolve) => {
+    execFile(
+      process.env['ComSpec'] || 'cmd.exe',
+      ['/d', '/s', '/c', 'cc-connect', 'daemon', action],
+      { timeout: 15_000, windowsHide: true },
+      (error, stdout, stderr) => {
+        if (error) {
+          resolve({ ok: false, output: stderr.trim() || error.message });
+        } else {
+          resolve({ ok: true, output: stdout.trim() });
+        }
+      },
+    );
+  });
 }
 
 function resolveDaemonMode(): DaemonMode {
@@ -47,7 +126,7 @@ function resolveDaemonMode(): DaemonMode {
     // macOS / Linux — native daemon
     return {
       method: process.platform === 'darwin' ? 'launchd' : 'systemd',
-      buildCmd: (action) => `cc-connect daemon ${action}`,
+      run: (action) => runCcConnectDaemon(action),
     };
   }
 
@@ -55,42 +134,29 @@ function resolveDaemonMode(): DaemonMode {
   if (ccConnectSupportsDaemon()) {
     return {
       method: 'schtasks (Windows Task Scheduler)',
-      buildCmd: (action) => `cc-connect daemon ${action}`,
+      run: (action) => runCcConnectDaemon(action),
     };
   }
 
-  // Windows without daemon — fall back to pm2
+  // Windows without daemon — fall back to pm2 without shell string interpolation
   const entry = detectCcConnectEntry();
   const target = entry ?? 'cc-connect';
   return {
     method: 'pm2 (Node.js process manager)',
-    buildCmd: (action) => {
-      switch (action) {
-        case 'start':
-          // Try restart first (handles already-registered processes and
-          // freshly-resurrected ones).  If that fails, register from scratch
-          // and persist so pm2 resurrect can recover it after reboot.
-          return `pm2 restart cc-connect 2>nul || pm2 start "${target}" --name cc-connect && pm2 save`;
-        case 'stop':
-          return 'pm2 stop cc-connect';
-        case 'restart':
-          // Same fallback as start: prefer restart, fall back to fresh start.
-          return `pm2 restart cc-connect 2>nul || pm2 start "${target}" --name cc-connect && pm2 save`;
+    run: async (action) => {
+      if (action === 'stop') {
+        return runPm2Args(['stop', 'cc-connect']);
       }
+      // Prefer restart for already-registered processes; fall back to fresh
+      // start + save without interpolating `target` into a shell string.
+      const restarted = await runPm2Args(['restart', 'cc-connect']);
+      if (restarted.ok) return restarted;
+      const started = await runPm2Args(['start', target, '--name', 'cc-connect']);
+      if (!started.ok) return started;
+      const saved = await runPm2Args(['save']);
+      return saved.ok ? started : saved;
     },
   };
-}
-
-function runCmd(command: string): Promise<{ ok: boolean; output: string }> {
-  return new Promise((resolve) => {
-    exec(command, { timeout: 15_000, windowsHide: true }, (error, stdout, stderr) => {
-      if (error) {
-        resolve({ ok: false, output: stderr.trim() || error.message });
-      } else {
-        resolve({ ok: true, output: stdout.trim() });
-      }
-    });
-  });
 }
 
 // ── Command handler ────────────────────────────────────────────────────
@@ -111,13 +177,12 @@ export async function handleCcCommand(host: SlashCommandHost): Promise<void> {
     onSelect: (value) => {
       const action = value as Action;
       const label = action === 'start' ? '启动' : action === 'stop' ? '关闭' : '重启';
-      const cmd = daemon.buildCmd(action);
 
       host.restoreEditor();
       host.showStatus(`正在${label} cc-connect...`);
 
       void (async () => {
-        const { ok, output } = await runCmd(cmd);
+        const { ok, output } = await daemon.run(action);
         if (ok) {
           host.showStatus(
             `✅ cc-connect 已${label}` + (output ? `（${output}）` : ''),

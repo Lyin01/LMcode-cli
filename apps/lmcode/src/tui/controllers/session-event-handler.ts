@@ -53,6 +53,7 @@ import {
 import { openUrl } from '../utils/open-url';
 import { McpOAuthAuthorizationUrlOpener } from '../utils/mcp-oauth';
 import { setProcessTitle } from '../utils/proctitle';
+import { sanitizeTerminalLine } from '../utils/render-text';
 
 import { formatStepDebugTiming } from '#/utils/usage/debug-timing';
 import { promptCacheHitRatio } from '#/utils/usage/usage-format';
@@ -102,8 +103,13 @@ export class SessionEventHandler {
   renderedSkillActivationIds: Set<string> = new Set();
   renderedMcpServerStatusKeys: Map<string, string> = new Map();
   mcpServerStatusSpinners: Map<string, MoonLoader> = new Map();
+  private compactionQueuedTimer: ReturnType<typeof setTimeout> | undefined;
 
   resetRuntimeState(): void {
+    if (this.compactionQueuedTimer !== undefined) {
+      clearTimeout(this.compactionQueuedTimer);
+      this.compactionQueuedTimer = undefined;
+    }
     this.backgroundAgentMetadata.clear();
     this.backgroundTasks.clear();
     this.backgroundTaskTranscriptedTerminal.clear();
@@ -117,6 +123,14 @@ export class SessionEventHandler {
     const { host } = this;
     const session = host.requireSession();
     const sendQueued = (item: QueuedMessage): void => {
+      if (
+        host.aborted ||
+        host.session !== session ||
+        host.state.appState.streamingPhase !== 'idle' ||
+        host.state.appState.isCompacting
+      ) {
+        return;
+      }
       host.sendQueuedMessage(session, item);
     };
     host.sessionEventUnsubscribe?.();
@@ -128,7 +142,7 @@ export class SessionEventHandler {
       if (event.type === 'tool.progress') {
         const authOpened = mcpOAuthOpener.handleToolProgress(event);
         if (authOpened !== undefined) {
-          host.showStatus(`已在浏览器中打开 ${authOpened.serverName} 的授权页面`);
+          host.showStatus(`已在浏览器中打开 ${sanitizeTerminalLine(authOpened.serverName)} 的授权页面`);
         }
       }
       this.handleEvent(event, sendQueued);
@@ -315,15 +329,26 @@ export class SessionEventHandler {
     }
   }
 
+  private patchLivePanePreservingActiveModal(mode: LivePaneState['mode']): void {
+    const { pendingApproval, pendingQuestion } = this.host.state.livePane;
+    if (pendingApproval === null && pendingQuestion === null) {
+      this.host.patchLivePane({
+        mode,
+        pendingApproval: null,
+        pendingQuestion: null,
+      });
+      return;
+    }
+    // Preserve active reverse-RPC modals (e.g. from parallel subagents) when
+    // main-agent streaming events arrive; reverse-RPC controllers own modal teardown.
+    this.host.patchLivePane({ mode });
+  }
+
   private handleTurnBegin(_event: TurnStartedEvent): void {
     void _event;
     this.host.streamingUI.resetToolUi();
     this.host.streamingUI.setStep(0);
-    this.host.patchLivePane({
-      mode: 'waiting',
-      pendingApproval: null,
-      pendingQuestion: null,
-    });
+    this.patchLivePanePreservingActiveModal('waiting');
     this.host.setAppState({
       streamingPhase: 'waiting',
       streamingStartTime: Date.now(),
@@ -346,11 +371,7 @@ export class SessionEventHandler {
     this.host.streamingUI.setStep(event.step);
     this.host.streamingUI.resetToolUi();
     this.host.streamingUI.finalizeLiveTextBuffers('waiting');
-    this.host.patchLivePane({
-      mode: 'waiting',
-      pendingApproval: null,
-      pendingQuestion: null,
-    });
+    this.patchLivePanePreservingActiveModal('waiting');
     this.host.setAppState({
       streamingPhase: 'waiting',
       streamingStartTime: Date.now(),
@@ -433,11 +454,7 @@ export class SessionEventHandler {
 
     streamingUI.appendAssistantDelta(event.delta);
 
-    this.host.patchLivePane({
-      mode: 'idle',
-      pendingApproval: null,
-      pendingQuestion: null,
-    });
+    this.patchLivePanePreservingActiveModal('idle');
     if (state.appState.streamingPhase !== 'composing') {
       this.host.setAppState({ streamingPhase: 'composing', streamingStartTime: Date.now() });
     }
@@ -457,11 +474,7 @@ export class SessionEventHandler {
       renderMode: 'markdown',
       content: formatHookResultMarkdown(event),
     });
-    this.host.patchLivePane({
-      mode: 'idle',
-      pendingApproval: null,
-      pendingQuestion: null,
-    });
+    this.patchLivePanePreservingActiveModal('idle');
   }
 
   private handleToolCall(event: ToolCallStartedEvent): void {
@@ -478,11 +491,7 @@ export class SessionEventHandler {
       turnId,
     };
     streamingUI.registerToolCall(toolCall);
-    this.host.patchLivePane({
-      mode: 'tool',
-      pendingApproval: null,
-      pendingQuestion: null,
-    });
+    this.patchLivePanePreservingActiveModal('tool');
   }
 
   private handleToolCallDelta(event: ToolCallDeltaEvent): void {
@@ -490,11 +499,7 @@ export class SessionEventHandler {
     const { state, streamingUI } = this.host;
     streamingUI.accumulateToolCallDelta(event.toolCallId, event.name, event.argumentsPart);
 
-    this.host.patchLivePane({
-      mode: 'tool',
-      pendingApproval: null,
-      pendingQuestion: null,
-    });
+    this.patchLivePanePreservingActiveModal('tool');
     if (state.appState.streamingPhase !== 'composing') {
       this.host.setAppState({ streamingPhase: 'composing', streamingStartTime: Date.now() });
     }
@@ -566,11 +571,14 @@ export class SessionEventHandler {
       this.host.streamingUI.resetToolUi();
       this.host.streamingUI.finalizeLiveTextBuffers('idle');
     }
-    this.host.showError(`[${event.code}] ${event.message}`);
+    this.host.showError(`[${sanitizeTerminalLine(event.code)}] ${sanitizeTerminalLine(event.message)}`);
   }
 
   private handleSessionWarning(event: WarningEvent): void {
-    this.host.showStatus(`警告： ${event.message}`, this.host.state.theme.colors.warning);
+    this.host.showStatus(
+      `警告： ${sanitizeTerminalLine(event.message)}`,
+      this.host.state.theme.colors.warning,
+    );
   }
 
   private renderMcpServerStatus(server: McpServerStatusSnapshot): void {
@@ -579,28 +587,30 @@ export class SessionEventHandler {
     if (this.renderedMcpServerStatusKeys.get(server.name) === key) return;
     this.renderedMcpServerStatusKeys.set(server.name, key);
 
+    const safeName = sanitizeTerminalLine(server.name);
     const colors = state.theme.colors;
     switch (server.status) {
       case 'connected': {
         const toolStr = `${server.toolCount} tool${server.toolCount === 1 ? '' : 's'}`;
-        const message = `MCP server "${server.name}" connected · ${toolStr} (${server.transport})`;
+        const message = `MCP server "${safeName}" connected · ${toolStr} (${sanitizeTerminalLine(server.transport)})`;
         this.finalizeMcpServerStatusRow(server.name, message, colors.success);
         return;
       }
       case 'failed': {
-        const message = `MCP 服务器 "${server.name}" 失败${server.error !== undefined ? `: ${server.error}` : ''}`;
+        const safeErr = server.error !== undefined ? sanitizeTerminalLine(server.error) : undefined;
+        const message = `MCP 服务器 "${safeName}" 失败${safeErr !== undefined ? `: ${safeErr}` : ''}`;
         this.finalizeMcpServerStatusRow(server.name, message, colors.error);
         return;
       }
       case 'needs-auth': {
-        const message = `MCP 服务器 "${server.name}" 需要 OAuth 认证，请运行 /mcp`;
+        const message = `MCP 服务器 "${safeName}" 需要 OAuth 认证，请运行 /mcp`;
         this.finalizeMcpServerStatusRow(server.name, message, colors.warning);
         return;
       }
       case 'disabled':
         this.finalizeMcpServerStatusRow(
           server.name,
-          `MCP 服务器 "${server.name}" 已禁用`,
+          `MCP 服务器 "${safeName}" 已禁用`,
           colors.textMuted,
         );
         return;
@@ -612,7 +622,7 @@ export class SessionEventHandler {
 
   private showMcpServerStatusSpinner(name: string): void {
     const { state } = this.host;
-    const label = `MCP 服务器 "${name}" 正在连接…`;
+    const label = `MCP 服务器 "${sanitizeTerminalLine(name)}" 正在连接…`;
     const existing = this.mcpServerStatusSpinners.get(name);
     if (existing !== undefined) {
       existing.setLabel(label);
@@ -733,7 +743,11 @@ export class SessionEventHandler {
       this.host.resetLivePane();
       const next = this.host.shiftQueuedMessage();
       if (next !== undefined) {
-        setTimeout(() => {
+        if (this.compactionQueuedTimer !== undefined) {
+          clearTimeout(this.compactionQueuedTimer);
+        }
+        this.compactionQueuedTimer = setTimeout(() => {
+          this.compactionQueuedTimer = undefined;
           sendQueued(next);
         }, 0);
       }

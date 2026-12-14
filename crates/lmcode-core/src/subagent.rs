@@ -168,7 +168,13 @@ pub struct SubagentRunner {
     permissions: Option<crate::agent::PermissionHandle>,
     /// Parent plan mode handle inherited by every subagent turn.
     plan: Option<crate::tools::planning::PlanHandle>,
+    /// Compaction limits `(max_context_tokens, max_output_tokens)` so long
+    /// subagent runs compact proactively instead of hitting context overflow.
+    compaction_limits: (u64, u64),
 }
+
+const DEFAULT_SUBAGENT_CONTEXT_TOKENS: u64 = 128_000;
+const DEFAULT_SUBAGENT_OUTPUT_TOKENS: u64 = 8_192;
 
 impl SubagentRunner {
     pub fn new(provider: Arc<dyn ChatProvider>, tools: Vec<Arc<dyn Tool>>, cwd: PathBuf) -> Self {
@@ -179,7 +185,19 @@ impl SubagentRunner {
             log: None,
             permissions: None,
             plan: None,
+            compaction_limits: (
+                DEFAULT_SUBAGENT_CONTEXT_TOKENS,
+                DEFAULT_SUBAGENT_OUTPUT_TOKENS,
+            ),
         }
+    }
+
+    /// Propagate parent model compaction limits into subagent turns.
+    pub fn with_compaction_limits(mut self, max_context: u64, max_output: u64) -> Self {
+        if max_context > 0 {
+            self.compaction_limits = (max_context, max_output.max(1));
+        }
+        self
     }
 
     /// Attach a shared run log so UI surfaces can show subagent activity.
@@ -226,21 +244,41 @@ impl SubagentRunner {
         Some(id)
     }
 
-    /// Finalize a run in the shared log.
-    fn finish_run(&self, id: Option<&str>, ok: bool) {
-        let (Some(log), Some(id)) = (self.log.as_ref(), id) else {
-            return;
-        };
-        let mut runs = log.lock().expect("subagent log lock");
-        if let Some(run) = runs.iter_mut().find(|run| run.id == id) {
-            run.status = if ok { "done" } else { "failed" }.to_string();
-            run.finished_at = Some(now_secs());
-        }
-    }
-
     /// Run one subagent to completion and return its final text.
     pub async fn run(&self, profile: SubagentProfile, prompt: &str) -> Result<String, String> {
         let run_id = self.begin_run(profile, prompt);
+        // Ensure cancellation/future drop never leaves a subagent entry stuck
+        // in `"running"` forever in the desktop SubagentLog.
+        struct RunFinishGuard {
+            log: Option<SubagentLog>,
+            run_id: Option<String>,
+            finished: bool,
+        }
+        impl RunFinishGuard {
+            fn complete(&mut self, ok: bool) {
+                if self.finished {
+                    return;
+                }
+                self.finished = true;
+                if let (Some(log), Some(id)) = (&self.log, self.run_id.as_deref()) {
+                    let mut runs = log.lock().unwrap();
+                    if let Some(run) = runs.iter_mut().find(|run| run.id == id) {
+                        run.status = if ok { "done" } else { "failed" }.to_string();
+                        run.finished_at = Some(now_secs());
+                    }
+                }
+            }
+        }
+        impl Drop for RunFinishGuard {
+            fn drop(&mut self) {
+                self.complete(false);
+            }
+        }
+        let mut run_guard = RunFinishGuard {
+            log: self.log.clone(),
+            run_id,
+            finished: false,
+        };
         let tools: Vec<Arc<dyn Tool>> = self
             .tools
             .iter()
@@ -260,6 +298,7 @@ impl SubagentRunner {
             system_prompt,
             self.cwd.clone(),
         );
+        agent.set_compaction_limits(self.compaction_limits.0, self.compaction_limits.1);
         if let Some(permissions) = &self.permissions {
             let mut inherited = permissions.read().expect("permission lock").clone();
             inherited.subagent = true;
@@ -276,7 +315,7 @@ impl SubagentRunner {
         agent.set_max_steps(profile.max_steps());
         let mut ui = NullUi;
         let result = agent.run_turn(prompt, &mut ui).await;
-        self.finish_run(run_id.as_deref(), result.is_ok());
+        run_guard.complete(result.is_ok());
         result.map_err(|error| error.to_string())?;
         Ok(final_assistant_text(&agent))
     }

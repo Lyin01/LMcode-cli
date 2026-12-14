@@ -268,6 +268,9 @@ pub struct Agent {
     last_exit_fingerprint: Option<u64>,
     /// Non-cumulative context occupancy reported on the most recent LLM step.
     last_step_context_tokens: Option<u64>,
+    /// History length checkpoint for the currently executing turn, adjusted
+    /// whenever mid-turn compaction shrinks `self.history`.
+    active_turn_checkpoint: Option<usize>,
     /// Set when a finished compaction could not store every parsed memo.
     compaction_memo_warning: Option<String>,
     /// Attempts per model call, including the first. Overflow is not retried.
@@ -314,6 +317,7 @@ impl Agent {
             last_pref_store_version: None,
             last_exit_fingerprint: None,
             last_step_context_tokens: None,
+            active_turn_checkpoint: None,
             compaction_memo_warning: None,
             max_retries: DEFAULT_MAX_RETRY_ATTEMPTS,
             steer: Arc::new(SteerSlot::new()),
@@ -882,7 +886,25 @@ impl Agent {
     /// Total input+output tokens recorded so far (goal accounting).
     fn usage_totals(&self) -> u64 {
         let snapshot = self.usage.snapshot();
-        snapshot.total.input_tokens + snapshot.total.output_tokens
+        snapshot.total.total()
+    }
+
+    /// Roll back `self.history` to the active turn's compaction-adjusted
+    /// checkpoint and strip any trailing orphaned `assistant(tool_calls)`
+    /// without matching `Role::Tool` replies so the session cannot be bricked.
+    fn rollback_active_turn(&mut self) {
+        let target = self
+            .active_turn_checkpoint
+            .unwrap_or(self.history.len())
+            .min(self.history.len());
+        self.history.truncate(target);
+        while self
+            .history
+            .last()
+            .is_some_and(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+        {
+            self.history.pop();
+        }
     }
 
     async fn run_turn_inner(
@@ -891,7 +913,18 @@ impl Agent {
         images: &[String],
         ui: &mut dyn TurnUi,
     ) -> Result<TurnOutcome, CoreError> {
-        let checkpoint = self.history.len();
+        self.active_turn_checkpoint = Some(self.history.len());
+        let result = self.run_turn_loop(input, images, ui).await;
+        self.active_turn_checkpoint = None;
+        result
+    }
+
+    async fn run_turn_loop(
+        &mut self,
+        input: &str,
+        images: &[String],
+        ui: &mut dyn TurnUi,
+    ) -> Result<TurnOutcome, CoreError> {
         self.steer.activate();
         let _active = TurnActiveGuard(Arc::clone(&self.steer));
         // Flush queued injections (cron fires) before the user input.
@@ -927,7 +960,7 @@ impl Agent {
         'step: loop {
             if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
                 self.steer.clear();
-                self.history.truncate(checkpoint);
+                self.rollback_active_turn();
                 return Ok(TurnOutcome {
                     steps: steps.saturating_sub(1),
                     interrupted: true,
@@ -961,7 +994,7 @@ impl Agent {
                     biased;
                     () = self.wait_cancel() => {
                         self.steer.clear();
-                        self.history.truncate(checkpoint);
+                        self.rollback_active_turn();
                         return Ok(TurnOutcome {
                             steps: steps - 1,
                             interrupted: true,
@@ -970,7 +1003,7 @@ impl Agent {
                     }
                     () = wait_for_ctrl_c() => {
                         self.steer.clear();
-                        self.history.truncate(checkpoint);
+                        self.rollback_active_turn();
                         return Ok(TurnOutcome {
                             steps: steps - 1,
                             interrupted: true,
@@ -995,12 +1028,12 @@ impl Agent {
                                 }
                                 Ok(false) => {
                                     self.steer.clear();
-                                    self.history.truncate(checkpoint);
+                                    self.rollback_active_turn();
                                     return Err(error.into());
                                 }
                                 Err(compact_error) => {
                                     self.steer.clear();
-                                    self.history.truncate(checkpoint);
+                                    self.rollback_active_turn();
                                     return Err(compact_error);
                                 }
                             }
@@ -1008,7 +1041,7 @@ impl Agent {
                         Err(error) => {
                             self.session_memory.record_error(&error.to_string());
                             self.steer.clear();
-                            self.history.truncate(checkpoint);
+                            self.rollback_active_turn();
                             return Err(error.into());
                         }
                     }
@@ -1046,7 +1079,7 @@ impl Agent {
                                 }
                                 self.session_memory.record_error(&error.to_string());
                                 self.steer.clear();
-                                self.history.truncate(checkpoint);
+                                self.rollback_active_turn();
                                 return Err(error.into());
                             }
                         },
@@ -1063,7 +1096,7 @@ impl Agent {
 
                 if interrupted {
                     self.steer.clear();
-                    self.history.truncate(checkpoint);
+                    self.rollback_active_turn();
                     return Ok(TurnOutcome {
                         steps: steps - 1,
                         interrupted: true,
@@ -1078,7 +1111,7 @@ impl Agent {
                             biased;
                             () = self.wait_cancel() => {
                                 self.steer.clear();
-                                self.history.truncate(checkpoint);
+                                self.rollback_active_turn();
                                 return Ok(TurnOutcome {
                                     steps: steps - 1,
                                     interrupted: true,
@@ -1087,7 +1120,7 @@ impl Agent {
                             }
                             () = wait_for_ctrl_c() => {
                                 self.steer.clear();
-                                self.history.truncate(checkpoint);
+                                self.rollback_active_turn();
                                 return Ok(TurnOutcome {
                                     steps: steps - 1,
                                     interrupted: true,
@@ -1157,17 +1190,19 @@ impl Agent {
                     };
                     let accesses = tool.declared_file_accesses(&parsed);
                     let session_approved = self.approvals.is_approved(&call.name, &arguments);
-                    let arg_matcher = |pattern: &str| tool.matches_rule(&parsed, pattern);
+                    let arg_matcher = |pattern: &str, is_allow: bool| {
+                        tool.matches_rule_for_decision(&parsed, pattern, is_allow)
+                    };
                     let decision = decide(
                         &PermissionRequest {
                             tool_name: call.name.as_str(),
                             accesses: &accesses,
-                            unrestricted: tool.unrestricted(),
+                            unrestricted: tool.unrestricted_for(&parsed),
                             declares_no_approval: !tool.requires_approval(),
                             session_approved,
                             matches_rule: tool
                                 .supports_arg_rule()
-                                .then_some(&arg_matcher as &dyn Fn(&str) -> bool),
+                                .then_some(&arg_matcher as &dyn Fn(&str, bool) -> bool),
                         },
                         &perm_state,
                     );
@@ -1203,7 +1238,7 @@ impl Agent {
                                     .await;
                             }
                             self.steer.clear();
-                            self.history.truncate(checkpoint);
+                            self.rollback_active_turn();
                             return Ok(TurnOutcome {
                                 steps,
                                 interrupted: true,
@@ -1216,7 +1251,7 @@ impl Agent {
                                     .await;
                             }
                             self.steer.clear();
-                            self.history.truncate(checkpoint);
+                            self.rollback_active_turn();
                             return Ok(TurnOutcome {
                                 steps,
                                 interrupted: true,
@@ -1256,7 +1291,7 @@ impl Agent {
                         ToolExec::Interrupted => {
                             ui.tool_end(&call.name, false, "interrupted").await;
                             self.steer.clear();
-                            self.history.truncate(checkpoint);
+                            self.rollback_active_turn();
                             return Ok(TurnOutcome {
                                 steps,
                                 interrupted: true,
@@ -1394,6 +1429,14 @@ impl Agent {
         );
         new_history.extend_from_slice(&self.history[split..]);
         self.history = new_history;
+        if let Some(cp) = self.active_turn_checkpoint.as_mut() {
+            // `self.history[..split]` was replaced by 1 CompactionSummary message.
+            *cp = if *cp >= split {
+                (*cp - split + 1).min(self.history.len())
+            } else {
+                1.min(self.history.len())
+            };
+        }
         self.preferences_injector.on_context_compacted(split);
         self.computer_use_injector.on_context_compacted();
         self.pipeline.reset_micro();
@@ -1692,17 +1735,19 @@ impl Agent {
         } else {
             None
         };
-        let arg_matcher = |pattern: &str| tool.matches_rule(&parsed, pattern);
+        let arg_matcher = |pattern: &str, is_allow: bool| {
+            tool.matches_rule_for_decision(&parsed, pattern, is_allow)
+        };
         let decision = decide(
             &PermissionRequest {
                 tool_name: call.name.as_str(),
                 accesses: &accesses,
-                unrestricted: tool.unrestricted(),
+                unrestricted: tool.unrestricted_for(&parsed),
                 declares_no_approval: !tool.requires_approval(),
                 session_approved,
                 matches_rule: tool
                     .supports_arg_rule()
-                    .then_some(&arg_matcher as &dyn Fn(&str) -> bool),
+                    .then_some(&arg_matcher as &dyn Fn(&str, bool) -> bool),
             },
             &self.permission_state(plan_active, plan_file, plan_review),
         );

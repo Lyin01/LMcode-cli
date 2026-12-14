@@ -14,6 +14,8 @@ import type { Component } from '@earendil-works/pi-tui';
 import { Text } from '@earendil-works/pi-tui';
 import chalk from 'chalk';
 
+import { sanitizeTerminalText } from '#/tui/utils/render-text';
+
 import { renderTruncated } from './truncated';
 import type { ResultRenderer } from './types';
 
@@ -31,13 +33,13 @@ function withGlance(glance: GlanceFn | null): ResultRenderer {
     const dim = chalk.hex(ctx.colors.textDim);
     const out: Component[] = [];
     if (glance !== null) {
-      const line = glance(toolCall, result);
+      const line = sanitizeTerminalText(glance(toolCall, result)).replaceAll('\n', ' ');
       if (line.length > 0) {
         out.push(new Text(`  ${dim(line)}`, 0, 0));
       }
     }
     if (ctx.expanded && result.output.length > 0) {
-      out.push(new Text(dim(result.output), 4, 0));
+      out.push(new Text(dim(sanitizeTerminalText(result.output)), 4, 0));
     }
     return out;
   };

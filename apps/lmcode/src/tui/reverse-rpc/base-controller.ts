@@ -17,6 +17,7 @@ export interface ReverseRpcUIHooks<TPayload> {
 interface Pending<TPayload, TResponse> {
   readonly payload: TPayload;
   readonly resolve: (data: TResponse) => void;
+  readonly cleanup?: (() => void) | undefined;
 }
 
 export abstract class ReverseRpcController<TPayload, TResponse> {
@@ -30,11 +31,29 @@ export abstract class ReverseRpcController<TPayload, TResponse> {
 
   /**
    * Called when a reverse RPC request arrives from core. The returned promise
-   * resolves after the user responds or `cancelAll` forces cancellation.
+   * resolves after the user responds, the optional AbortSignal fires, or
+   * `cancel`/`cancelAll` forces cancellation.
    */
-  show(payload: TPayload): Promise<TResponse> {
+  show(payload: TPayload, signal?: AbortSignal): Promise<TResponse> {
+    if (signal?.aborted) {
+      return Promise.resolve(this.createCancelResponse('aborted'));
+    }
     return new Promise<TResponse>((resolve) => {
-      const entry: Pending<TPayload, TResponse> = { payload, resolve };
+      const entry: Pending<TPayload, TResponse> = {
+        payload,
+        resolve,
+        cleanup:
+          signal === undefined
+            ? undefined
+            : () => {
+                signal.removeEventListener('abort', onAbort);
+              },
+      };
+      const onAbort = (): void => {
+        this.cancelEntry(entry, 'aborted');
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
       if (this.current === null) {
         this.current = entry;
         this.uiHooks?.showPanel(payload);
@@ -48,11 +67,34 @@ export abstract class ReverseRpcController<TPayload, TResponse> {
   respond(data: TResponse): void {
     const pending = this.current;
     this.current = null;
-    pending?.resolve(data);
     if (pending !== null) {
+      pending.cleanup?.();
+      pending.resolve(data);
       this.drainAutoResolved(pending.payload, data);
     }
     this.advanceOrHide();
+  }
+
+  /** Cancels a specific pending request matching `predicate` and advances the panel if active. */
+  cancelWhere(predicate: (payload: TPayload) => boolean, reason: string): boolean {
+    if (this.current !== null && predicate(this.current.payload)) {
+      const entry = this.current;
+      this.current = null;
+      entry.cleanup?.();
+      entry.resolve(this.createCancelResponse(reason));
+      this.advanceOrHide();
+      return true;
+    }
+    const idx = this.queue.findIndex((entry) => predicate(entry.payload));
+    if (idx >= 0) {
+      const [entry] = this.queue.splice(idx, 1);
+      if (entry !== undefined) {
+        entry.cleanup?.();
+        entry.resolve(this.createCancelResponse(reason));
+      }
+      return true;
+    }
+    return false;
   }
 
   /** Cancels all pending requests during shutdown or session switches. */
@@ -62,12 +104,29 @@ export abstract class ReverseRpcController<TPayload, TResponse> {
     this.queue = [];
     this.uiHooks?.hidePanel();
     for (const entry of all) {
+      entry.cleanup?.();
       entry.resolve(this.createCancelResponse(reason));
     }
   }
 
   hasPending(): boolean {
     return this.current !== null || this.queue.length > 0;
+  }
+
+  private cancelEntry(entry: Pending<TPayload, TResponse>, reason: string): void {
+    if (this.current === entry) {
+      this.current = null;
+      entry.cleanup?.();
+      entry.resolve(this.createCancelResponse(reason));
+      this.advanceOrHide();
+      return;
+    }
+    const idx = this.queue.indexOf(entry);
+    if (idx >= 0) {
+      this.queue.splice(idx, 1);
+      entry.cleanup?.();
+      entry.resolve(this.createCancelResponse(reason));
+    }
   }
 
   private advanceOrHide(): void {
@@ -87,6 +146,7 @@ export abstract class ReverseRpcController<TPayload, TResponse> {
       if (auto === undefined) {
         remaining.push(entry);
       } else {
+        entry.cleanup?.();
         entry.resolve(auto);
       }
     }

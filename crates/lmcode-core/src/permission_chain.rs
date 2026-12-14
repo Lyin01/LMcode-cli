@@ -75,6 +75,9 @@ impl PermissionDecision {
     }
 }
 
+/// Decision-aware argument matcher: `(pattern, is_allow) -> bool`.
+pub type RuleMatcher<'a> = &'a dyn Fn(&str, bool) -> bool;
+
 /// One tool call, already reduced to the facts the policies read.
 pub struct PermissionRequest<'a> {
     pub tool_name: &'a str,
@@ -85,8 +88,9 @@ pub struct PermissionRequest<'a> {
     pub declares_no_approval: bool,
     /// Identical call already approved earlier in this session.
     pub session_approved: bool,
-    /// Tool-supplied argument matcher. Absent matchers still match by tool name.
-    pub matches_rule: Option<&'a dyn Fn(&str) -> bool>,
+    /// Tool-supplied decision-aware argument matcher (`(pattern, is_allow) -> bool`).
+    /// Absent matchers still match by tool name for Deny/Ask and fail closed for Allow.
+    pub matches_rule: Option<RuleMatcher<'a>>,
 }
 
 /// Session posture. Owned so the turn loop can build it from the agent.
@@ -186,10 +190,10 @@ pub fn decide(request: &PermissionRequest<'_>, state: &PermissionState) -> Permi
         return decision;
     }
     if state.mode != PermissionMode::Yolo {
-        if let Some(decision) = sensitive_file_ask(request) {
+        if let Some(decision) = sensitive_file_ask(request, state) {
             return decision;
         }
-        if let Some(decision) = git_control_ask(request) {
+        if let Some(decision) = git_control_ask(request, state) {
             return decision;
         }
         if let Some(decision) = cwd_outside_write_ask(request, state) {
@@ -303,10 +307,10 @@ fn file_sandbox(
              directory is unknown.",
         ));
     }
-    let base = canonicalize_for_containment(&state.cwd);
+    let base = crate::permission::canonicalize_for_containment(&state.cwd);
     let outside = writes.iter().any(|access| {
         let resolved = resolve_against(&access.path, &state.cwd);
-        let candidate = canonicalize_for_containment(&resolved);
+        let candidate = crate::permission::canonicalize_for_containment(&resolved);
         !is_within_directory(&candidate, &base, state.windows_paths)
     });
     if outside {
@@ -317,62 +321,40 @@ fn file_sandbox(
     None
 }
 
-/// Resolve symlinks on `path` (or its nearest existing ancestor when creating a
-/// new file) so a symlink inside `cwd` pointing outside cannot escape the
-/// workspace sandbox. Falls back to the raw string when neither the path nor
-/// any ancestor exists on disk (e.g. virtual paths in unit tests).
-fn canonicalize_for_containment(path: &str) -> String {
-    let candidate = std::path::Path::new(path);
-    if let Ok(canon) = std::fs::canonicalize(candidate) {
-        return strip_windows_verbatim(&canon.to_string_lossy());
-    }
-    let mut current = candidate;
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while let Some(name) = current.file_name() {
-        tail.push(name.to_os_string());
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        if parent.as_os_str().is_empty() {
-            break;
+fn sensitive_file_ask(
+    request: &PermissionRequest<'_>,
+    state: &PermissionState,
+) -> Option<PermissionDecision> {
+    if request.accesses.iter().any(|access| {
+        if is_sensitive_file(&access.path) {
+            return true;
         }
-        if let Ok(mut canon) = std::fs::canonicalize(parent) {
-            for segment in tail.iter().rev() {
-                canon.push(segment);
-            }
-            return strip_windows_verbatim(&canon.to_string_lossy());
-        }
-        current = parent;
-    }
-    path.to_string()
-}
-
-fn strip_windows_verbatim(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        path.to_string()
-    }
-}
-
-fn sensitive_file_ask(request: &PermissionRequest<'_>) -> Option<PermissionDecision> {
-    if request
-        .accesses
-        .iter()
-        .any(|access| is_sensitive_file(&access.path))
-    {
+        let resolved = resolve_against(&access.path, &state.cwd);
+        let canonical = crate::permission::canonicalize_for_containment(&resolved);
+        is_sensitive_file(&canonical)
+    }) {
         return Some(PermissionDecision::ask());
     }
     None
 }
 
-fn git_control_ask(request: &PermissionRequest<'_>) -> Option<PermissionDecision> {
+fn has_git_segment(path: &str) -> bool {
+    path.replace('\\', "/")
+        .split('/')
+        .any(|segment| crate::permission::canonical_segment(segment).eq_ignore_ascii_case(".git"))
+}
+
+fn git_control_ask(
+    request: &PermissionRequest<'_>,
+    state: &PermissionState,
+) -> Option<PermissionDecision> {
     let hit = request.accesses.iter().any(|access| {
-        access.path.replace('\\', "/").split('/').any(|segment| {
-            crate::permission::canonical_segment(segment).eq_ignore_ascii_case(".git")
-        })
+        if has_git_segment(&access.path) {
+            return true;
+        }
+        let resolved = resolve_against(&access.path, &state.cwd);
+        let canonical = crate::permission::canonicalize_for_containment(&resolved);
+        has_git_segment(&canonical)
     });
     if hit {
         return Some(PermissionDecision::ask());
@@ -387,12 +369,11 @@ fn cwd_outside_write_ask(
     if state.cwd.is_empty() {
         return None;
     }
+    let base = crate::permission::canonicalize_for_containment(&state.cwd);
     let outside = write_accesses(request).iter().any(|access| {
-        !is_within_directory(
-            &resolve_against(&access.path, &state.cwd),
-            &state.cwd,
-            state.windows_paths,
-        )
+        let resolved = resolve_against(&access.path, &state.cwd);
+        let canonical = crate::permission::canonicalize_for_containment(&resolved);
+        !is_within_directory(&canonical, &base, state.windows_paths)
     });
     if outside {
         return Some(PermissionDecision::ask());
@@ -456,12 +437,11 @@ fn git_cwd_write_approve(
     if writes.is_empty() {
         return None;
     }
+    let base = crate::permission::canonicalize_for_containment(&state.cwd);
     if writes.iter().all(|access| {
-        is_within_directory(
-            &resolve_against(&access.path, &state.cwd),
-            &state.cwd,
-            false,
-        )
+        let resolved = resolve_against(&access.path, &state.cwd);
+        let canonical = crate::permission::canonicalize_for_containment(&resolved);
+        is_within_directory(&canonical, &base, false)
     }) {
         return Some(PermissionDecision::approve());
     }
@@ -538,7 +518,11 @@ fn rule_matches(rule: &StoredPermissionRule, request: &PermissionRequest<'_>) ->
             !matches!(rule.decision, RuleDecision::Allow)
                 && !matches!(rule.scope, RuleScope::SessionRuntime)
         }
-        Some(matcher) => matcher(&arg),
+        Some(matcher) => matcher(
+            &arg,
+            matches!(rule.decision, RuleDecision::Allow)
+                || matches!(rule.scope, RuleScope::SessionRuntime),
+        ),
     }
 }
 
@@ -761,11 +745,11 @@ mod tests {
         );
 
         // With a matcher that approves, it allows; with one that rejects, it asks.
-        let ok = |arg: &str| arg == "git status";
+        let ok = |arg: &str, _is_allow: bool| arg == "git status";
         let mut req = request("Bash", &[], true);
         req.matches_rule = Some(&ok);
         assert_eq!(decide(&req, &allow_state).kind, PermissionOutcome::Approve);
-        let nope = |_arg: &str| false;
+        let nope = |_arg: &str, _is_allow: bool| false;
         req.matches_rule = Some(&nope);
         assert_eq!(decide(&req, &allow_state).kind, PermissionOutcome::Ask);
     }
@@ -1012,11 +996,11 @@ mod tests {
             pattern: "Bash(rm *)".to_string(),
             reason: Some("no rm".to_string()),
         });
-        let matcher = |arg: &str| arg == "rm *";
+        let matcher = |arg: &str, _is_allow: bool| arg == "rm *";
         let mut call = request("Bash", &[], true);
         call.matches_rule = Some(&matcher);
         assert_eq!(decide(&call, &state).kind, PermissionOutcome::Deny);
-        let matcher = |arg: &str| arg == "other";
+        let matcher = |arg: &str, _is_allow: bool| arg == "other";
         call.matches_rule = Some(&matcher);
         assert_eq!(decide(&call, &state).kind, PermissionOutcome::Approve);
         assert!(parse_pattern("Bash(rm *").is_err());

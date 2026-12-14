@@ -59,8 +59,25 @@ export function validateWindowState(
   }
 
   const candidate = { x, y, width, height }
-  if (workAreas.some((area) => overlapsDisplay(candidate, area))) {
-    return { x, y, width, height, isMaximized }
+  const matchedArea = workAreas.find((area) => overlapsDisplay(candidate, area))
+  if (matchedArea !== undefined) {
+    const clampedWidth = Math.min(width, Math.max(MIN_WIDTH, matchedArea.width))
+    const clampedHeight = Math.min(height, Math.max(MIN_HEIGHT, matchedArea.height))
+    const clampedX = Math.max(
+      matchedArea.x - clampedWidth + 120,
+      Math.min(x, matchedArea.x + matchedArea.width - 120),
+    )
+    const clampedY = Math.max(
+      matchedArea.y,
+      Math.min(y, matchedArea.y + matchedArea.height - 80),
+    )
+    return {
+      x: clampedX,
+      y: clampedY,
+      width: clampedWidth,
+      height: clampedHeight,
+      isMaximized,
+    }
   }
 
   // Saved position fell off all currently connected displays (e.g. unplugged

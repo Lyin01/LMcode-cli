@@ -1,5 +1,5 @@
-import { readFile } from 'node:fs/promises';
-import { dirname, join, normalize } from 'pathe';
+import { readFile, realpath } from 'node:fs/promises';
+import { dirname, isAbsolute, join, normalize, relative } from 'pathe';
 
 import { load as loadYaml } from 'js-yaml';
 
@@ -46,10 +46,35 @@ async function finalizeRawAgentProfile(
 ): Promise<RawAgentProfile> {
   const raw = parseAgentProfileYaml(content, profilePath);
   if (raw.systemPromptPath === undefined) return raw;
-  const templatePath = join(dirname(profilePath), raw.systemPromptPath);
+  const profileDir = dirname(profilePath);
+  if (isAbsolute(raw.systemPromptPath)) {
+    throw new Error(
+      `System prompt template path for "${raw.name}" must be relative to the profile directory: ${raw.systemPromptPath}`,
+    );
+  }
+  const templatePath = join(profileDir, raw.systemPromptPath);
+  const rel = relative(profileDir, templatePath);
+  if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) {
+    throw new Error(
+      `System prompt template path for "${raw.name}" escapes the profile directory: ${raw.systemPromptPath}`,
+    );
+  }
   try {
-    return { ...raw, systemPromptTemplate: await readFile(templatePath, 'utf-8') };
+    const [realProfileDir, realTemplatePath] = await Promise.all([
+      realpath(profileDir),
+      realpath(templatePath),
+    ]);
+    const realRel = relative(realProfileDir, realTemplatePath);
+    if (realRel === '..' || realRel.startsWith('../') || isAbsolute(realRel)) {
+      throw new Error(
+        `System prompt template path for "${raw.name}" resolves outside the profile directory: ${raw.systemPromptPath}`,
+      );
+    }
+    return { ...raw, systemPromptTemplate: await readFile(realTemplatePath, 'utf-8') };
   } catch (error) {
+    if (error instanceof Error && error.message.includes('profile directory')) {
+      throw error;
+    }
     throw new Error(
       `Failed to read system prompt template for "${raw.name}" at ${templatePath}: ${
         error instanceof Error ? error.message : String(error)

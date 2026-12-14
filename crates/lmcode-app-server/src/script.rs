@@ -101,6 +101,7 @@ impl ChatProvider for ScriptProvider {
                 output_tokens,
                 cache_read_tokens: None,
                 cache_creation_tokens: None,
+                input_excludes_cache: false,
             }),
             ..StreamSummary::default()
         }));

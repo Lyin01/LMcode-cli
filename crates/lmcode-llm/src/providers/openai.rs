@@ -105,15 +105,22 @@ impl ChatProvider for OpenAiChatProvider {
     }
 }
 
+#[derive(Default)]
+struct PendingToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
 /// State threaded through the `unfold` stream adapter.
 struct StreamState {
     byte_stream: BoxStream<Result<bytes::Bytes, reqwest::Error>>,
     utf8: crate::sse::Utf8StreamDecoder,
     parser: SseParser,
     pending: VecDeque<Result<StreamedMessagePart, LlmError>>,
-    /// Argument fragments that arrived before their tool call was named,
-    /// keyed by streaming index (some gateways emit these early).
-    buffered_tool_args: HashMap<u64, String>,
+    /// Per-index tool calls waiting until both `id` and `name` have arrived
+    /// (some gateways split `id` and `function.name` across separate chunks).
+    pending_tool_calls: HashMap<u64, PendingToolCall>,
     emitted_tool_calls: HashSet<u64>,
     finished: bool,
     summary: Arc<Mutex<StreamSummary>>,
@@ -128,7 +135,7 @@ pub(crate) fn build_parts_stream(
         utf8: crate::sse::Utf8StreamDecoder::new(),
         parser: SseParser::new(),
         pending: VecDeque::new(),
-        buffered_tool_args: HashMap::new(),
+        pending_tool_calls: HashMap::new(),
         emitted_tool_calls: HashSet::new(),
         finished: false,
         summary,
@@ -153,6 +160,7 @@ pub(crate) fn build_parts_stream(
                     if let Some(event) = state.parser.finish() {
                         handle_sse_data(&mut state, &event.data);
                     }
+                    flush_pending_tool_calls(&mut state);
                     state.finished = true;
                     if let Some(item) = state.pending.pop_front() {
                         return Some((item, state));
@@ -180,6 +188,7 @@ pub(crate) fn build_parts_stream(
 
 fn handle_sse_data(state: &mut StreamState, data: &str) {
     if data.trim() == "[DONE]" {
+        flush_pending_tool_calls(state);
         state.finished = true;
         return;
     }
@@ -210,6 +219,7 @@ fn handle_sse_data(state: &mut StreamState, data: &str) {
                 .prompt_tokens_details
                 .and_then(|details| details.cached_tokens),
             cache_creation_tokens: None,
+            input_excludes_cache: false,
         });
     }
 
@@ -229,6 +239,8 @@ fn handle_sse_data(state: &mut StreamState, data: &str) {
                 .push_back(Ok(StreamedMessagePart::Content(ContentPart::Think {
                     think: reasoning.to_string(),
                     encrypted: None,
+                    redacted: false,
+                    provider: Some("openai".to_string()),
                 })));
         }
         if let Some(content) = choice.delta.content.filter(|content| !content.is_empty()) {
@@ -246,6 +258,33 @@ fn handle_sse_data(state: &mut StreamState, data: &str) {
     }
 }
 
+fn flush_pending_tool_calls(state: &mut StreamState) {
+    if state.pending_tool_calls.is_empty() {
+        return;
+    }
+    let mut keys: Vec<u64> = state.pending_tool_calls.keys().copied().collect();
+    keys.sort_unstable();
+    for index in keys {
+        if let Some(pending) = state.pending_tool_calls.remove(&index)
+            && (!pending.id.is_empty() || !pending.name.is_empty())
+        {
+            state.emitted_tool_calls.insert(index);
+            state
+                .pending
+                .push_back(Ok(StreamedMessagePart::ToolCall(ToolCall {
+                    id: pending.id,
+                    name: pending.name,
+                    arguments: if pending.arguments.is_empty() {
+                        None
+                    } else {
+                        Some(pending.arguments)
+                    },
+                    stream_index: Some(index),
+                })));
+        }
+    }
+}
+
 fn handle_tool_call_delta(state: &mut StreamState, delta: ChunkToolCall) {
     let index = delta.index.unwrap_or(0);
     let name = delta
@@ -258,47 +297,53 @@ fn handle_tool_call_delta(state: &mut StreamState, delta: ChunkToolCall) {
         .as_ref()
         .and_then(|function| function.arguments.clone())
         .filter(|arguments| !arguments.is_empty());
-    let has_id = delta
-        .id
-        .as_deref()
-        .map(|id| !id.is_empty())
-        .unwrap_or(false);
+    let id = delta.id.filter(|id| !id.is_empty());
 
-    if has_id || name.is_some() {
-        // First chunk of this tool call: flush anything buffered early.
-        let mut arguments = String::new();
-        if let Some(buffered) = state.buffered_tool_args.remove(&index) {
-            arguments.push_str(&buffered);
+    if state.emitted_tool_calls.contains(&index) {
+        // Gateways such as LiteLLM/vLLM/OpenRouter sometimes repeat `id` or
+        // `name` on argument continuation chunks: always route as a delta once
+        // the tool call header has been emitted for this index.
+        if arguments_part.is_some() {
+            state
+                .pending
+                .push_back(Ok(StreamedMessagePart::ToolCallDelta {
+                    arguments_part,
+                    index: Some(index),
+                }));
         }
-        if let Some(part) = &arguments_part {
-            arguments.push_str(part);
-        }
+        return;
+    }
+
+    let entry = state.pending_tool_calls.entry(index).or_default();
+    if let Some(id_val) = id
+        && entry.id.is_empty()
+    {
+        entry.id = id_val;
+    }
+    if let Some(name_val) = name
+        && entry.name.is_empty()
+    {
+        entry.name = name_val;
+    }
+    if let Some(part) = arguments_part {
+        entry.arguments.push_str(&part);
+    }
+
+    if !entry.id.is_empty() && !entry.name.is_empty() {
+        let ready = state.pending_tool_calls.remove(&index).unwrap();
         state.emitted_tool_calls.insert(index);
         state
             .pending
             .push_back(Ok(StreamedMessagePart::ToolCall(ToolCall {
-                id: delta.id.unwrap_or_default(),
-                name: name.unwrap_or_default(),
-                arguments: if arguments.is_empty() {
+                id: ready.id,
+                name: ready.name,
+                arguments: if ready.arguments.is_empty() {
                     None
                 } else {
-                    Some(arguments)
+                    Some(ready.arguments)
                 },
                 stream_index: Some(index),
             })));
-    } else if state.emitted_tool_calls.contains(&index) {
-        state
-            .pending
-            .push_back(Ok(StreamedMessagePart::ToolCallDelta {
-                arguments_part,
-                index: Some(index),
-            }));
-    } else if let Some(part) = arguments_part {
-        state
-            .buffered_tool_args
-            .entry(index)
-            .or_default()
-            .push_str(&part);
     }
 }
 

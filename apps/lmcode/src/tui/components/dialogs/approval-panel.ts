@@ -19,7 +19,7 @@ import chalk from 'chalk';
 import { highlightLines, langFromPath } from '#/tui/components/media/code-highlight';
 import { renderDiffLinesClustered } from '#/tui/components/media/diff-preview';
 import { aliasHome } from '#/tui/utils/path-display';
-import { replaceTabs } from '#/tui/utils/render-text';
+import { sanitizeTerminalLine, sanitizeTerminalText } from '#/tui/utils/render-text';
 import type {
   ApprovalPanelChoice,
   DiffDisplayBlock,
@@ -77,7 +77,7 @@ function renderDisplayBlock(
       const lang = block.language ?? langFromPath(block.path);
       const allLines = highlightLines(block.content, lang);
       const shown = allLines.slice(0, CONTENT_SUMMARY_MAX_LINES);
-      const lines = [s.strong(block.path)];
+      const lines = [s.strong(sanitizeTerminalLine(block.path))];
       for (const [i, line] of shown.entries()) {
         lines.push(s.gutter(String(i + 1).padStart(4) + '  ') + line);
       }
@@ -94,57 +94,68 @@ function renderDisplayBlock(
     case 'shell': {
       const lines: string[] = [];
       if (block.cwd !== undefined && block.cwd.length > 0) {
-        lines.push(s.dim(`cwd: ${aliasHome(replaceTabs(block.cwd))}`));
+        lines.push(s.dim(`cwd: ${sanitizeTerminalLine(aliasHome(block.cwd))}`));
       }
       if (block.danger !== undefined) {
-        lines.push(s.errorBold(`Dangerous: ${block.danger}`));
+        lines.push(s.errorBold(`Dangerous: ${sanitizeTerminalLine(block.danger)}`));
       }
-      const cmdLines = block.command.length > 0 ? block.command.split('\n') : [''];
+      const safeCommand = sanitizeTerminalText(block.command);
+      const cmdLines = safeCommand.length > 0 ? safeCommand.split('\n') : [''];
       cmdLines.forEach((cmdLine, idx) => {
         const prefix = idx === 0 ? s.accent('$') : s.dim('·');
-        lines.push(`${prefix} ${s.strong(replaceTabs(cmdLine))}`);
+        lines.push(`${prefix} ${s.strong(cmdLine)}`);
       });
       if (block.description !== undefined && block.description.length > 0) {
-        lines.push(`  ${s.dim(replaceTabs(block.description))}`);
+        lines.push(`  ${s.dim(sanitizeTerminalLine(block.description))}`);
       }
       return lines;
     }
     case 'file_op': {
-      const op = s.accent(block.operation.padEnd(5));
-      const lines = [`${op} ${s.strong(aliasHome(replaceTabs(block.path)))}`];
+      const op = s.accent(sanitizeTerminalLine(block.operation).padEnd(5));
+      const lines = [`${op} ${s.strong(sanitizeTerminalLine(aliasHome(block.path)))}`];
       if (block.detail !== undefined && block.detail.length > 0) {
-        lines.push(s.dim(block.detail));
+        lines.push(s.dim(sanitizeTerminalLine(block.detail)));
       }
       return lines;
     }
     case 'url_fetch': {
-      const method = s.accent((block.method ?? 'GET').toUpperCase().padEnd(5));
-      return [`${method} ${s.strong(block.url)}`];
+      const method = s.accent(sanitizeTerminalLine(block.method ?? 'GET').toUpperCase().padEnd(5));
+      return [`${method} ${s.strong(sanitizeTerminalLine(block.url))}`];
     }
     case 'search': {
-      const lines = [`${s.accent('search')} ${s.strong(block.query)}`];
+      const lines = [`${s.accent('search')} ${s.strong(sanitizeTerminalLine(block.query))}`];
       if (block.scope !== undefined && block.scope.length > 0) {
-        lines.push(s.dim(`scope: ${block.scope}`));
+        lines.push(s.dim(`scope: ${sanitizeTerminalLine(block.scope)}`));
       }
       return lines;
     }
     case 'invocation': {
-      const lines = [`${s.accent(block.kind.padEnd(5))} ${s.strong(block.name)}`];
+      const lines = [
+        `${s.accent(sanitizeTerminalLine(block.kind).padEnd(5))} ${s.strong(sanitizeTerminalLine(block.name))}`,
+      ];
       if (block.description !== undefined && block.description.length > 0) {
-        lines.push(s.dim(truncateOneLine(block.description, 200)));
+        lines.push(s.dim(truncateOneLine(sanitizeTerminalText(block.description), 200)));
       }
       return lines;
     }
-    case 'brief':
-      return block.text
-        ? block.text.split('\n').map((line) => (line.length > 0 ? s.strong(line) : ''))
+    case 'brief': {
+      const safeBrief = sanitizeTerminalText(block.text);
+      return safeBrief
+        ? safeBrief.split('\n').map((line) => (line.length > 0 ? s.strong(line) : ''))
         : [];
+    }
     case 'background_task':
       return [
-        s.strong(`${block.status} ${block.kind} task ${block.task_id}: ${block.description}`),
+        s.strong(
+          sanitizeTerminalLine(
+            `${block.status} ${block.kind} task ${block.task_id}: ${block.description}`,
+          ),
+        ),
       ];
     case 'todo':
-      return block.items.map((item) => s.strong(`- [${item.status}] ${item.title}`));
+      return block.items.map((item) =>
+        s.strong(sanitizeTerminalLine(`- [${item.status}] ${item.title}`)),
+      );
     default:
       return [];
   }
@@ -178,7 +189,7 @@ function headerFor(toolName: string): string {
     case 'ExitPlanMode':
       return '是否按此计划构建？';
     default:
-      return `是否批准 ${toolName}？`;
+      return `是否批准 ${sanitizeTerminalLine(toolName)}？`;
   }
 }
 
@@ -343,7 +354,7 @@ export class ApprovalPanelComponent extends Container implements Focusable {
       }
     } else if (data.description) {
       lines.push('');
-      for (const descLine of data.description.split('\n')) {
+      for (const descLine of sanitizeTerminalText(data.description).split('\n')) {
         lines.push(indent(dim(descLine)));
       }
     }
@@ -355,7 +366,7 @@ export class ApprovalPanelComponent extends Container implements Focusable {
       const isSelected = idx === this.selectedIndex;
       const num = idx + 1;
 
-      const labelWithNum = `${String(num)}. ${option.label}`;
+      const labelWithNum = `${String(num)}. ${sanitizeTerminalLine(option.label)}`;
       if (this.feedbackMode && option.requires_feedback === true && isSelected) {
         lines.push(indent(this.renderInlineFeedbackLine(width - 2, labelWithNum)));
       } else if (isSelected) {

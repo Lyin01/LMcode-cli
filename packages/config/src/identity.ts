@@ -40,6 +40,8 @@ export interface CreateLmcodeDeviceIdOptions {}
 /** @deprecated Use CreateLmcodeDeviceIdOptions. */
 export type CreateLMcodeDeviceIdOptions = CreateLmcodeDeviceIdOptions;
 
+const VALID_DEVICE_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
 export function createLmcodeDeviceId(
   homeDir: string,
   _options: CreateLmcodeDeviceIdOptions = {},
@@ -48,7 +50,7 @@ export function createLmcodeDeviceId(
   if (existsSync(deviceIdPath)) {
     try {
       const text = readFileSync(deviceIdPath, 'utf-8').trim();
-      if (text.length > 0) return text;
+      if (VALID_DEVICE_ID_RE.test(text)) return text;
     } catch {
       // Fall through to regenerate.
     }
@@ -74,7 +76,7 @@ export function createLmcodeDeviceHeaders(options: {
     'X-Msh-Device-Name': asciiHeader(hostname()),
     'X-Msh-Device-Model': asciiHeader(deviceModel()),
     'X-Msh-Os-Version': asciiHeader(release()),
-    'X-Msh-Device-Id': createLmcodeDeviceId(options.homeDir),
+    'X-Msh-Device-Id': asciiHeader(createLmcodeDeviceId(options.homeDir)),
   };
 }
 

@@ -130,11 +130,14 @@ export async function promptForInstallConfirmation(
 
   return new Promise<boolean>((resolve) => {
     let lineCount = 0;
+    let settled = false;
     const hadRawMode = 'isRaw' in input ? input.isRaw : false;
     const canSetRawMode = typeof input.setRawMode === 'function';
 
     const cleanup = (): void => {
       input.off('keypress', onKeypress);
+      input.off('end', onStreamClosed);
+      input.off('close', onStreamClosed);
       if (canSetRawMode) {
         input.setRawMode(hadRawMode);
       }
@@ -143,8 +146,14 @@ export async function promptForInstallConfirmation(
     };
 
     const finish = (choice: InstallPromptChoiceValue): void => {
+      if (settled) return;
+      settled = true;
       cleanup();
       resolve(choice === 'install');
+    };
+
+    const onStreamClosed = (): void => {
+      finish('skip');
     };
 
     const render = (): void => {
@@ -155,7 +164,8 @@ export async function promptForInstallConfirmation(
       );
     };
 
-    const onKeypress = (_input: string, key: { name?: string; ctrl?: boolean }): void => {
+    const onKeypress = (_input: string, key?: { name?: string; ctrl?: boolean }): void => {
+      if (!key) return;
       if (key.name === 'up') {
         selectedIndex = moveInstallPromptSelection(selectedIndex, 'up', choices.length);
         render();
@@ -182,6 +192,8 @@ export async function promptForInstallConfirmation(
     }
     input.resume();
     input.on('keypress', onKeypress);
+    input.once('end', onStreamClosed);
+    input.once('close', onStreamClosed);
     output.write(HIDE_CURSOR);
     render();
   });

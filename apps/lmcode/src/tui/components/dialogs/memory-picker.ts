@@ -56,36 +56,45 @@ function singleLine(text: string): string {
  * Returns an array of lines, each ≤ maxWidth columns.
  */
 function wrapText(text: string, maxWidth: number): string[] {
-  if (maxWidth <= 0) return [text];
-  const words = text.split(/(\s+)/);
+  const normalized = text.replaceAll('\r', '').replaceAll('\t', '  ');
+  const paragraphs = normalized.split('\n');
+  if (maxWidth <= 0) return paragraphs;
   const lines: string[] = [];
-  let current = '';
 
-  for (const word of words) {
-    if (word.length === 0) continue;
-    const candidate = current + word;
-    if (visibleWidth(candidate) <= maxWidth) {
-      current = candidate;
-    } else {
-      if (current.length > 0) lines.push(current.trimEnd());
-      // If a single word exceeds maxWidth, hard-break it
-      if (visibleWidth(word) > maxWidth) {
-        let chunk = '';
-        for (const ch of word) {
-          if (visibleWidth(chunk + ch) > maxWidth) {
-            if (chunk.length > 0) lines.push(chunk);
-            chunk = ch;
-          } else {
-            chunk += ch;
-          }
-        }
-        current = chunk;
+  for (const para of paragraphs) {
+    if (para.length === 0) {
+      lines.push('');
+      continue;
+    }
+    const words = para.split(/([ \t]+)/);
+    let current = '';
+
+    for (const word of words) {
+      if (word.length === 0) continue;
+      const candidate = current + word;
+      if (visibleWidth(candidate) <= maxWidth) {
+        current = candidate;
       } else {
-        current = word.trimStart();
+        if (current.length > 0) lines.push(current.trimEnd());
+        // If a single word exceeds maxWidth, hard-break it
+        if (visibleWidth(word) > maxWidth) {
+          let chunk = '';
+          for (const ch of word) {
+            if (visibleWidth(chunk + ch) > maxWidth) {
+              if (chunk.length > 0) lines.push(chunk);
+              chunk = ch;
+            } else {
+              chunk += ch;
+            }
+          }
+          current = chunk;
+        } else {
+          current = word.trimStart();
+        }
       }
     }
+    if (current.trim().length > 0) lines.push(current.trimEnd());
   }
-  if (current.trim().length > 0) lines.push(current.trimEnd());
   return lines.length > 0 ? lines : [''];
 }
 

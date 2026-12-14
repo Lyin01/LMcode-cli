@@ -56,9 +56,51 @@ pub struct GitChange {
 }
 
 /// A long-running shell session backing the terminal panel.
+///
+/// `stdin` is guarded by its own mutex so a stalled pipe write never blocks
+/// `terminal_stop` from acquiring the outer slot and killing the process tree.
 pub struct TerminalSession {
-    pub stdin: tokio::process::ChildStdin,
+    pub stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
     pub child: tokio::process::Child,
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        kill_process_tree_sync(self.child.id());
+    }
+}
+
+/// Best-effort synchronous process-tree termination shared by `terminal_stop` and `Drop`.
+pub fn kill_process_tree_sync(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        // The shell is spawned as its own process group leader (`process_group(0)`),
+        // so signaling `-pid` tears down the whole subtree cleanly.
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
 }
 
 /// One `git worktree list --porcelain` entry.
@@ -115,6 +157,7 @@ pub fn parse_worktree_list(output: &str) -> Vec<WorktreeInfo> {
 }
 
 /// Parse `git status --porcelain` output (v1, non-z form).
+#[allow(dead_code)]
 pub fn parse_git_status(output: &str) -> Vec<GitChange> {
     output
         .lines()
@@ -136,6 +179,34 @@ pub fn parse_git_status(output: &str) -> Vec<GitChange> {
             }
         })
         .collect()
+}
+
+/// Parse `git -c core.quotepath=false status --porcelain -z` output.
+///
+/// Handles CJK paths, spaces, quotes, and filenames containing `" -> "`
+/// without octal escaping or delimiter ambiguity.
+pub fn parse_git_status_z(output: &[u8]) -> Vec<GitChange> {
+    let mut changes = Vec::new();
+    let mut parts = output.split(|&byte| byte == 0);
+    while let Some(record) = parts.next() {
+        if record.len() < 4 || record[2] != b' ' {
+            continue;
+        }
+        let index_byte = record[0];
+        let worktree_byte = record[1];
+        let path = String::from_utf8_lossy(&record[3..]).into_owned();
+        // In `-z` porcelain v1, rename/copy records emit the destination path
+        // first and the source path as the next NUL-delimited field.
+        if matches!(index_byte, b'R' | b'C') || matches!(worktree_byte, b'R' | b'C') {
+            let _ = parts.next();
+        }
+        changes.push(GitChange {
+            path,
+            index: (index_byte as char).to_string(),
+            worktree: (worktree_byte as char).to_string(),
+        });
+    }
+    changes
 }
 
 /// Lightweight session list entry for the frontend sidebar.
@@ -473,6 +544,7 @@ pub async fn start_agent(
     if let Some(media) = ReadMediaFileTool::new(true, false) {
         tools.push(Arc::new(media));
     }
+    let shared_session_id = Arc::new(std::sync::RwLock::new(session_id.clone()));
     let mut memo_store_for_agent = None;
     if let Ok(memo_store) = MemoStore::open(&MemoStore::default_path()) {
         let memo_store = Arc::new(memo_store);
@@ -482,10 +554,10 @@ pub async fn start_agent(
             cwd.clone(),
             embedding_engine.clone(),
         )));
-        tools.push(Arc::new(MemoryWriteTool::new(
+        tools.push(Arc::new(MemoryWriteTool::with_shared_session(
             Arc::clone(&memo_store),
             cwd.clone(),
-            session_id.clone(),
+            Arc::clone(&shared_session_id),
             embedding_engine.clone(),
         )));
         tools.push(Arc::new(MemoryEditTool::new(Arc::clone(&memo_store))));
@@ -663,6 +735,7 @@ pub async fn start_agent(
 
     // Cron scheduler tick: deliver due fires every 30 seconds.
     let mut cron_tick = tokio::time::interval(std::time::Duration::from_secs(30));
+    cron_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let command = tokio::select! {
             command = commands.recv() => match command {
@@ -688,6 +761,9 @@ pub async fn start_agent(
             AgentCommand::Resume(id) => match session_store.load(&cwd, &id) {
                 Ok(session) => {
                     agent.attach_session(session);
+                    if let Ok(mut guard) = shared_session_id.write() {
+                        *guard = id.clone();
+                    }
                     *status.lock().await = Some(StatusPayload {
                         model: current_model.clone(),
                         session: id.clone(),
@@ -710,6 +786,9 @@ pub async fn start_agent(
                 Ok(session) => {
                     let id = session.id().to_string();
                     agent.attach_session(session);
+                    if let Ok(mut guard) = shared_session_id.write() {
+                        *guard = id.clone();
+                    }
                     *status.lock().await = Some(StatusPayload {
                         model: current_model.clone(),
                         session: id.clone(),
@@ -857,5 +936,18 @@ mod tests {
         assert_eq!(worktrees[1].branch, None);
 
         assert!(parse_worktree_list("").is_empty());
+    }
+
+    #[test]
+    fn parses_porcelain_z_with_cjk_spaces_and_arrows() {
+        let raw = b" M docs/\xe4\xb8\xad\xe6\x96\x87 file.md\0R  new -> name.rs\0old.rs\0?? literal -> arrow.txt\0";
+        let changes = parse_git_status_z(raw);
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0].path, "docs/中文 file.md");
+        assert_eq!(changes[0].worktree, "M");
+        assert_eq!(changes[1].path, "new -> name.rs");
+        assert_eq!(changes[1].index, "R");
+        assert_eq!(changes[2].path, "literal -> arrow.txt");
+        assert_eq!(changes[2].index, "?");
     }
 }

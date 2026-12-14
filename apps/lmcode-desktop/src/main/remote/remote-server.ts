@@ -9,6 +9,7 @@ import type {
   RemoteServerMessage,
   RemoteState,
 } from '../../shared/remote-types.js'
+import { approvalResponsePayloadSchema } from '../../shared/ipc-schemas.js'
 import { RemoteBridge, type RemoteConnection } from './remote-bridge.js'
 import { REMOTE_WEB_SECURITY_HEADERS, readRemoteWebAsset } from './remote-web.js'
 import type { InteractionHub } from './interaction-hub.js'
@@ -434,15 +435,24 @@ export class RemoteServer {
           })
         })
         break
-      case 'approval':
-        if (!this.options.hub.respondApproval(message.requestId, message.response)) {
+      case 'approval': {
+        const parsed = approvalResponsePayloadSchema.safeParse({
+          requestId: message.requestId,
+          response: message.response,
+        })
+        if (!parsed.success) {
+          socket.close(1007, 'invalid approval payload')
+          return
+        }
+        if (!this.options.hub.respondApproval(parsed.data.requestId, parsed.data.response)) {
           this.safeSend(socket, {
             type: 'settled',
             sessionId: '',
-            requestId: message.requestId,
+            requestId: parsed.data.requestId,
           })
         }
         break
+      }
       case 'question':
         // The validator does not enforce `result` presence; normalize a
         // missing value to `null` (dismissal) exactly like the IPC schema, so

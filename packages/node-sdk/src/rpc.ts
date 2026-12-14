@@ -158,6 +158,7 @@ type ResolvedCoreAPI = RPCMethods<CoreAPI>;
 export class SDKRpcClient {
   readonly core: LmcodeCore;
   interactiveAgentId = MAIN_AGENT_ID;
+  private readonly sessionInteractiveAgents = new Map<string, string>();
   private readonly ready: Promise<void>;
   private rpc: ResolvedCoreAPI | undefined;
   private readonly eventListeners = new Set<(event: Event) => void>();
@@ -223,7 +224,11 @@ export class SDKRpcClient {
 
   async closeSession(input: SessionIdRpcInput): Promise<void> {
     const rpc = await this.getRpc();
-    return rpc.closeSession({ sessionId: input.sessionId });
+    try {
+      return await rpc.closeSession({ sessionId: input.sessionId });
+    } finally {
+      this.sessionInteractiveAgents.delete(input.sessionId);
+    }
   }
 
   async deleteSession(input: SessionIdRpcInput): Promise<void> {
@@ -281,11 +286,19 @@ export class SDKRpcClient {
     return rpc.removeModel({ modelId });
   }
 
+  getSessionInteractiveAgentId(sessionId: string): string {
+    return this.sessionInteractiveAgents.get(sessionId) ?? this.interactiveAgentId;
+  }
+
+  setSessionInteractiveAgentId(sessionId: string, agentId: string): void {
+    this.sessionInteractiveAgents.set(sessionId, agentId);
+  }
+
   async prompt(input: SessionPromptRpcInput): Promise<void> {
     const rpc = await this.getRpc();
     return rpc.prompt({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
       input: input.input,
     });
   }
@@ -294,7 +307,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.steer({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
       input: input.input,
     });
   }
@@ -308,7 +321,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.cancel({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
     });
   }
 
@@ -316,7 +329,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.setModel({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
       model: input.model,
     });
   }
@@ -325,7 +338,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.setThinking({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
       level: input.level,
     });
   }
@@ -334,7 +347,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.setPermission({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
       mode: input.mode,
     });
   }
@@ -343,7 +356,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.setActiveTools({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
       names: [...input.names],
     });
   }
@@ -352,7 +365,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.createGoal({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
       objective: input.objective,
       completionCriterion: input.completionCriterion,
       replace: input.replace,
@@ -363,7 +376,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.updateGoalStatus({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
       status: input.status,
     });
   }
@@ -372,7 +385,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.cancelGoal({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
     });
   }
 
@@ -380,7 +393,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.getGoal({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
     });
   }
 
@@ -388,7 +401,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.setGoalBudget({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
       value: input.value,
       unit: input.unit,
     });
@@ -416,29 +429,31 @@ export class SDKRpcClient {
 
   async setPlanMode(input: SetSessionPlanModeRpcInput): Promise<void> {
     const rpc = await this.getRpc();
+    const agentId = this.getSessionInteractiveAgentId(input.sessionId);
     if (!input.enabled) {
       return rpc.cancelPlan({
         sessionId: input.sessionId,
-        agentId: this.interactiveAgentId,
+        agentId,
       });
     }
     return rpc.enterPlan({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId,
     });
   }
 
   async setWolfpackMode(input: SetSessionWolfPackModeRpcInput): Promise<void> {
     const rpc = await this.getRpc();
+    const agentId = this.getSessionInteractiveAgentId(input.sessionId);
     if (!input.enabled) {
       return rpc.exitWolfpack({
         sessionId: input.sessionId,
-        agentId: this.interactiveAgentId,
+        agentId,
       });
     }
     return rpc.enterWolfpack({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId,
     });
   }
 
@@ -446,7 +461,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.getPlan({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
     });
   }
 
@@ -454,7 +469,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     await rpc.clearPlan({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
     });
   }
 
@@ -462,7 +477,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.beginCompaction({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
       ...(input.instruction !== undefined ? { instruction: input.instruction } : {}),
     });
   }
@@ -471,7 +486,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.cancelCompaction({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
     });
   }
 
@@ -479,7 +494,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.getContext({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
     });
   }
 
@@ -487,7 +502,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.getUsage({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
     });
   }
 
@@ -495,7 +510,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.getStats({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
     });
   }
 
@@ -513,7 +528,7 @@ export class SDKRpcClient {
 
   async getStatus(input: SessionIdRpcInput): Promise<SessionStatus> {
     const rpc = await this.getRpc();
-    const agentId = this.interactiveAgentId;
+    const agentId = this.getSessionInteractiveAgentId(input.sessionId);
     const config = await rpc.getConfig({
       sessionId: input.sessionId,
       agentId,
@@ -562,7 +577,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.getBackground({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
       activeOnly: input.activeOnly,
       limit: input.limit,
     });
@@ -574,7 +589,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.getBackgroundOutput({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
       taskId: input.taskId,
       tail: input.tail,
     });
@@ -586,7 +601,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.getBackgroundOutputPath({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
       taskId: input.taskId,
     });
   }
@@ -597,7 +612,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.stopBackground({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
       taskId: input.taskId,
       reason: input.reason,
     });
@@ -700,7 +715,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.activateSkill({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
       name: input.name,
       args: input.args,
     });
@@ -710,7 +725,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     return rpc.undoHistory({
       sessionId: input.sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(input.sessionId),
       count: input.count,
     });
   }
@@ -762,6 +777,11 @@ export class SDKRpcClient {
     this.questionHandlers.delete(sessionId);
   }
 
+  clearSessionState(sessionId: string): void {
+    this.clearSessionHandlers(sessionId);
+    this.sessionInteractiveAgents.delete(sessionId);
+  }
+
   async extractMemoriesOnExit(
     input: SessionIdRpcInput,
     options?: RPCCallOptions,
@@ -770,7 +790,7 @@ export class SDKRpcClient {
     return rpc.extractMemoriesOnExit(
       {
         sessionId: input.sessionId,
-        agentId: this.interactiveAgentId,
+        agentId: this.getSessionInteractiveAgentId(input.sessionId),
       },
       options,
     );
@@ -780,7 +800,7 @@ export class SDKRpcClient {
     const rpc = await this.getRpc();
     const result = await rpc.sideQuestion({
       sessionId,
-      agentId: this.interactiveAgentId,
+      agentId: this.getSessionInteractiveAgentId(sessionId),
       question,
     });
     return result.answer;

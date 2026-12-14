@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import {
   activateSkillArgsSchema,
+  addMcpServerArgsSchema,
   createCronJobArgsSchema,
   createSessionArgsSchema,
   compactSessionArgsSchema,
@@ -175,5 +176,38 @@ describe('IPC argument schemas (wire boundary contract)', () => {
     expect(parseIpcArgs(openExternalArgsSchema, ['https://example.com'], 'lmcode:openExternal')).toEqual([
       'https://example.com',
     ])
+  })
+
+  it('strictly validates MCP server configs at the IPC boundary', () => {
+    expect(
+      parseIpcArgs(
+        addMcpServerArgsSchema,
+        ['session-1', 'fs', { command: 'npx', args: ['-y', '@modelcontextprotocol/server-fs'] }],
+        'lmcode:addMcpServer',
+      ),
+    ).toHaveLength(3)
+    expect(
+      parseIpcArgs(
+        addMcpServerArgsSchema,
+        ['session-1', 'remote', { url: 'https://mcp.example.com/sse' }],
+        'lmcode:addMcpServer',
+      ),
+    ).toHaveLength(3)
+
+    for (const invalidConfig of [
+      {},
+      { url: 'file:///etc/passwd' },
+      { command: 'node', url: 'https://mcp.example.com' },
+      { command: 'node\0evil' },
+      { command: 'node', unexpectedField: true },
+    ]) {
+      expect(() =>
+        parseIpcArgs(
+          addMcpServerArgsSchema,
+          ['session-1', 'bad', invalidConfig],
+          'lmcode:addMcpServer',
+        ),
+      ).toThrow(/Invalid IPC arguments/)
+    }
   })
 })

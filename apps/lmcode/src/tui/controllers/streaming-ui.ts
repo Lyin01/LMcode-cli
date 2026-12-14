@@ -41,6 +41,7 @@ export interface StreamingUIHost {
 
 export class StreamingUIController {
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
+  private queuedSendTimer: ReturnType<typeof setTimeout> | undefined;
   private lastFlushAt: number | undefined;
   private pendingAssistantFlush = false;
   private pendingThinkingFlush = false;
@@ -364,6 +365,7 @@ export class StreamingUIController {
       this.host.transcriptController.unmarkPending(this._activeThinkingComponent);
       this._activeThinkingComponent.dispose();
       this._activeThinkingComponent = undefined;
+      this._thinkingEntry = undefined;
     }
   }
 
@@ -373,6 +375,17 @@ export class StreamingUIController {
       if (hasDispose(component)) component.dispose();
     }
     this._pendingToolComponents.clear();
+    for (const component of this._pendingReadGroupComponents.values()) {
+      this.host.transcriptController.unmarkPending(component);
+      if (hasDispose(component)) component.dispose();
+    }
+    this._pendingReadGroupComponents.clear();
+    if (this._pendingAgentGroup?.group !== undefined) {
+      this.host.transcriptController.unmarkPending(this._pendingAgentGroup.group);
+    }
+    if (this._pendingReadGroup?.group !== undefined) {
+      this.host.transcriptController.unmarkPending(this._pendingReadGroup.group);
+    }
   }
 
   disposeActiveCompactionBlock(): void {
@@ -400,6 +413,12 @@ export class StreamingUIController {
     this.flushTimer = undefined;
   }
 
+  private clearQueuedSendTimer(): void {
+    if (this.queuedSendTimer === undefined) return;
+    clearTimeout(this.queuedSendTimer);
+    this.queuedSendTimer = undefined;
+  }
+
   private clearFlushTimerIfIdle(): void {
     if (this.hasPending()) return;
     this.clearFlushTimer();
@@ -407,6 +426,7 @@ export class StreamingUIController {
 
   discardPending(): void {
     this.clearFlushTimer();
+    this.clearQueuedSendTimer();
     this.pendingAssistantFlush = false;
     this.pendingThinkingFlush = false;
     this.pendingToolCallFlushIds.clear();
@@ -486,15 +506,28 @@ export class StreamingUIController {
     this.clearFlushTimerIfIdle();
     this._assistantDraft = '';
     if (this._streamingBlock !== null) {
-      const { component } = this._streamingBlock;
+      const { component, entry } = this._streamingBlock;
+      this.host.transcriptController.unregisterLiveComponent?.(component);
       this.host.transcriptController.unmarkPending(component);
       this.host.state.transcriptContainer.removeChild(component);
+      const entryIdx = this.host.state.transcriptEntries.indexOf(entry);
+      if (entryIdx >= 0) this.host.state.transcriptEntries.splice(entryIdx, 1);
       this._streamingBlock = null;
     }
     this._thinkingDraft = '';
     this.lastAssistantText = '';
     this.lastThinkingText = '';
-    this.disposeActiveThinkingComponent();
+    if (this._activeThinkingComponent !== undefined) {
+      const thinkingComponent = this._activeThinkingComponent;
+      const thinkingEntry = this._thinkingEntry;
+      this.host.transcriptController.unregisterLiveComponent?.(thinkingComponent);
+      this.host.state.transcriptContainer.removeChild(thinkingComponent);
+      if (thinkingEntry !== undefined) {
+        const entryIdx = this.host.state.transcriptEntries.indexOf(thinkingEntry);
+        if (entryIdx >= 0) this.host.state.transcriptEntries.splice(entryIdx, 1);
+      }
+      this.disposeActiveThinkingComponent();
+    }
   }
 
   resetToolUi(): void {
@@ -529,7 +562,9 @@ export class StreamingUIController {
     if (next !== undefined) {
       this.host.setAppState({ streamingPhase: 'idle' });
       this.host.resetLivePane();
-      setTimeout(() => {
+      this.clearQueuedSendTimer();
+      this.queuedSendTimer = setTimeout(() => {
+        this.queuedSendTimer = undefined;
         sendQueued(next);
       }, 0);
       return;
@@ -908,6 +943,11 @@ export class StreamingUIController {
 
     if (cur.group !== undefined) {
       cur.group.attach(toolCall.id, tc);
+      const entry = this.host.transcriptController.findEntryForComponent(tc);
+      if (entry !== undefined) {
+        this.host.transcriptController.addEntryForLiveComponent?.(cur.group, entry);
+        this.host.transcriptController.unregisterLiveComponent?.(tc);
+      }
       return true;
     }
 
@@ -920,6 +960,11 @@ export class StreamingUIController {
     }
     const group = this.upgradeSoloAgentToGroup(solo);
     group.attach(toolCall.id, tc);
+    const secondEntry = this.host.transcriptController.findEntryForComponent(tc);
+    if (secondEntry !== undefined) {
+      this.host.transcriptController.addEntryForLiveComponent?.(group, secondEntry);
+      this.host.transcriptController.unregisterLiveComponent?.(tc);
+    }
     this._pendingAgentGroup = { step, turnId, group };
     state.ui.requestRender();
     return true;
@@ -940,8 +985,9 @@ export class StreamingUIController {
     const entry = transcriptController.findEntryForComponent(solo);
     if (entry !== undefined) {
       transcriptController.registerLiveComponent(group, entry);
-      transcriptController.unmarkPending(solo);
+      transcriptController.unregisterLiveComponent?.(solo);
     }
+    transcriptController.markPending(group);
     return group;
   }
 
@@ -970,6 +1016,11 @@ export class StreamingUIController {
 
     if (cur.group !== undefined) {
       cur.group.attach(toolCall.id, tc);
+      const entry = this.host.transcriptController.findEntryForComponent(tc);
+      if (entry !== undefined) {
+        this.host.transcriptController.addEntryForLiveComponent?.(cur.group, entry);
+        this.host.transcriptController.unregisterLiveComponent?.(tc);
+      }
       return true;
     }
 
@@ -982,6 +1033,11 @@ export class StreamingUIController {
     }
     const group = this.upgradeSoloReadToGroup(solo);
     group.attach(toolCall.id, tc);
+    const secondEntry = this.host.transcriptController.findEntryForComponent(tc);
+    if (secondEntry !== undefined) {
+      this.host.transcriptController.addEntryForLiveComponent?.(group, secondEntry);
+      this.host.transcriptController.unregisterLiveComponent?.(tc);
+    }
     this._pendingReadGroup = { step, turnId, group };
     state.ui.requestRender();
     return true;
@@ -1002,8 +1058,9 @@ export class StreamingUIController {
     const entry = transcriptController.findEntryForComponent(solo);
     if (entry !== undefined) {
       transcriptController.registerLiveComponent(group, entry);
-      transcriptController.unmarkPending(solo);
+      transcriptController.unregisterLiveComponent?.(solo);
     }
+    transcriptController.markPending(group);
     return group;
   }
 }

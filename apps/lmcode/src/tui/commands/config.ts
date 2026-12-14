@@ -73,6 +73,11 @@ export async function handleYoloCommand(host: SlashCommandHost, args: string): P
   const subcmd = args.trim().toLowerCase();
   const currentMode = host.state.appState.permissionMode;
 
+  if (subcmd !== '' && subcmd !== 'on' && subcmd !== 'off') {
+    host.showError(`Unknown yes subcommand: ${subcmd} (expected on or off)`);
+    return;
+  }
+
   if (subcmd === 'on') {
     if (currentMode === 'yolo') {
       host.showNotice('YES 模式已开启');
@@ -116,6 +121,11 @@ export async function handleAutoCommand(host: SlashCommandHost, args: string): P
 
   const subcmd = args.trim().toLowerCase();
   const currentMode = host.state.appState.permissionMode;
+
+  if (subcmd !== '' && subcmd !== 'on' && subcmd !== 'off') {
+    host.showError(`Unknown auto subcommand: ${subcmd} (expected on or off)`);
+    return;
+  }
 
   if (subcmd === 'on') {
     if (currentMode === 'auto') {
@@ -321,18 +331,27 @@ async function performModelSwitch(host: SlashCommandHost, alias: string, thinkin
   const runtimeChanged = alias !== prevModel || thinkingLevel !== prevThinkingLevel;
 
   const session = host.session;
+  let modelSwitched = false;
   try {
     if (session === undefined && runtimeChanged) {
       await host.authFlow.activateModelAfterLogin(alias, thinkingLevel !== 'off');
     } else if (session !== undefined) {
       if (alias !== prevModel) {
         await session.setModel(alias);
+        modelSwitched = true;
       }
       if (thinkingLevel !== prevThinkingLevel) {
         await session.setThinking(thinkingLevel);
       }
     }
   } catch (error) {
+    if (modelSwitched && session !== undefined) {
+      try {
+        await session.setModel(prevModel);
+      } catch {
+        host.setAppState({ model: alias });
+      }
+    }
     const msg = formatErrorMessage(error);
     host.showError(`Failed to switch model: ${msg}`);
     return;
@@ -361,7 +380,15 @@ async function performModelSwitch(host: SlashCommandHost, alias: string, thinkin
 async function persistModelSelection(host: SlashCommandHost, alias: string, thinkingLevel: ThinkingLevel): Promise<boolean> {
   const config = await host.harness.getConfig({ reload: true });
   const backwardCompatBoolean = thinkingLevel !== 'off';
-  if (config.defaultModel === alias && config.defaultThinking === backwardCompatBoolean) {
+  const effortMatches =
+    thinkingLevel === 'off'
+      ? (config.thinking?.mode ?? (config.defaultThinking ? 'on' : 'off')) === 'off'
+      : config.thinking?.effort === thinkingLevel;
+  if (
+    config.defaultModel === alias &&
+    config.defaultThinking === backwardCompatBoolean &&
+    effortMatches
+  ) {
     return false;
   }
   await host.harness.setConfig({

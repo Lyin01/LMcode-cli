@@ -35,6 +35,13 @@ const activeModalStack: ActiveModalEntry[] = []
 
 function focusElement(element: Element | null | undefined): boolean {
   if (!element || typeof (element as HTMLElement).focus !== 'function') return false
+  if (
+    (element as { disabled?: boolean }).disabled === true ||
+    (typeof element.hasAttribute === 'function' && element.hasAttribute('disabled')) ||
+    (typeof element.getAttribute === 'function' && element.getAttribute('aria-hidden') === 'true')
+  ) {
+    return false
+  }
   try {
     ;(element as HTMLElement).focus({ preventScroll: true })
   } catch {
@@ -68,6 +75,8 @@ const DOCUMENT_POSITION_FOLLOWING = 4
  * inside a separate dialog/alertdialog portal. Uses duck typing so headless
  * unit tests without a global DOM `Element`/`Node` class work cleanly.
  */
+const HIGHER_LAYER_SELECTOR = '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]'
+
 function hasHigherLayerDialog(
   panel: HTMLElement,
   doc: Document,
@@ -78,7 +87,7 @@ function hasHigherLayerDialog(
     target !== undefined &&
     typeof (target as { closest?: unknown }).closest === 'function'
   ) {
-    const dialogAncestor = (target as Element).closest('[role="dialog"], [role="alertdialog"]')
+    const dialogAncestor = (target as Element).closest(HIGHER_LAYER_SELECTOR)
     if (
       dialogAncestor !== null &&
       !panel.contains(dialogAncestor) &&
@@ -88,7 +97,7 @@ function hasHigherLayerDialog(
     }
   }
   if (typeof doc.querySelectorAll !== 'function') return false
-  const dialogs = doc.querySelectorAll('[role="dialog"], [role="alertdialog"]')
+  const dialogs = doc.querySelectorAll(HIGHER_LAYER_SELECTOR)
   for (const dialog of dialogs) {
     if (
       dialog === panel ||

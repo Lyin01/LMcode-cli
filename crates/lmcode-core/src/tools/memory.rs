@@ -131,15 +131,38 @@ impl Tool for MemoryLookupTool {
 
         let store = Arc::clone(&self.store);
         tokio::task::spawn_blocking(move || -> Result<String, String> {
-            let memos = store.all().map_err(|error| error.to_string())?;
-            let total = memos.len();
-            let candidates: Vec<_> = if scope == "project" {
-                memos
-                    .into_iter()
-                    .filter(|memo| memo.project_dir == current_dir)
-                    .collect()
+            let total = store.count().map_err(|error| error.to_string())?;
+            let project_filter = if scope == "project" {
+                Some(current_dir.as_str())
             } else {
-                memos
+                None
+            };
+            // Use indexed FTS5 candidate retrieval when keyword-only; fall back
+            // to full scan when semantic vector search is active or FTS yields 0.
+            let candidates = if query_vector.is_none() {
+                let fts: Vec<_> = store
+                    .search_fts(&query, 200)
+                    .map_err(|error| error.to_string())?
+                    .into_iter()
+                    .filter(|m| project_filter.is_none_or(|dir| m.project_dir == dir))
+                    .collect();
+                if !fts.is_empty() {
+                    fts
+                } else {
+                    let all = store.all().map_err(|error| error.to_string())?;
+                    if let Some(dir) = project_filter {
+                        all.into_iter().filter(|m| m.project_dir == dir).collect()
+                    } else {
+                        all
+                    }
+                }
+            } else {
+                let all = store.all().map_err(|error| error.to_string())?;
+                if let Some(dir) = project_filter {
+                    all.into_iter().filter(|m| m.project_dir == dir).collect()
+                } else {
+                    all
+                }
             };
 
             let vector_scores: Option<HashMap<String, f32>> = match (&query_vector, &model) {
@@ -222,7 +245,7 @@ fn format_ranked(query: &str, ranked: &[ScoredMemo]) -> String {
 pub struct MemoryWriteTool {
     store: Arc<MemoStore>,
     cwd: PathBuf,
-    session_id: String,
+    session_id: Arc<std::sync::RwLock<String>>,
     engine: Option<Arc<dyn EmbeddingEngine>>,
 }
 
@@ -231,6 +254,22 @@ impl MemoryWriteTool {
         store: Arc<MemoStore>,
         cwd: PathBuf,
         session_id: String,
+        engine: Option<Arc<dyn EmbeddingEngine>>,
+    ) -> Self {
+        Self::with_shared_session(
+            store,
+            cwd,
+            Arc::new(std::sync::RwLock::new(session_id)),
+            engine,
+        )
+    }
+
+    /// Share a mutable session id slot so long-lived hosts (e.g. desktop) keep
+    /// newly written memos attributed to the active session after switching.
+    pub fn with_shared_session(
+        store: Arc<MemoStore>,
+        cwd: PathBuf,
+        session_id: Arc<std::sync::RwLock<String>>,
         engine: Option<Arc<dyn EmbeddingEngine>>,
     ) -> Self {
         Self {
@@ -333,11 +372,16 @@ impl Tool for MemoryWriteTool {
             normalize_tags(provided_tags, 5)
         };
 
+        let active_session_id = self
+            .session_id
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
         let mut memo = lmcode_memory::MemoryMemo::new(
             user_need,
             approach,
             outcome,
-            self.session_id.clone(),
+            active_session_id,
             normalized_dir(&self.cwd),
             kind,
             tags,

@@ -220,6 +220,7 @@ fn handle_sse_data(state: &mut StreamState, data: &str) {
             output_tokens: usage["candidatesTokenCount"].as_u64().unwrap_or(0),
             cache_read_tokens: usage["cachedContentTokenCount"].as_u64(),
             cache_creation_tokens: None,
+            input_excludes_cache: false,
         });
     }
 
@@ -275,6 +276,8 @@ fn handle_sse_data(state: &mut StreamState, data: &str) {
                         .push_back(Ok(StreamedMessagePart::Content(ContentPart::Think {
                             think: text.to_string(),
                             encrypted: signature,
+                            redacted: false,
+                            provider: Some("genai".to_string()),
                         })));
                 } else {
                     state
@@ -371,7 +374,15 @@ fn build_contents(history: &[Message]) -> Vec<Value> {
                 for part in &message.content {
                     match part {
                         ContentPart::Text { text } => parts.push(json!({ "text": text })),
-                        ContentPart::Think { think, encrypted } => {
+                        ContentPart::Think {
+                            think,
+                            encrypted,
+                            redacted,
+                            provider,
+                        } => {
+                            if *redacted || provider.as_deref().is_some_and(|p| p != "genai") {
+                                continue;
+                            }
                             let mut thought = json!({ "text": think, "thought": true });
                             if let Some(signature) = encrypted {
                                 thought["thoughtSignature"] = json!(signature);
@@ -409,16 +420,29 @@ fn build_contents(history: &[Message]) -> Vec<Value> {
                     .cloned()
                     .unwrap_or_else(|| "unknown".to_string());
                 let text = message.text();
-                push_content(
-                    &mut contents,
-                    "user",
-                    vec![json!({
-                        "functionResponse": {
-                            "name": name,
-                            "response": { "result": text },
+                let mut parts = vec![json!({
+                    "functionResponse": {
+                        "name": name,
+                        "response": { "result": text },
+                    }
+                })];
+                // Preserve multimodal tool outputs (e.g. ReadMediaFile images)
+                // as sibling media parts on the user turn so Gemini sees them.
+                for part in &message.content {
+                    match part {
+                        ContentPart::ImageUrl { image_url } => {
+                            parts.push(convert_media_url(&image_url.url, "image/jpeg"));
                         }
-                    })],
-                );
+                        ContentPart::VideoUrl { video_url } => {
+                            parts.push(convert_media_url(&video_url.url, "video/mp4"));
+                        }
+                        ContentPart::AudioUrl { audio_url } => {
+                            parts.push(convert_media_url(&audio_url.url, "audio/mpeg"));
+                        }
+                        _ => {}
+                    }
+                }
+                push_content(&mut contents, "user", parts);
             }
         }
     }

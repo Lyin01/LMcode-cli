@@ -77,25 +77,14 @@ impl Tool for ReadTool {
         let path = arguments["path"]
             .as_str()
             .ok_or("missing `path` argument")?;
-        if let Some(message) = crate::permission::sensitive_file_block(path) {
+        if let Some(message) = crate::permission::sensitive_file_block_in(path, cwd) {
             return Err(message);
         }
         let resolved = resolve_path(path, cwd);
-        let meta = tokio::fs::metadata(&resolved)
-            .await
-            .map_err(|error| format!("failed to read `{}`: {error}", resolved.display()))?;
-        if meta.len() > MAX_TEXT_READ_BYTES {
-            return Err(format!(
-                "file `{}` is too large to read into memory ({} bytes; max {} bytes). \
-                 Use Grep or Bash (e.g. head/tail/sed) to inspect slices.",
-                resolved.display(),
-                meta.len(),
-                MAX_TEXT_READ_BYTES
-            ));
-        }
-        let text = tokio::fs::read_to_string(&resolved)
-            .await
-            .map_err(|error| format!("failed to read `{}`: {error}", resolved.display()))?;
+        let bytes = super::read_regular_file_bounded(&resolved, MAX_TEXT_READ_BYTES).await?;
+        let text = String::from_utf8(bytes).map_err(|error| {
+            format!("failed to read `{}` as UTF-8: {error}", resolved.display())
+        })?;
 
         let offset = arguments["offset"].as_u64().unwrap_or(1).max(1) as usize;
         let limit = arguments["limit"]

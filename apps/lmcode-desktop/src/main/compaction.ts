@@ -33,6 +33,7 @@ export const COMPACTION_FAILURE_GRACE_MS = 250
 
 export interface CompactSessionWaitOptions {
   readonly timeoutMs?: number
+  readonly signal?: AbortSignal
 }
 
 /**
@@ -52,10 +53,14 @@ export async function compactSessionAndWait(
 ): Promise<CompactSessionOutcome> {
   const startedAt = Date.now()
   const elapsedMs = (): number => Math.max(0, Date.now() - startedAt)
+  if (options.signal?.aborted) {
+    return { outcome: 'cancelled', reason: '会话已关闭', elapsedMs: elapsedMs() }
+  }
   const watch = watchCompactionTerminal(
     session,
     options.timeoutMs ?? COMPACTION_WAIT_TIMEOUT_MS,
     elapsedMs,
+    options.signal,
   )
 
   try {
@@ -79,19 +84,25 @@ function watchCompactionTerminal(
   session: CompactionSessionLike,
   timeoutMs: number,
   elapsedMs: () => number,
+  signal?: AbortSignal,
 ): CompactionWatch {
   let settleOutcome: ((outcome: CompactSessionOutcome) => void) | undefined
   let unsubscribe: (() => void) | undefined
-  let graceTimer: ReturnType<typeof setTimeout> | undefined
-  let timeoutTimer: ReturnType<typeof setTimeout> | undefined
+  let graceTimer: NodeJS.Timeout | undefined
+  let timeoutTimer: NodeJS.Timeout | undefined
   let closed = false
   let settled = false
+
+  const onAbort = (): void => {
+    finish({ outcome: 'cancelled', reason: '会话已关闭', elapsedMs: elapsedMs() })
+  }
 
   const close = (): void => {
     if (closed) return
     closed = true
     if (graceTimer !== undefined) clearTimeout(graceTimer)
     if (timeoutTimer !== undefined) clearTimeout(timeoutTimer)
+    signal?.removeEventListener('abort', onAbort)
     unsubscribe?.()
   }
 
@@ -106,7 +117,16 @@ function watchCompactionTerminal(
     settleOutcome = resolve
   })
 
+  if (signal !== undefined) {
+    if (signal.aborted) {
+      onAbort()
+      return { outcome, dispose: close }
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  }
+
   unsubscribe = session.onEvent((event) => {
+    if (event.agentId !== undefined && event.agentId !== 'main') return
     switch (event.type) {
       case 'compaction.completed':
         finish({

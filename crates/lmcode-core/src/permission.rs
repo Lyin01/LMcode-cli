@@ -89,18 +89,127 @@ impl FileAccess {
     }
 }
 
+/// Strip Windows verbatim prefix (`\\?\` / `\\?\UNC\`).
+fn strip_windows_verbatim(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+/// Resolve symlinks and `..` components accurately even when the leaf or
+/// intermediate suffix does not yet exist on disk.
+///
+/// Walks component-by-component left-to-right so `<cwd>/sym_outside/nonexistent/../evil`
+/// resolves `sym_outside` first (never letting lexical `..` bypass a symlink),
+/// and follows dangling leaf symlinks via `read_link` so a dangling link to
+/// `.env` or `/etc/passwd` cannot escape sensitive-file or sandbox checks.
+pub fn canonicalize_for_containment(path: &str) -> String {
+    let candidate = std::path::Path::new(path);
+    if let Ok(canon) = std::fs::canonicalize(candidate) {
+        return strip_windows_verbatim(&canon.to_string_lossy());
+    }
+
+    let mut current = std::path::PathBuf::new();
+    let mut resolved_existing = false;
+    for component in candidate.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => {
+                current.push(prefix.as_os_str());
+            }
+            std::path::Component::RootDir => {
+                current.push(component.as_os_str());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if current.exists()
+                    && let Ok(canon) = std::fs::canonicalize(&current)
+                {
+                    current =
+                        std::path::PathBuf::from(strip_windows_verbatim(&canon.to_string_lossy()));
+                    resolved_existing = true;
+                }
+                if !current.pop() {
+                    current.push("..");
+                }
+            }
+            std::path::Component::Normal(part) => {
+                current.push(part);
+                if let Ok(canon) = std::fs::canonicalize(&current) {
+                    current =
+                        std::path::PathBuf::from(strip_windows_verbatim(&canon.to_string_lossy()));
+                    resolved_existing = true;
+                } else if let Ok(meta) = std::fs::symlink_metadata(&current)
+                    && meta.file_type().is_symlink()
+                    && let Ok(link_target) = std::fs::read_link(&current)
+                {
+                    // Dangling symlink: resolve its target relative to parent so
+                    // containment and sensitive-file checks inspect the real target.
+                    let target_path = if link_target.is_absolute() {
+                        link_target
+                    } else {
+                        current
+                            .parent()
+                            .map(|p| p.join(&link_target))
+                            .unwrap_or(link_target)
+                    };
+                    current = std::path::PathBuf::from(canonicalize_for_containment(
+                        &target_path.to_string_lossy(),
+                    ));
+                    resolved_existing = true;
+                }
+            }
+        }
+    }
+
+    if resolved_existing || !current.as_os_str().is_empty() {
+        strip_windows_verbatim(&current.to_string_lossy())
+    } else {
+        path.to_string()
+    }
+}
+
 /// Tool-layer rejection message. `None` when the path is not a sensitive file.
 ///
 /// Matches `resolvePathAccess` in `tools/policies/path-access.ts`: there is
-/// no approval channel for these paths, including yolo.
+/// no approval channel for these paths, including yolo. Checks both the raw
+/// path and its symlink/canonical target so symlinks to `.env` / SSH keys
+/// cannot bypass secret protection.
 pub fn sensitive_file_block(path: &str) -> Option<String> {
-    if !is_sensitive_file(path) {
+    let canonical = canonicalize_for_containment(path);
+    if !is_sensitive_file(path) && !is_sensitive_file(&canonical) {
         return None;
     }
     Some(format!(
         "\"{path}\" matches a sensitive-file pattern (env / credential / SSH key). \
          Access is blocked to protect secrets."
     ))
+}
+
+/// Resolve `path` against `cwd` before applying sensitive-file protection so
+/// relative paths or symlinks inside a different working directory cannot
+/// bypass secret blocking.
+pub fn sensitive_file_block_in(path: &str, cwd: &std::path::Path) -> Option<String> {
+    if let Some(blocked) = sensitive_file_block(path) {
+        return Some(blocked);
+    }
+    let resolved = if std::path::Path::new(path).is_absolute() {
+        std::path::PathBuf::from(path)
+    } else {
+        cwd.join(path)
+    };
+    let resolved_str = resolved.to_string_lossy();
+    let canonical = canonicalize_for_containment(&resolved_str);
+    if is_sensitive_file(&resolved_str) || is_sensitive_file(&canonical) {
+        return Some(format!(
+            "\"{path}\" matches a sensitive-file pattern (env / credential / SSH key). \
+             Access is blocked to protect secrets."
+        ));
+    }
+    None
 }
 
 /// `tools/policies/sensitive.ts` — narrower than [`is_sensitive_path`].
@@ -294,5 +403,16 @@ mod tests {
         assert!(!approvals.is_approved("Read", "{\"command\":\"ls\"}"));
         approvals.clear();
         assert!(!approvals.is_approved("Bash", "{\"command\":\"ls\"}"));
+    }
+
+    #[test]
+    fn sensitive_file_block_in_resolves_relative_paths_against_explicit_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
+        assert!(sensitive_file_block_in(".env", dir.path()).is_some());
+        assert!(sensitive_file_block_in("../.env", &nested).is_some());
+        assert!(sensitive_file_block_in("src/main.rs", dir.path()).is_none());
     }
 }

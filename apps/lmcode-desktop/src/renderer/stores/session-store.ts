@@ -32,6 +32,7 @@ import { useTaskStore } from '@/stores/task-store'
 import { useSubagentStore } from '@/stores/subagent-store'
 import { useGoalStore } from '@/stores/goal-store'
 import { useArtifactsStore } from '@/stores/artifacts-store'
+import { useInboxStore } from '@/stores/inbox-store'
 import type {
   Event,
   TurnEndedEvent,
@@ -130,11 +131,14 @@ const EMPTY_BACKGROUND_SLICE: BackgroundSessionSlice = {
   unread: false,
 }
 
+const MAX_UNREAD_BACKGROUND_TRANSCRIPTS = 8
+
 /**
- * Bound in-memory background transcripts: keep all actively streaming or unread
- * slices, and evict the oldest idle slices beyond `MAX_IDLE_BACKGROUND_SESSIONS`.
- * Clears `hydratedSessions[id]` for evicted entries so revisiting them reloads
- * cleanly from disk.
+ * Bound in-memory background transcripts: keep all actively streaming slices,
+ * evict the oldest idle slices beyond `MAX_IDLE_BACKGROUND_SESSIONS`, and trim
+ * messages from excess non-streaming unread slices beyond
+ * `MAX_UNREAD_BACKGROUND_TRANSCRIPTS` (preserving the `unread` indicator while
+ * clearing `hydratedSessions[id]` so revisiting reloads cleanly from disk).
  */
 function evictIdleBackgroundSlices(
   bg: Record<string, BackgroundSessionSlice>,
@@ -144,22 +148,42 @@ function evictIdleBackgroundSlices(
   readonly hydratedSessions: Record<string, boolean>
 } {
   const idleEntries: Array<[string, number]> = []
+  const unreadEntries: Array<[string, number]> = []
   for (const [id, slice] of Object.entries(bg)) {
-    if (!slice.isStreaming && !slice.unread) {
+    if (slice.isStreaming) continue
+    if (!slice.unread) {
       idleEntries.push([id, slice.parkedAt ?? 0])
+    } else if (slice.messages.length > 0) {
+      unreadEntries.push([id, slice.parkedAt ?? 0])
     }
   }
-  if (idleEntries.length <= MAX_IDLE_BACKGROUND_SESSIONS) {
+  const needIdleEvict = idleEntries.length > MAX_IDLE_BACKGROUND_SESSIONS
+  const needUnreadTrim = unreadEntries.length > MAX_UNREAD_BACKGROUND_TRANSCRIPTS
+  if (!needIdleEvict && !needUnreadTrim) {
     return { bg, hydratedSessions }
   }
-  idleEntries.sort((a, b) => a[1] - b[1])
-  const removeCount = idleEntries.length - MAX_IDLE_BACKGROUND_SESSIONS
   const nextBg = { ...bg }
   const nextHydrated = { ...hydratedSessions }
-  for (let i = 0; i < removeCount; i += 1) {
-    const id = idleEntries[i]![0]
-    delete nextBg[id]
-    delete nextHydrated[id]
+  if (needIdleEvict) {
+    idleEntries.sort((a, b) => a[1] - b[1])
+    const removeCount = idleEntries.length - MAX_IDLE_BACKGROUND_SESSIONS
+    for (let i = 0; i < removeCount; i += 1) {
+      const id = idleEntries[i]![0]
+      delete nextBg[id]
+      delete nextHydrated[id]
+    }
+  }
+  if (needUnreadTrim) {
+    unreadEntries.sort((a, b) => a[1] - b[1])
+    const trimCount = unreadEntries.length - MAX_UNREAD_BACKGROUND_TRANSCRIPTS
+    for (let i = 0; i < trimCount; i += 1) {
+      const id = unreadEntries[i]![0]
+      const slice = nextBg[id]
+      if (slice !== undefined) {
+        nextBg[id] = { ...slice, messages: [] }
+      }
+      delete nextHydrated[id]
+    }
   }
   return { bg: nextBg, hydratedSessions: nextHydrated }
 }
@@ -844,7 +868,7 @@ export interface SessionStore {
   updateLastAssistantMessage: (updates: Partial<Message>) => void
   appendToLastMessage: (text: string) => void
   setSessionStreaming: (sessionId: string, val: boolean) => void
-  updateSessionStatus: (status: Partial<SessionInfo>) => void
+  updateSessionStatus: (status: Partial<SessionInfo>, targetSessionId?: string) => void
   handleEvent: (sessionId: string, event: Event) => void
   clearMessages: () => void
   /** True if the given session is streaming, whether it's in view or backgrounded. */
@@ -1052,6 +1076,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     useSubagentStore.getState().removeBySession(deletedId)
     useGoalStore.getState().removeBySession(deletedId)
     useArtifactsStore.getState().removeBySession(deletedId)
+    useInboxStore.getState().removeBySession(deletedId)
     forgetPendingArtifactReports(deletedId)
     clearComposerDraft(deletedId)
   },
@@ -1245,28 +1270,30 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       permission: state.permissionPreference,
     })
     set((current) => {
-      const bg = { ...current.bg }
+      const rawBg = { ...current.bg }
       if (current.currentSessionId && current.currentSessionId !== summary.id) {
-        bg[current.currentSessionId] = {
+        rawBg[current.currentSessionId] = {
           messages: current.messages,
           isStreaming: current.isStreaming,
           streamStatus: current.streamStatus,
           stepBaseline: current.stepBaseline ?? undefined,
           unread: false,
+          parkedAt: Date.now(),
         }
       }
-      delete bg[summary.id]
-      const hydratedSessions = { ...current.hydratedSessions }
+      delete rawBg[summary.id]
+      const rawHydrated = { ...current.hydratedSessions }
       if (hydrated) {
         // A freshly created session has no on-disk history to backfill;
         // marking it hydrated keeps the backfill from duplicating its
         // first turn once that turn is persisted.
-        hydratedSessions[summary.id] = true
+        rawHydrated[summary.id] = true
       } else {
         // Forked sessions (e.g. git worktree handoff) carry copied history on
         // disk and must trigger history hydration when activated.
-        delete hydratedSessions[summary.id]
+        delete rawHydrated[summary.id]
       }
+      const { bg, hydratedSessions } = evictIdleBackgroundSlices(rawBg, rawHydrated)
       return {
         bg,
         sessions: [
@@ -1366,13 +1393,17 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       }
     }),
 
-  updateSessionStatus: (status) =>
-    set((state) => ({
-      ...status,
-      sessions: state.sessions.map((s) =>
-        s.id === state.currentSessionId ? { ...s, ...status } : s,
-      ),
-    })),
+  updateSessionStatus: (status, targetSessionId) =>
+    set((state) => {
+      const resolvedId = targetSessionId ?? state.currentSessionId
+      const isCurrent = targetSessionId === undefined || targetSessionId === state.currentSessionId
+      return {
+        ...(isCurrent ? status : {}),
+        sessions: state.sessions.map((s) =>
+          s.id === resolvedId ? { ...s, ...status } : s,
+        ),
+      }
+    }),
 
   handleEvent: (sessionId, event) => {
     // Sub-agents emit into the same session stream under their own agentId
@@ -1504,12 +1535,15 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       if (next === prev) {
         return isTurnBoundary ? { sessions } : state
       }
+      const rawBg: Record<string, BackgroundSessionSlice> = {
+        ...state.bg,
+        [sessionId]: { ...next, unread: true, parkedAt: Date.now() },
+      }
+      const { bg, hydratedSessions } = evictIdleBackgroundSlices(rawBg, state.hydratedSessions)
       return {
         sessions,
-        bg: {
-          ...state.bg,
-          [sessionId]: { ...next, unread: true },
-        },
+        bg,
+        hydratedSessions,
       }
     })
   },

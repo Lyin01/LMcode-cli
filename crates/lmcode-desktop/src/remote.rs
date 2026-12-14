@@ -13,9 +13,8 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
 use serde::Deserialize;
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
-use tokio_stream::StreamExt;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::bridge::AgentCommand;
 
@@ -75,12 +74,15 @@ struct RemoteContext {
     events: broadcast::Sender<String>,
     status: Arc<Mutex<Option<crate::bridge::StatusPayload>>>,
     auth_limiter: std::sync::Mutex<AuthLimiter>,
+    shutdown: watch::Receiver<bool>,
 }
 
 /// A running remote service.
 pub struct RemoteService {
     pub state: RemoteState,
     shutdown: Option<oneshot::Sender<()>>,
+    shutdown_watch: watch::Sender<bool>,
+    server_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RemoteService {
@@ -92,6 +94,7 @@ impl RemoteService {
         status: Arc<Mutex<Option<crate::bridge::StatusPayload>>>,
     ) -> Result<Self, String> {
         let token = generate_token();
+        let (shutdown_watch_tx, shutdown_watch_rx) = watch::channel(false);
         let context = Arc::new(RemoteContext {
             token: token.clone(),
             commands,
@@ -99,6 +102,7 @@ impl RemoteService {
             events,
             status,
             auth_limiter: std::sync::Mutex::new(AuthLimiter::new()),
+            shutdown: shutdown_watch_rx,
         });
 
         let app = Router::new()
@@ -120,7 +124,7 @@ impl RemoteService {
         let serve = axum::serve(listener, app).with_graceful_shutdown(async {
             let _ = shutdown_rx.await;
         });
-        tokio::spawn(async move {
+        let server_task = tokio::spawn(async move {
             let _ = serve.await;
         });
 
@@ -133,13 +137,19 @@ impl RemoteService {
                 lan_urls,
             },
             shutdown: Some(shutdown_tx),
+            shutdown_watch: shutdown_watch_tx,
+            server_task: Some(server_task),
         })
     }
 
-    /// Stop the service.
+    /// Stop the service and immediately sever all active SSE streams.
     pub fn stop(&mut self) {
+        let _ = self.shutdown_watch.send(true);
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
+        }
+        if let Some(task) = self.server_task.take() {
+            task.abort();
         }
     }
 }
@@ -280,14 +290,34 @@ async fn api_events(
     if let Some(resp) = auth_rejection(check_auth(&context, query.token.as_deref())) {
         return resp;
     }
-    let receiver = context.events.subscribe();
-    let stream = BroadcastStream::new(receiver).filter_map(|message| match message {
-        Ok(data) => Some(Ok::<Event, std::convert::Infallible>(
-            Event::default().data(data),
-        )),
-        Err(_) => None,
+    if *context.shutdown.borrow() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "remote service stopped").into_response();
+    }
+    let mut receiver = context.events.subscribe();
+    let mut shutdown = context.shutdown.clone();
+    let (tx, rx) = mpsc::channel::<Result<Event, std::convert::Infallible>>(64);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                message = receiver.recv() => match message {
+                    Ok(data) => {
+                        if tx.send(Ok(Event::default().data(data))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
     });
-    Sse::new(stream).into_response()
+    Sse::new(ReceiverStream::new(rx)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -361,7 +391,9 @@ const REMOTE_PAGE: &str = r#"<!doctype html>
   .user { color: #7bd88f; }
   .assistant { color: #4cc2ff; }
   .notice { color: #9aa4b2; font-size: 12px; }
-  #approval { display: none; gap: 8px; padding: 10px 12px; border-top: 1px solid #232833; align-items: center; }
+  #approval { display: none; flex-direction: column; gap: 6px; padding: 10px 12px; border-top: 1px solid #232833; background: #111620; }
+  #approval-head { display: flex; gap: 8px; align-items: center; }
+  #approval-args { margin: 0; padding: 6px 8px; max-height: 120px; overflow: auto; border-radius: 6px; background: #0b0e13; color: #c7d0dd; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
   #approval button { padding: 8px 14px; border-radius: 8px; border: 1px solid #232833; background: #1a2233; color: #e6e9ef; }
   #bar { display: flex; gap: 8px; padding: 10px 12px; border-top: 1px solid #232833; }
   #input { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #232833; background: #0d1015; color: #e6e9ef; }
@@ -370,7 +402,7 @@ const REMOTE_PAGE: &str = r#"<!doctype html>
 </head>
 <body>
 <div id="log"></div>
-<div id="approval"><span id="approval-name" class="notice"></span><button id="approve">Approve</button><button id="deny">Deny</button></div>
+<div id="approval"><div id="approval-head"><span id="approval-name" class="notice"></span><button id="approve">Approve</button><button id="deny">Deny</button></div><pre id="approval-args"></pre></div>
 <div id="bar"><input id="input" placeholder="Message…" autocomplete="off" /><button id="send">Send</button></div>
 <script>
   const token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
@@ -402,6 +434,7 @@ const REMOTE_PAGE: &str = r#"<!doctype html>
         break;
       case "turnFinished":
         lastAssistant = null;
+        approvalBar.style.display = "none";
         break;
       case "notice":
         add("notice", payload.message);
@@ -414,6 +447,7 @@ const REMOTE_PAGE: &str = r#"<!doctype html>
         break;
       case "approvalRequest":
         document.getElementById("approval-name").textContent = "Approve " + payload.name + "?";
+        document.getElementById("approval-args").textContent = payload.arguments || "";
         approvalBar.style.display = "flex";
         break;
     }
@@ -468,6 +502,7 @@ mod tests {
 
     #[test]
     fn authorization_requires_an_exact_token() {
+        let (_tx, rx) = watch::channel(false);
         let context = RemoteContext {
             token: "abc123".to_string(),
             commands: mpsc::unbounded_channel().0,
@@ -475,6 +510,7 @@ mod tests {
             events: broadcast::channel(1).0,
             status: Arc::new(Mutex::new(None)),
             auth_limiter: std::sync::Mutex::new(AuthLimiter::new()),
+            shutdown: rx,
         };
         assert!(matches!(
             check_auth(&context, Some("abc123")),

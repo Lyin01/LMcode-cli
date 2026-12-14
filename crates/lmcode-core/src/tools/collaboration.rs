@@ -63,6 +63,14 @@ impl Tool for AgentTool {
         true
     }
 
+    fn unrestricted_for(&self, arguments: &Value) -> bool {
+        let profile = arguments["subagent_type"]
+            .as_str()
+            .map(SubagentProfile::from_name)
+            .unwrap_or(SubagentProfile::Coder);
+        !matches!(profile, SubagentProfile::Explore | SubagentProfile::Plan)
+    }
+
     async fn execute(&self, arguments: &Value, _cwd: &Path) -> Result<String, String> {
         let prompt = arguments["prompt"]
             .as_str()
@@ -126,6 +134,14 @@ impl Tool for WolfPackTool {
 
     fn unrestricted(&self) -> bool {
         true
+    }
+
+    fn unrestricted_for(&self, arguments: &Value) -> bool {
+        let profile = arguments["subagent_type"]
+            .as_str()
+            .map(SubagentProfile::from_name)
+            .unwrap_or(SubagentProfile::Coder);
+        !matches!(profile, SubagentProfile::Explore | SubagentProfile::Plan)
     }
 
     async fn execute(&self, arguments: &Value, _cwd: &Path) -> Result<String, String> {

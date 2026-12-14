@@ -180,7 +180,13 @@ pub fn run_channel_setup() -> i32 {
     }
     let config_content = generate_config(&cli_path, platform.r#type);
     if config_path.exists() {
-        let existing = std::fs::read_to_string(&config_path).unwrap_or_default();
+        let existing = match std::fs::read_to_string(&config_path) {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!("error: cannot read {}: {error}", config_path.display());
+                return 1;
+            }
+        };
         if existing.contains(&format!("type = \"{}\"", platform.r#type)) {
             println!("  ⚠ {} 已配置过，跳过写入", platform.name);
         } else {
@@ -282,6 +288,14 @@ fn generate_config(cli_path: &str, platform_type: &str) -> String {
     let work_dir = std::env::current_dir()
         .map(|path| path.display().to_string())
         .unwrap_or_default();
+    generate_config_with_workdir(cli_path, &work_dir, platform_type)
+}
+
+fn toml_basic_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn generate_config_with_workdir(cli_path: &str, work_dir: &str, platform_type: &str) -> String {
     [
         "# 全局：允许/禁止图片和文件回传到聊天（on = 开启，off = 关闭）",
         "attachment_send = \"on\"",
@@ -293,13 +307,30 @@ fn generate_config(cli_path: &str, platform_type: &str) -> String {
         "type = \"claudecode\"",
         "",
         "[projects.agent.options]",
-        &format!("cli_path = '{}'", cli_path),
-        &format!("work_dir = '{}'", work_dir),
+        &format!("cli_path = {}", toml_basic_string(cli_path)),
+        &format!("work_dir = {}", toml_basic_string(work_dir)),
         "mode = \"default\"",
         "",
         "[[projects.platforms]]",
-        &format!("type = \"{}\"", platform_type),
+        &format!("type = {}", toml_basic_string(platform_type)),
         "",
     ]
     .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_config_escapes_quotes_backslashes_and_newlines() {
+        let rendered = generate_config_with_workdir(
+            "C:\\Users\\O'Brien\\lm.exe stream-json",
+            "D:\\work\\dir\"with'\nnewline",
+            "feishu",
+        );
+        assert!(rendered.contains("cli_path = \"C:\\\\Users\\\\O'Brien\\\\lm.exe stream-json\""));
+        assert!(rendered.contains("work_dir = \"D:\\\\work\\\\dir\\\"with'\\nnewline\""));
+        assert!(rendered.contains("type = \"feishu\""));
+    }
 }

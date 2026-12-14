@@ -31,6 +31,8 @@ pub enum AgentEvent {
         arguments: String,
         respond: oneshot::Sender<bool>,
     },
+    /// A turn started (including background cron-triggered turns).
+    TurnStarted,
     TurnFinished {
         interrupted: bool,
         hit_step_limit: bool,
@@ -141,6 +143,7 @@ pub fn spawn_agent_worker(
         while let Some(command) = commands.recv().await {
             match command {
                 AgentCommand::Turn(input) => {
+                    let _ = events.send(AgentEvent::TurnStarted);
                     let result = agent.run_turn(&input, &mut bridge).await;
                     let (interrupted, hit_step_limit) = match &result {
                         Ok(outcome) => (outcome.interrupted, outcome.hit_step_limit),
@@ -311,6 +314,7 @@ pub fn spawn_agent_worker(
                         }
                         // The worker is serial, so it is idle here: start the
                         // turn so the fired prompt gets handled.
+                        let _ = events.send(AgentEvent::TurnStarted);
                         let result = agent
                             .run_turn("A scheduled task has fired — handle it.", &mut bridge)
                             .await;

@@ -111,7 +111,9 @@ pub fn build_exit_extraction_prompt(
     sample_text: &str,
     pending_tasks: Option<&[PendingTaskRef]>,
 ) -> String {
-    const HEAD: &str = r#"以下是会话 "__SESSION__"（共 __COUNT__ 条消息）的对话记录。请提取三类长期记忆：
+    let pending_section = render_pending_section(pending_tasks);
+    format!(
+        r#"以下是会话 "{session_id}"（共 {message_count} 条消息）的对话记录。请提取三类长期记忆：
 
 **一、已完成的任务闭环**（kind 省略或填 "task"）
 
@@ -121,14 +123,14 @@ pub fn build_exit_extraction_prompt(
 - 结果明确（成功、部分完成、失败）
 
 ```memory-memo
-{
+{{
   "userNeed": "<用户需求/目标，一句话概括>",
   "approach": "<执行方案，做了什么，2-4 句话>",
   "outcome": "<最终结果，如'完成'、'部分完成'、'失败：原因'>",
   "whatFailed": "<踩坑记录：试了但不行的路，无则填 'none'>",
   "whatWorked": "<成功经验：最终奏效的关键动作，无则填 'none'>",
   "tags": ["<标签1>", "<标签2>", "<标签3>"]
-}
+}}
 ```
 
 **二、用户偏好与习惯**（kind = "preference"）
@@ -136,7 +138,7 @@ pub fn build_exit_extraction_prompt(
 当用户明确表达或反复表现出**稳定的**偏好、习惯、工作方式时（例如：常用工具链、回答语言与风格、流程习惯、"以后都/每次都…"类要求），输出偏好记录：
 
 ```memory-memo
-{
+{{
   "kind": "preference",
   "userNeed": "<适用场景，一句话；跨项目通用则写'所有会话'>",
   "approach": "<偏好规则本身，一句话，写成可直接遵循的要求>",
@@ -144,7 +146,7 @@ pub fn build_exit_extraction_prompt(
   "whatFailed": "none",
   "whatWorked": "none",
   "tags": ["偏好", "<领域标签>"]
-}
+}}
 ```
 
 偏好判定要宁缺毋滥：
@@ -157,7 +159,7 @@ pub fn build_exit_extraction_prompt(
 仅当本次会话存在**明确未完成**的工作时输出：任务做到一半被打断、用户表示"下次继续 / 先到这里"、或已经开始但尚未收尾。任务已经完成并交付、用户表示满意、或只是日常问答时，不要输出。
 
 ```memory-memo
-{
+{{
   "kind": "pending",
   "userNeed": "<任务本身，一句话，如'修复 XXX 的启动崩溃'>",
   "approach": "<当前进度与下一步：做到哪了、卡在哪、下一步是什么，2-4 句话>",
@@ -165,14 +167,14 @@ pub fn build_exit_extraction_prompt(
   "whatFailed": "<已尝试但无效的路径，无则填 'none'>",
   "whatWorked": "<已验证有效的动作，无则填 'none'>",
   "tags": ["<标签1>", "<标签2>", "<标签3>"]
-}
+}}
 ```
 
 未完成判定要宁缺毋滥：
 - 只有任务明显还需要继续时才输出；话题自然结束、用户没有表达继续意愿时按完成处理
 - 同一任务只输出一条，不要拆成多条
 
-__PENDING__注意：
+{pending_section}注意：
 - tags 是 3-5 个语义标签，概括任务领域/技术栈/动作类型，例如 ["react", "auth", "部署"]
 - whatFailed 记录重要的错误尝试，帮助未来避免重蹈覆辙
 - whatWorked 记录最终成功的关键动作，帮助未来复用经验
@@ -182,19 +184,15 @@ __PENDING__注意：
 
 如果既没有已完成的任务闭环，也没有新的稳定偏好，也没有未完成事项，输出：
 ```memory-memo
-{"none": true}
+{{"none": true}}
 ```
 
 --- 对话记录（最近 30 条消息）---
 
-__SAMPLE__
+{sample_text}
 
---- 对话记录结束 ---"#;
-
-    HEAD.replace("__SESSION__", session_id)
-        .replace("__COUNT__", &message_count.to_string())
-        .replace("__PENDING__", &render_pending_section(pending_tasks))
-        .replace("__SAMPLE__", sample_text)
+--- 对话记录结束 ---"#
+    )
 }
 
 fn string_field(value: &Value, key: &str) -> Option<String> {
@@ -204,23 +202,40 @@ fn string_field(value: &Value, key: &str) -> Option<String> {
         .map(|text| text.trim().to_string())
 }
 
-/// Bodies of ```lang ... ``` fences. The header line may carry trailing text.
-/// A fence without a newline after the header, or without a closing fence, is dropped.
+/// Bodies of line-anchored ```lang ... ``` fences.
+///
+/// Anchoring open and close fences to full lines prevents inline triple-backtick
+/// tokens inside JSON string values from prematurely splitting a block.
 fn fenced_bodies<'a>(text: &'a str, lang: &str) -> Vec<&'a str> {
-    let needle = format!("```{lang}");
+    let open_prefix = format!("```{lang}");
     let mut bodies = Vec::new();
-    let mut rest = text;
-    while let Some(index) = rest.find(&needle) {
-        let after = &rest[index + needle.len()..];
-        let Some(newline) = after.find('\n') else {
-            break;
+    let bytes = text.as_bytes();
+    let mut offset = 0usize;
+    let mut body_start: Option<usize> = None;
+
+    while offset <= bytes.len() {
+        let rest = &text[offset..];
+        let (raw_line, next_offset) = match rest.find('\n') {
+            Some(nl) => (&rest[..nl], offset + nl + 1),
+            None => (rest, bytes.len() + 1),
         };
-        let tail = &after[newline + 1..];
-        let Some(close) = tail.find("```") else {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if let Some(start) = body_start {
+            if trimmed == "```" {
+                bodies.push(&text[start..offset]);
+                body_start = None;
+            }
+        } else if let Some(after_lang) = trimmed.strip_prefix(&open_prefix)
+            && (after_lang.is_empty() || after_lang.chars().next().is_some_and(char::is_whitespace))
+            && next_offset <= bytes.len()
+        {
+            body_start = Some(next_offset);
+        }
+        if next_offset > bytes.len() {
             break;
-        };
-        bodies.push(&tail[..close]);
-        rest = &tail[close + 3..];
+        }
+        offset = next_offset;
     }
     bodies
 }
@@ -551,5 +566,30 @@ Working on auth module
             EXIT_EXTRACTION_SYSTEM_PROMPT.contains("只输出指定的 JSON 格式，不要调用任何工具。")
         );
         assert!(EXIT_EXTRACTION_SYSTEM_PROMPT.contains("销账块"));
+    }
+
+    #[test]
+    fn exit_prompt_does_not_re_substitute_placeholders_and_fences_ignore_inline_backticks() {
+        let prompt = build_exit_extraction_prompt(
+            "sess-__SAMPLE__",
+            3,
+            "REAL_SAMPLE_CONTENT",
+            Some(&[PendingTaskRef {
+                id: "m1".to_string(),
+                user_need: "keep __SAMPLE__ literal".to_string(),
+            }]),
+        );
+        assert!(prompt.contains("sess-__SAMPLE__"), "{prompt}");
+        assert!(prompt.contains("keep __SAMPLE__ literal"), "{prompt}");
+        assert_eq!(prompt.matches("REAL_SAMPLE_CONTENT").count(), 1);
+
+        let with_inline_ticks = concat!(
+            "```memory-memo\n",
+            "{\"userNeed\":\"handle ``` fence inside json\",\"approach\":\"x\",\"outcome\":\"完成\"}\n",
+            "```"
+        );
+        let memos = parse_memory_memos(with_inline_ticks);
+        assert_eq!(memos.len(), 1);
+        assert_eq!(memos[0].user_need, "handle ``` fence inside json");
     }
 }

@@ -69,6 +69,7 @@ async fn run_loop(
     let mut terminal_events = crossterm::event::EventStream::new();
     // Cron scheduler tick: check for due fires every 30 seconds.
     let mut cron_tick = tokio::time::interval(std::time::Duration::from_secs(30));
+    cron_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         terminal.draw(|frame| render::render(frame, &app))?;
@@ -91,6 +92,10 @@ async fn run_loop(
             },
         }
     }
+    if let Some(approval) = app.pending_approval.take() {
+        let _ = approval.respond.send(false);
+    }
+    cancel.notify_waiters();
     drop(command_tx);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), worker).await;
     Ok(())
@@ -115,7 +120,23 @@ fn handle_terminal_event(
         return;
     }
 
-    // The approval prompt swallows every key until answered.
+    // Ctrl+C always interrupts or quits, even while an approval modal or popup is open.
+    if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
+        if let Some(approval) = app.pending_approval.take() {
+            let _ = approval.respond.send(false);
+        }
+        app.picker = None;
+        app.mcp_panel = false;
+        app.mention = None;
+        if app.status == Status::Generating {
+            cancel.notify_waiters();
+        } else {
+            app.should_quit = true;
+        }
+        return;
+    }
+
+    // The approval prompt swallows every remaining key until answered.
     if let Some(approval) = app.pending_approval.take() {
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -127,19 +148,6 @@ fn handle_terminal_event(
             _ => {
                 app.pending_approval = Some(approval);
             }
-        }
-        return;
-    }
-
-    // Ctrl+C always interrupts or quits, even with a popup open.
-    if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
-        app.picker = None;
-        app.mcp_panel = false;
-        app.mention = None;
-        if app.status == Status::Generating {
-            cancel.notify_waiters();
-        } else {
-            app.should_quit = true;
         }
         return;
     }

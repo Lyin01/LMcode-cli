@@ -19,6 +19,8 @@ use tokio::sync::{Mutex, Notify};
 const PASSIVE_REDIRECT_URI: &str = "http://127.0.0.1:3118/callback";
 const TOKENS_SUFFIX: &str = "-tokens.json";
 const CLIENT_SUFFIX: &str = "-client.json";
+const MAX_CALLBACK_HEADER_BYTES: usize = 16 * 1024;
+const MAX_CALLBACK_CONCURRENCY: usize = 16;
 
 /// Custom tool update the desktop renders as an OAuth authorization link.
 pub const AUTHORIZATION_URL_UPDATE: &str = "mcp.oauth.authorization_url";
@@ -115,22 +117,56 @@ impl JsonFileStore {
         Self { dir: dir.into() }
     }
 
+    fn resolve_single_file(&self, file: &str) -> Result<PathBuf, String> {
+        if file.is_empty() || file == "." || file == ".." || file.contains(['/', '\\', ':', '\0']) {
+            return Err(format!("Invalid store file name: \"{file}\""));
+        }
+        let mut components = Path::new(file).components();
+        match (components.next(), components.next()) {
+            (Some(std::path::Component::Normal(_)), None) => Ok(self.dir.join(file)),
+            _ => Err(format!("Invalid store file name: \"{file}\"")),
+        }
+    }
+
     pub fn read(&self, file: &str) -> Option<serde_json::Value> {
-        let text = std::fs::read_to_string(self.dir.join(file)).ok()?;
+        let path = self.resolve_single_file(file).ok()?;
+        let text = std::fs::read_to_string(path).ok()?;
         serde_json::from_str(&text).ok()
     }
 
     pub fn write(&self, file: &str, data: &serde_json::Value) -> Result<(), String> {
+        use std::io::Write;
+
+        let target = self.resolve_single_file(file)?;
         std::fs::create_dir_all(&self.dir).map_err(|error| error.to_string())?;
         restrict_dir(&self.dir);
-        let target = self.dir.join(file);
-        let tmp_name = format!("{}.tmp.{}.{}", file, std::process::id(), random_hex(4));
+        let tmp_name = format!("{}.tmp.{}.{}", file, std::process::id(), random_hex(8));
         let tmp = self.dir.join(tmp_name);
         let body = format!(
             "{}\n",
             serde_json::to_string_pretty(data).map_err(|error| error.to_string())?
         );
-        std::fs::write(&tmp, body).map_err(|error| error.to_string())?;
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut tmp_file = opts.open(&tmp).map_err(|error| error.to_string())?;
+        let write_result = (|| -> Result<(), String> {
+            tmp_file
+                .write_all(body.as_bytes())
+                .map_err(|error| error.to_string())?;
+            tmp_file.sync_all().map_err(|error| error.to_string())?;
+            Ok(())
+        })();
+        drop(tmp_file);
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
         restrict_file(&tmp);
         if let Err(error) = replace_file(&tmp, &target) {
             let _ = std::fs::remove_file(&tmp);
@@ -141,7 +177,8 @@ impl JsonFileStore {
     }
 
     pub fn remove(&self, file: &str) -> Result<(), String> {
-        match std::fs::remove_file(self.dir.join(file)) {
+        let target = self.resolve_single_file(file)?;
+        match std::fs::remove_file(target) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.to_string()),
@@ -150,9 +187,9 @@ impl JsonFileStore {
 }
 
 fn replace_file(tmp: &Path, target: &Path) -> Result<(), String> {
-    if cfg!(windows) && target.exists() {
-        std::fs::remove_file(target).map_err(|error| error.to_string())?;
-    }
+    // Rust std's `fs::rename` calls `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`
+    // on Windows and `rename(2)` on Unix, replacing an existing file atomically
+    // without a pre-delete crash window that could destroy stored credentials.
     std::fs::rename(tmp, target).map_err(|error| error.to_string())
 }
 
@@ -346,6 +383,7 @@ pub struct CallbackResult {
 struct SharedCallback {
     outcome: Mutex<Option<Result<CallbackResult, String>>>,
     notify: Notify,
+    done: Notify,
 }
 
 /// One-shot `http://127.0.0.1:<port>/callback` listener.
@@ -388,6 +426,15 @@ impl Drop for CallbackServer {
 }
 
 pub async fn start_callback_server() -> Result<CallbackServer, String> {
+    start_callback_server_with_state(None).await
+}
+
+/// Start a one-shot callback server that optionally enforces a CSRF `state`
+/// token in constant time before latching the callback slot. Mismatched probes
+/// receive HTTP 400 without consuming the one-shot slot.
+pub async fn start_callback_server_with_state(
+    expected_state: Option<String>,
+) -> Result<CallbackServer, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|error| error.to_string())?;
@@ -398,25 +445,33 @@ pub async fn start_callback_server() -> Result<CallbackServer, String> {
     let shared = Arc::new(SharedCallback {
         outcome: Mutex::new(None),
         notify: Notify::new(),
+        done: Notify::new(),
     });
+    let expected = Arc::new(expected_state);
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CALLBACK_CONCURRENCY));
     let task_shared = Arc::clone(&shared);
     let task = tokio::spawn(async move {
         loop {
-            let accepted = listener.accept().await;
+            let accepted = tokio::select! {
+                _ = task_shared.done.notified() => break,
+                res = listener.accept() => res,
+            };
             let Ok((mut socket, _)) = accepted else {
                 break;
             };
+            let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                drop(socket);
+                continue;
+            };
             let shared = Arc::clone(&task_shared);
+            let expected = Arc::clone(&expected);
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 4096];
-                let Ok(Ok(n)) =
-                    tokio::time::timeout(std::time::Duration::from_secs(2), socket.read(&mut buf))
-                        .await
+                let _permit = permit;
+                let Ok(request) = read_http_head(&mut socket, MAX_CALLBACK_HEADER_BYTES).await
                 else {
                     return;
                 };
-                let request = String::from_utf8_lossy(&buf[..n]);
-                let (status, body, outcome) = handle_callback(&request);
+                let (status, body, outcome) = handle_callback(&request, expected.as_deref());
                 let reason = match status {
                     200 => "OK",
                     400 => "Bad Request",
@@ -434,6 +489,7 @@ pub async fn start_callback_server() -> Result<CallbackServer, String> {
                         *slot = Some(outcome);
                         drop(slot);
                         shared.notify.notify_one();
+                        shared.done.notify_one();
                     }
                 }
             });
@@ -446,7 +502,53 @@ pub async fn start_callback_server() -> Result<CallbackServer, String> {
     })
 }
 
-fn handle_callback(request: &str) -> (u16, String, Option<Result<CallbackResult, String>>) {
+async fn read_http_head(
+    socket: &mut tokio::net::TcpStream,
+    max_bytes: usize,
+) -> Result<String, ()> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let to_read = remaining.min(chunk.len());
+        let read_res = tokio::time::timeout_at(deadline, socket.read(&mut chunk[..to_read])).await;
+        match read_res {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n")
+                {
+                    break;
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+    if buf.is_empty() {
+        return Err(());
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn handle_callback(
+    request: &str,
+    expected_state: Option<&str>,
+) -> (u16, String, Option<Result<CallbackResult, String>>) {
     let line = request.lines().next().unwrap_or("");
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -462,6 +564,13 @@ fn handle_callback(request: &str) -> (u16, String, Option<Result<CallbackResult,
         return (404, String::new(), None);
     }
     let params = parse_query(query);
+    if let Some(expected) = expected_state {
+        let provided = params.get("state").map(String::as_str).unwrap_or("");
+        if !constant_time_eq(expected.as_bytes(), provided.as_bytes()) {
+            // Reject CSRF/forged probe without consuming the one-shot callback slot.
+            return (400, ERROR_HTML.to_string(), None);
+        }
+    }
     if let Some(error) = params.get("error") {
         let description = params.get("error_description").cloned().unwrap_or_default();
         let message = if description.is_empty() {
@@ -949,5 +1058,48 @@ mod tests {
         .await;
         assert!(reconnect_failed.is_error);
         assert!(reconnect_failed.output.contains("reconnect failed"));
+    }
+
+    #[test]
+    fn json_file_store_rejects_path_traversal_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonFileStore::new(dir.path().to_path_buf());
+        for bad in [
+            "../escape.json",
+            "nested/file.json",
+            r"nested\file.json",
+            "",
+        ] {
+            assert!(store.write(bad, &serde_json::json!({})).is_err(), "{bad}");
+            assert!(store.read(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn callback_server_rejects_mismatched_state_without_consuming_slot() {
+        let server = start_callback_server_with_state(Some("expected-csrf-state".to_string()))
+            .await
+            .unwrap();
+        let base = server.redirect_uri().to_string();
+        let client = reqwest::Client::new();
+
+        let bad_resp = client
+            .get(format!("{base}?code=attacker&state=wrong-state"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status().as_u16(), 400);
+
+        let ok_resp = client
+            .get(format!("{base}?code=real-code&state=expected-csrf-state"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status().as_u16(), 200);
+
+        let result = server.wait_for_code(2_000).await.unwrap();
+        assert_eq!(result.code, "real-code");
+        assert_eq!(result.state.as_deref(), Some("expected-csrf-state"));
+        server.close().await;
     }
 }

@@ -394,10 +394,6 @@ async fn main() -> anyhow::Result<()> {
 
     let cwd = std::env::current_dir()?;
     let mut ui = TerminalUi::new();
-    ui.set_auto_approve(cli.yolo_requested());
-    if cli.auto {
-        ui.set_auto_mode(true);
-    }
 
     // Session first: the memory tools need the session id.
     let session_store = SessionStore::new();
@@ -684,7 +680,11 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             OutputFormat::StreamJson => {
-                let mut stream_ui = stream_json::StreamJsonUi::new(agent.session_id());
+                let allow_headless_approve = cli.yolo_requested()
+                    || (!cli.auto
+                        && matches!(config.default_permission_mode, Some(PermissionMode::Yolo)));
+                let mut stream_ui = stream_json::StreamJsonUi::new(agent.session_id())
+                    .with_headless_approval(allow_headless_approve);
                 let outcome = agent.run_turn(&prompt, &mut stream_ui).await;
                 match outcome {
                     Ok(outcome) => {

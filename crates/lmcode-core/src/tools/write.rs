@@ -74,7 +74,7 @@ impl Tool for WriteTool {
                 "invalid `mode` {mode:?}: expected \"overwrite\" or \"append\""
             ));
         }
-        if let Some(message) = crate::permission::sensitive_file_block(path) {
+        if let Some(message) = crate::permission::sensitive_file_block_in(path, cwd) {
             return Err(message);
         }
         let resolved = resolve_path(path, cwd);
@@ -107,6 +107,19 @@ impl Tool for WriteTool {
         match mode {
             "append" => {
                 use tokio::io::AsyncWriteExt;
+                if let Ok(meta) = tokio::fs::symlink_metadata(&resolved).await {
+                    if meta.is_dir() {
+                        return Err(format!(
+                            "failed to open {}: path is a directory",
+                            resolved.display()
+                        ));
+                    }
+                    if meta.file_type().is_symlink()
+                        && let Some(message) = crate::permission::sensitive_file_block_in(path, cwd)
+                    {
+                        return Err(message);
+                    }
+                }
                 let mut file = tokio::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -116,12 +129,13 @@ impl Tool for WriteTool {
                 file.write_all(content.as_bytes())
                     .await
                     .map_err(|error| format!("failed to write {}: {error}", resolved.display()))?;
+                file.sync_data()
+                    .await
+                    .map_err(|error| format!("failed to sync {}: {error}", resolved.display()))?;
                 Ok(format!("Appended {bytes_written} bytes to {path}"))
             }
             _ => {
-                tokio::fs::write(&resolved, content)
-                    .await
-                    .map_err(|error| format!("failed to write {}: {error}", resolved.display()))?;
+                super::write_file_atomic(&resolved, content.as_bytes()).await?;
                 Ok(format!("Wrote {bytes_written} bytes to {path}"))
             }
         }

@@ -1055,6 +1055,9 @@ export class AnthropicChatProvider implements ChatProvider {
     const messages: MessageParam[] = [];
     for (const msg of normalizedHistory) {
       const converted = convertMessage(msg);
+      if (Array.isArray(converted.content) && converted.content.length === 0) {
+        continue;
+      }
       const last = messages.at(-1);
       if (
         last !== undefined &&

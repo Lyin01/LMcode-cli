@@ -34,33 +34,62 @@ async function findWorktreeByPath(
   return undefined
 }
 
+function parseWorktreeBlockLines(
+  lines: readonly string[],
+  index: number,
+  currentRoot: string,
+): GitWorktreeInfo | null {
+  const values = new Map<string, string>()
+  const flags = new Set<string>()
+  for (const line of lines) {
+    if (line.length === 0) continue
+    const separator = line.indexOf(' ')
+    if (separator < 0) {
+      flags.add(line)
+    } else {
+      values.set(line.slice(0, separator), line.slice(separator + 1))
+    }
+  }
+  const worktreePath = values.get('worktree')
+  if (!worktreePath) return null
+  const branchRef = values.get('branch')
+  return {
+    path: path.resolve(worktreePath),
+    head: values.get('HEAD') ?? '',
+    branch: branchRef?.replace(/^refs\/heads\//, ''),
+    detached: flags.has('detached'),
+    bare: flags.has('bare'),
+    locked: values.has('locked') || flags.has('locked'),
+    lockReason: values.get('locked'),
+    isMain: index === 0,
+    isCurrent: comparablePath(worktreePath) === comparablePath(currentRoot),
+  }
+}
+
 export function parseGitWorktrees(output: string, currentRoot: string): readonly GitWorktreeInfo[] {
-  const blocks = output.trim().split(/\r?\n\r?\n/).filter(Boolean)
-  return blocks.flatMap((block, index) => {
-    const values = new Map<string, string>()
-    const flags = new Set<string>()
-    for (const line of block.split(/\r?\n/)) {
-      const separator = line.indexOf(' ')
-      if (separator < 0) {
-        flags.add(line)
+  const blocks: string[][] = []
+  if (output.includes('\0')) {
+    let current: string[] = []
+    for (const entry of output.split('\0')) {
+      if (entry.length === 0) {
+        if (current.length > 0) {
+          blocks.push(current)
+          current = []
+        }
       } else {
-        values.set(line.slice(0, separator), line.slice(separator + 1))
+        current.push(entry)
       }
     }
-    const worktreePath = values.get('worktree')
-    if (!worktreePath) return []
-    const branchRef = values.get('branch')
-    return [{
-      path: path.resolve(worktreePath),
-      head: values.get('HEAD') ?? '',
-      branch: branchRef?.replace(/^refs\/heads\//, ''),
-      detached: flags.has('detached'),
-      bare: flags.has('bare'),
-      locked: values.has('locked') || flags.has('locked'),
-      lockReason: values.get('locked'),
-      isMain: index === 0,
-      isCurrent: comparablePath(worktreePath) === comparablePath(currentRoot),
-    }]
+    if (current.length > 0) blocks.push(current)
+  } else {
+    for (const block of output.trim().split(/\r?\n\r?\n/).filter(Boolean)) {
+      blocks.push(block.split(/\r?\n/))
+    }
+  }
+
+  return blocks.flatMap((lines, index) => {
+    const parsed = parseWorktreeBlockLines(lines, index, currentRoot)
+    return parsed === null ? [] : [parsed]
   })
 }
 
@@ -69,7 +98,7 @@ export async function listGitWorktrees(workDir: string): Promise<readonly GitWor
   if (!snapshot.isRepository || !snapshot.root) {
     throw new Error(snapshot.error || '当前项目不是 Git 仓库')
   }
-  const result = await runGitCommand(snapshot.root, ['worktree', 'list', '--porcelain'])
+  const result = await runGitCommand(snapshot.root, ['worktree', 'list', '--porcelain', '-z'])
   if (!result.ok) throw gitError(result.stderr, '无法读取 Git 工作树')
   return parseGitWorktrees(result.stdout, snapshot.root)
 }
@@ -91,9 +120,9 @@ export async function removeGitWorktree(
 ): Promise<void> {
   const snapshot = await inspectGitRepository(workDir).catch(() => undefined)
   const root = snapshot?.isRepository && snapshot.root ? snapshot.root : workDir
-  await runGitCommand(root, ['worktree', 'remove', '--force', worktreePath]).catch(() => undefined)
+  await runGitCommand(root, ['worktree', 'remove', '--force', '--', worktreePath]).catch(() => undefined)
   if (branchToDelete) {
-    await runGitCommand(root, ['branch', '-D', branchToDelete]).catch(() => undefined)
+    await runGitCommand(root, ['branch', '-D', '--', branchToDelete]).catch(() => undefined)
   }
 }
 
@@ -109,6 +138,9 @@ export async function createGitWorktreeWithMeta(
 ): Promise<CreatedGitWorktree> {
   const branch = branchName.trim()
   if (!branch) throw new Error('请输入工作树分支名称')
+  if (branch.startsWith('-') || branch.startsWith('refs/')) {
+    throw new Error('分支名称不符合 Git 规范')
+  }
 
   const snapshot = await inspectGitRepository(workDir)
   if (!snapshot.isRepository || !snapshot.root) {
@@ -116,6 +148,10 @@ export async function createGitWorktreeWithMeta(
   }
   const validBranch = await runGitCommand(snapshot.root, ['check-ref-format', '--branch', branch])
   if (!validBranch.ok) throw new Error('分支名称不符合 Git 规范')
+  const canonicalBranch = validBranch.stdout.trim() || branch
+  if (canonicalBranch.startsWith('-') || canonicalBranch.startsWith('refs/')) {
+    throw new Error('分支名称不符合 Git 规范')
+  }
 
   const commonDir = await runGitCommand(snapshot.root, [
     'rev-parse',
@@ -131,29 +167,38 @@ export async function createGitWorktreeWithMeta(
     .slice(0, 10)
   const baseDir = path.join(storageRoot, 'worktrees', `${repositoryName}-${repositoryKey}`)
   await fs.mkdir(baseDir, { recursive: true })
-  const reservation = await reserveWorktreePath(baseDir, branch)
+  const reservation = await reserveWorktreePath(baseDir, canonicalBranch)
   const targetPath = reservation.path
   try {
     const branchExists = await runGitCommand(snapshot.root, [
       'show-ref',
       '--verify',
       '--quiet',
-      `refs/heads/${branch}`,
+      `refs/heads/${canonicalBranch}`,
     ])
     const createdBranch = !branchExists.ok
     const args = branchExists.ok
-      ? ['worktree', 'add', targetPath, branch]
-      : ['worktree', 'add', '-b', branch, targetPath, 'HEAD']
+      ? ['worktree', 'add', '--', targetPath, canonicalBranch]
+      : ['worktree', 'add', '-b', canonicalBranch, '--', targetPath, 'HEAD']
     const result = await runGitCommand(snapshot.root, args)
     if (!result.ok) {
       await removeEmptyWorktreeDirectory(targetPath).catch(() => undefined)
       throw gitError(result.stderr, '无法创建 Git 工作树')
     }
 
-    const worktrees = await listGitWorktrees(targetPath)
-    const created = await findWorktreeByPath(worktrees, targetPath)
-    if (!created) throw new Error('Git 已创建工作树，但无法从列表中读取它')
-    return { worktree: created, createdBranch }
+    try {
+      const worktrees = await listGitWorktrees(targetPath)
+      const created = await findWorktreeByPath(worktrees, targetPath)
+      if (!created) throw new Error('Git 已创建工作树，但无法从列表中读取它')
+      return { worktree: created, createdBranch }
+    } catch (error) {
+      await removeGitWorktree(
+        snapshot.root,
+        targetPath,
+        createdBranch ? canonicalBranch : undefined,
+      ).catch(() => undefined)
+      throw error
+    }
   } finally {
     await reservation.release().catch(() => undefined)
   }

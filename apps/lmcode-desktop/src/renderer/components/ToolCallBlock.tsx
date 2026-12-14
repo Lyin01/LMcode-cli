@@ -12,7 +12,7 @@ import {
   toolFilePath,
 } from '@/lib/tool-summary'
 import { useFileContextMenu, openFileWithSystem, FileOutputCard } from '@/components/FileActionMenu'
-import { resolveOpenTarget } from '@/lib/open-target'
+import { isSafeInlineRasterImageUrl, resolveOpenTarget } from '@/lib/open-target'
 import {
   Loader2,
   CheckCircle2,
@@ -129,8 +129,12 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolCall, workDir }: 
   }, [expanded, toolCall.result])
 
   // Tool-result images (computer-use screenshots, read_media, …) render as
-  // real images beside the text instead of inside it.
-  const resultImages = toolCall.resultImages ?? []
+  // real images beside the text instead of inside it. Filter to inline raster
+  // data URLs as defense-in-depth against unsafe remote/file/SVG image URLs.
+  const resultImages = useMemo(
+    () => (toolCall.resultImages ?? []).filter(isSafeInlineRasterImageUrl),
+    [toolCall.resultImages],
+  )
 
   // Escape closes the enlarged preview while it is open.
   useEffect(() => {

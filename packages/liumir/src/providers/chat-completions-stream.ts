@@ -13,10 +13,14 @@ export interface ChatCompletionStreamToolCallDelta {
 
 export interface BufferedChatCompletionToolCall {
   id?: string;
+  /** Staged `id` from a split `{ index, id }` header arriving after an earlier call on the same index was already emitted. */
+  pendingNextId?: string;
   arguments: string;
   emitted: boolean;
   /** Active routed index for subsequent deltas (changes if a gateway reuses `index` for a new `id`). */
   activeStreamIndex?: number | string;
+  /** Mapping from tool-call `id` to its assigned stream index so interleaved continuation deltas never cross-contaminate. */
+  streamIndexById?: Map<string, number | string>;
   /** Counter for disambiguating gateways that reuse the same `index` across distinct parallel tool calls. */
   duplicateSeq?: number;
 }
@@ -42,14 +46,20 @@ export function convertChatCompletionStreamToolCall(
   const streamIndex = toolCall.index;
   const incomingId = nonEmptyId(toolCall.id);
 
-  // Record a split `{ index, id }` header even before `function` arrives.
+  // Record a split `{ index, id }` header even before `function` arrives,
+  // including when a gateway reuses an already-emitted `index` for a new call.
   if (toolCall.function === undefined || toolCall.function === null) {
     if (streamIndex !== undefined && incomingId !== undefined) {
       const buffered = bufferedByIndex.get(streamIndex) ?? { arguments: '', emitted: false };
       if (!buffered.emitted) {
         buffered.id = incomingId;
-        bufferedByIndex.set(streamIndex, buffered);
+      } else if (
+        incomingId !== buffered.id &&
+        buffered.streamIndexById?.has(incomingId) !== true
+      ) {
+        buffered.pendingNextId = incomingId;
       }
+      bufferedByIndex.set(streamIndex, buffered);
     }
     return [];
   }
@@ -81,26 +91,32 @@ export function convertChatCompletionStreamToolCall(
   }
 
   const buffered = bufferedByIndex.get(streamIndex) ?? { arguments: '', emitted: false };
+  const effectiveNewId = incomingId ?? buffered.pendingNextId;
 
   // Some gateways (e.g. Gemini OpenAI-compat) emit multiple parallel tool calls
-  // sharing `index: 0` with distinct non-empty `id`s and function names.
+  // sharing `index: 0` with distinct non-empty `id`s and function names (either
+  // inline or via a preceding split `{ index, id }` chunk).
   if (
     buffered.emitted &&
-    incomingId !== undefined &&
-    incomingId !== buffered.id &&
+    effectiveNewId !== undefined &&
+    effectiveNewId !== buffered.id &&
+    buffered.streamIndexById?.has(effectiveNewId) !== true &&
     hasConcreteName
   ) {
     const seq = (buffered.duplicateSeq ?? 0) + 1;
     const syntheticIndex = `${String(streamIndex)}#${String(seq)}`;
     buffered.duplicateSeq = seq;
-    buffered.id = incomingId;
+    buffered.id = effectiveNewId;
+    buffered.pendingNextId = undefined;
     buffered.activeStreamIndex = syntheticIndex;
+    buffered.streamIndexById ??= new Map<string, number | string>();
+    buffered.streamIndexById.set(effectiveNewId, syntheticIndex);
     bufferedByIndex.set(streamIndex, buffered);
 
     return [
       {
         type: 'function',
-        id: incomingId,
+        id: effectiveNewId,
         name: functionName,
         arguments: functionArguments ?? null,
         _streamIndex: syntheticIndex,
@@ -125,6 +141,8 @@ export function convertChatCompletionStreamToolCall(
     const resolvedId = buffered.id ?? incomingId ?? crypto.randomUUID();
     buffered.id = resolvedId;
     buffered.activeStreamIndex = streamIndex;
+    buffered.streamIndexById ??= new Map<string, number | string>();
+    buffered.streamIndexById.set(resolvedId, streamIndex);
     const initialArguments =
       buffered.arguments.length > 0
         ? buffered.arguments + (functionArguments ?? '')
@@ -146,10 +164,14 @@ export function convertChatCompletionStreamToolCall(
     return [];
   }
 
+  const routedIndex =
+    (incomingId !== undefined ? buffered.streamIndexById?.get(incomingId) : undefined) ??
+    buffered.activeStreamIndex ??
+    streamIndex;
   const part: StreamedMessagePart & { index: number | string } = {
     type: 'tool_call_part',
     argumentsPart: functionArguments,
-    index: buffered.activeStreamIndex ?? streamIndex,
+    index: routedIndex,
   };
   return [part];
 }

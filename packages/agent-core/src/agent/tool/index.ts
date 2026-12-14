@@ -486,7 +486,7 @@ export class ToolManager {
           new b.WolfPackTool(
             this.agent.subagentHost,
             () => this.agent.wolfpackMode.isActive,
-            { log: this.agent.log },
+            { log: this.agent.log, getCwd: () => this.agent.config.cwd },
           ),
 
         toolServices?.webSearcher && new b.WebSearchTool(toolServices.webSearcher),

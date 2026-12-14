@@ -108,6 +108,8 @@ async fn streams_thought_text_tool_call_and_usage() {
             ContentPart::Think {
                 think: "think-part".to_string(),
                 encrypted: Some("sig-1".to_string()),
+                redacted: false,
+                provider: Some("genai".to_string()),
             },
             ContentPart::Text {
                 text: "Hello".to_string(),

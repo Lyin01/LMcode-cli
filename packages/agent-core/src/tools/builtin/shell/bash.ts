@@ -38,7 +38,7 @@ import { isUnrestrictedMode } from '../../../config/unrestricted';
 import { renderPrompt } from '../../../utils/render-prompt';
 import type { BackgroundProcessManager, BackgroundTaskReservation } from '../../background/manager';
 import { toInputJsonSchema } from '../../support/input-schema';
-import { literalRulePattern, matchesGlobRuleSubject } from '../../support/rule-match';
+import { literalRulePattern, matchesBashRuleSubject } from '../../support/rule-match';
 import { ToolResultBuilder } from '../../support/result-builder';
 import bashDescriptionTemplate from './bash.md';
 
@@ -384,7 +384,7 @@ export class BashTool implements BuiltinTool<BashInput> {
         language: 'bash',
       },
       approvalRule: literalRulePattern(this.name, args.command),
-      matchesRule: (ruleArgs) => matchesGlobRuleSubject(ruleArgs, args.command),
+      matchesRule: (ruleArgs, decision) => matchesBashRuleSubject(ruleArgs, args.command, decision),
       execute: ({ signal }) => this.execution(args, signal),
     };
   }

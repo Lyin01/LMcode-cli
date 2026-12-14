@@ -4,6 +4,7 @@ import { useSessionStore } from '@/stores/session-store'
 import { MessageItem } from '@/components/MessageItem'
 import { findConversationMessageIds } from '@/lib/conversation-search'
 import { historyToMessages } from '@/lib/history'
+import { createDesktopPromptRequest } from '@/lib/prompt-request'
 import {
   MESSAGE_LIST_ESTIMATED_ROW_PX,
   MESSAGE_LIST_HEAVY_CONTENT_CHARS,
@@ -137,6 +138,7 @@ export function MessageList({ findRequest }: MessageListProps) {
   const stickToBottomRef = useRef(true)
   const sessionIdForStickRef = useRef(currentSessionId)
   const lastUserStickIdRef = useRef<string | undefined>(undefined)
+  const regeneratingRef = useRef(false)
   const [showJumpToBottom, setShowJumpToBottom] = useState(false)
   const [windowRange, setWindowRange] = useState({
     start: 0,
@@ -465,7 +467,7 @@ export function MessageList({ findRequest }: MessageListProps) {
   }, [listWindow.start, listWindow.end, rowHeightsVersion])
 
   const handleRegenerate = useCallback(async () => {
-    if (!currentSessionId || isStreaming || !canRegenerate) return
+    if (!currentSessionId || isStreaming || !canRegenerate || regeneratingRef.current) return
     const text = lastUserText
     const attachments = lastUserAttachments ?? []
     const showError = (message: string): void => {
@@ -477,27 +479,40 @@ export function MessageList({ findRequest }: MessageListProps) {
         timestamp: Date.now(),
       })
     }
+    // Validate attachments can still be reconstructed BEFORE undoing history so
+    // a missing attachment never destroys the user's last turn irreversibly.
     try {
-      // Undo the last assistant turn first. If the history refresh fails after
-      // that, the turn is already gone — tell the user instead of leaving a
-      // silent half-revoke.
-      await window.lmcodeAPI.undoHistory(currentSessionId, 1)
+      createDesktopPromptRequest(text, attachments)
     } catch (err) {
-      console.error('Failed to regenerate:', err)
-      showError(`重新生成失败：${err instanceof Error ? err.message : String(err)}`)
+      showError(`无法重新生成：${err instanceof Error ? err.message : String(err)}`)
       return
     }
+    regeneratingRef.current = true
     try {
-      const history = await window.lmcodeAPI.getSessionHistory(currentSessionId)
-      setMessagesForSession(currentSessionId, historyToMessages(history))
-    } catch (err) {
-      console.error('Failed to refresh history after regenerate undo:', err)
-      showError(
-        `已撤销上一轮，但刷新对话失败：${err instanceof Error ? err.message : String(err)}`,
-      )
-      return
+      try {
+        // Undo the last assistant turn first. If the history refresh fails after
+        // that, the turn is already gone — tell the user instead of leaving a
+        // silent half-revoke.
+        await window.lmcodeAPI.undoHistory(currentSessionId, 1)
+      } catch (err) {
+        console.error('Failed to regenerate:', err)
+        showError(`重新生成失败：${err instanceof Error ? err.message : String(err)}`)
+        return
+      }
+      try {
+        const history = await window.lmcodeAPI.getSessionHistory(currentSessionId)
+        setMessagesForSession(currentSessionId, historyToMessages(history))
+      } catch (err) {
+        console.error('Failed to refresh history after regenerate undo:', err)
+        showError(
+          `已撤销上一轮，但刷新对话失败：${err instanceof Error ? err.message : String(err)}`,
+        )
+        return
+      }
+      enqueueMessage(currentSessionId, text, attachments)
+    } finally {
+      regeneratingRef.current = false
     }
-    enqueueMessage(currentSessionId, text, attachments)
   }, [
     addMessageToSession,
     canRegenerate,

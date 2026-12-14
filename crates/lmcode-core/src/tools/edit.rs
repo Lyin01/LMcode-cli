@@ -13,6 +13,8 @@ use serde_json::json;
 use super::Tool;
 use super::resolve_path;
 
+pub(crate) const MAX_EDIT_READ_BYTES: u64 = 16 * 1024 * 1024;
+
 pub struct EditTool;
 
 #[async_trait]
@@ -76,29 +78,29 @@ impl Tool for EditTool {
         let new_string = arguments["new_string"]
             .as_str()
             .ok_or("missing `new_string` argument")?;
-        if let Some(message) = crate::permission::sensitive_file_block(path) {
+        if let Some(message) = crate::permission::sensitive_file_block_in(path, cwd) {
             return Err(message);
         }
         let replace_all = arguments["replace_all"].as_bool().unwrap_or(false);
 
-        if old_string.is_empty() {
+        let old_string_norm = old_string.replace("\r\n", "\n");
+        let new_string_norm = new_string.replace("\r\n", "\n");
+        if old_string_norm.is_empty() {
             return Err("old_string must not be empty".to_string());
         }
-        if old_string == new_string {
+        if old_string_norm == new_string_norm {
             return Err(
                 "no changes to make: old_string and new_string are exactly the same".to_string(),
             );
         }
 
         let resolved = resolve_path(path, cwd);
-        let raw = tokio::fs::read_to_string(&resolved)
-            .await
-            .map_err(|error| format!("failed to read {}: {error}", resolved.display()))?;
+        let raw_bytes = super::read_regular_file_bounded(&resolved, MAX_EDIT_READ_BYTES).await?;
+        let raw = String::from_utf8(raw_bytes)
+            .map_err(|error| format!("failed to read {} as UTF-8: {error}", resolved.display()))?;
 
         let uses_crlf = is_pure_crlf(&raw);
-        let view = raw.replace("\r\n", "\n");
-        let old_string_norm = old_string.replace("\r\n", "\n");
-        let new_string_norm = new_string.replace("\r\n", "\n");
+        let (view, view_to_raw) = build_lf_view_with_map(&raw);
 
         let occurrences = view.matches(&old_string_norm).count();
         if occurrences == 0 {
@@ -106,9 +108,21 @@ impl Tool for EditTool {
             return Err(format!("{}{diag}", not_found_message(path)));
         }
 
-        let (new_view, message) = if replace_all {
+        let replacement = if uses_crlf {
+            new_string_norm.replace('\n', "\r\n")
+        } else {
+            new_string_norm
+        };
+        let (updated_raw, message) = if replace_all {
             (
-                view.replace(&old_string_norm, &new_string_norm),
+                apply_mapped_replace(
+                    &raw,
+                    &view,
+                    &view_to_raw,
+                    &old_string_norm,
+                    &replacement,
+                    true,
+                ),
                 format!("Replaced {occurrences} occurrences in {path}"),
             )
         } else {
@@ -120,12 +134,19 @@ impl Tool for EditTool {
                 ));
             }
             (
-                view.replacen(&old_string_norm, &new_string_norm, 1),
+                apply_mapped_replace(
+                    &raw,
+                    &view,
+                    &view_to_raw,
+                    &old_string_norm,
+                    &replacement,
+                    false,
+                ),
                 format!("Replaced 1 occurrence in {path}"),
             )
         };
 
-        write_back(&resolved, &new_view, uses_crlf).await?;
+        super::write_file_atomic(&resolved, updated_raw.as_bytes()).await?;
         Ok(message)
     }
 }
@@ -188,6 +209,61 @@ pub(crate) fn diagnose_old_string_mismatch(view: &str, old_string: &str) -> Stri
     }
 }
 
+/// Build an LF-normalized view of `raw` along with a byte-offset table mapping
+/// every byte boundary in `view` (including `view.len()`) back to its exact
+/// byte offset in `raw`. This allows replacing matched spans in `raw` while
+/// leaving untouched lines' mixed CRLF/LF endings completely preserved.
+pub(crate) fn build_lf_view_with_map(raw: &str) -> (String, Vec<usize>) {
+    let bytes = raw.as_bytes();
+    let mut view = String::with_capacity(raw.len());
+    let mut map = Vec::with_capacity(raw.len() + 1);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            map.push(i);
+            view.push('\n');
+            i += 2;
+        } else {
+            let ch = raw[i..].chars().next().expect("valid utf-8 boundary");
+            let len = ch.len_utf8();
+            for offset in 0..len {
+                map.push(i + offset);
+            }
+            view.push(ch);
+            i += len;
+        }
+    }
+    map.push(bytes.len());
+    (view, map)
+}
+
+/// Replace occurrences of `old_norm` (found in `view`) directly in `raw` using
+/// `view_to_raw`, preserving untouched line endings in mixed CRLF/LF files.
+pub(crate) fn apply_mapped_replace(
+    raw: &str,
+    view: &str,
+    view_to_raw: &[usize],
+    old_norm: &str,
+    replacement: &str,
+    replace_all: bool,
+) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_raw = 0usize;
+    for (start_view, matched) in view.match_indices(old_norm) {
+        let end_view = start_view + matched.len();
+        let start_raw = view_to_raw[start_view];
+        let end_raw = view_to_raw[end_view];
+        out.push_str(&raw[last_raw..start_raw]);
+        out.push_str(replacement);
+        last_raw = end_raw;
+        if !replace_all {
+            break;
+        }
+    }
+    out.push_str(&raw[last_raw..]);
+    out
+}
+
 /// A file is treated as pure CRLF only when every `\n` belongs to a `\r\n`
 /// pair; mixed endings are left untouched on write-back.
 pub(crate) fn is_pure_crlf(raw: &str) -> bool {
@@ -196,13 +272,45 @@ pub(crate) fn is_pure_crlf(raw: &str) -> bool {
     crlf > 0 && crlf == total_lf
 }
 
-pub(crate) async fn write_back(path: &Path, view: &str, uses_crlf: bool) -> Result<(), String> {
-    let content = if uses_crlf {
-        view.replace('\n', "\r\n")
-    } else {
-        view.to_string()
-    };
-    tokio::fs::write(path, content)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn edit_preserves_mixed_line_endings_and_rejects_normalized_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mixed.txt");
+        let original = "first\r\nsecond\nthird\r\n";
+        std::fs::write(&file, original).unwrap();
+
+        let tool = EditTool;
+        let noop_err = tool
+            .execute(
+                &json!({
+                    "path": "mixed.txt",
+                    "old_string": "first\r\nsecond",
+                    "new_string": "first\nsecond"
+                }),
+                dir.path(),
+            )
+            .await
+            .unwrap_err();
+        assert!(noop_err.contains("exactly the same"), "got: {noop_err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+        tool.execute(
+            &json!({
+                "path": "mixed.txt",
+                "old_string": "second",
+                "new_string": "SECOND"
+            }),
+            dir.path(),
+        )
         .await
-        .map_err(|error| format!("failed to write {}: {error}", path.display()))
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "first\r\nSECOND\nthird\r\n"
+        );
+    }
 }

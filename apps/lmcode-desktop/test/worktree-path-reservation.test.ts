@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   removeEmptyWorktreeDirectory,
   reserveWorktreePath,
+  worktreeSlug,
 } from '../src/main/worktree-path-reservation'
 
 const temporaryDirectories: string[] = []
@@ -76,5 +77,26 @@ describe('worktree path reservation', () => {
 
     await expect(removeEmptyWorktreeDirectory(target)).resolves.toBe(true)
     await expect(fs.access(target)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('avoids Windows reserved DOS device names and trailing dots in slugs', () => {
+    expect(worktreeSlug('CON')).toBe('wt-CON')
+    expect(worktreeSlug('nul.txt')).toBe('wt-nul.txt')
+    expect(worktreeSlug('feature...')).toBe('feature')
+  })
+
+  it('reclaims a stale lock left behind by an expired PID', async () => {
+    const baseDir = await temporaryDirectory()
+    const lockDir = path.join(baseDir, '.lmcode-worktree-reservations')
+    await fs.mkdir(lockDir, { recursive: true })
+    await fs.writeFile(
+      path.join(lockDir, 'stale-branch.lock'),
+      JSON.stringify({ pid: 999_999_999, createdAt: 1 }),
+      'utf8',
+    )
+
+    const reservation = await reserveWorktreePath(baseDir, 'stale-branch')
+    expect(path.basename(reservation.path)).toBe('stale-branch')
+    await reservation.release()
   })
 })

@@ -78,11 +78,15 @@ export class TaskOutputTool implements BuiltinTool<TaskOutputInput> {
       description: `Reading output of task ${args.task_id}`,
       approvalRule: this.name,
       matchesRule: (ruleArgs) => matchesGlobRuleSubject(ruleArgs, args.task_id),
-      execute: () => this.execute(args),
+      execute: ({ signal }) => this.execute(args, signal),
     };
   }
 
-  private async execute(args: TaskOutputInput): Promise<ExecutableToolResult> {
+  private async execute(
+    args: TaskOutputInput,
+    signal?: AbortSignal,
+  ): Promise<ExecutableToolResult> {
+    signal?.throwIfAborted();
     await this.manager.settlePendingExits();
     const info = this.manager.getTask(args.task_id);
     if (!info) {
@@ -90,7 +94,7 @@ export class TaskOutputTool implements BuiltinTool<TaskOutputInput> {
     }
 
     if (args.block && !isBackgroundTaskTerminal(info.status)) {
-      await this.manager.wait(args.task_id, (args.timeout ?? 30) * 1000);
+      await this.manager.wait(args.task_id, (args.timeout ?? 30) * 1000, signal);
     }
 
     // Re-fetch after potential wait.

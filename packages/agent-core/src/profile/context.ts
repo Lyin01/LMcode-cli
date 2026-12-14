@@ -121,11 +121,24 @@ interface AgentFile {
   readonly content: string;
 }
 
+const MAX_AGENT_FILE_READ_BYTES = 2 * 1024 * 1024;
+
 async function readAgentFile(jian: Jian, path: string): Promise<AgentFile | undefined> {
   if (!(await isFile(jian, path))) return undefined;
+  let raw: string;
+  try {
+    const st = await jian.stat(path);
+    if (typeof st.stSize === 'number' && st.stSize > MAX_AGENT_FILE_READ_BYTES) {
+      const bytes = await jian.readBytes(path, MAX_AGENT_FILE_READ_BYTES);
+      raw = bytes.toString('utf8');
+    } else {
+      raw = await jian.readText(path, { errors: 'ignore' });
+    }
+  } catch {
+    raw = await jian.readText(path, { errors: 'ignore' });
+  }
   // Older stream-json hosts temporarily prepended cc-connect instructions to
   // this file. A forced shutdown could strand and repeatedly duplicate them.
-  const raw = await jian.readText(path, { errors: 'ignore' });
   const isLmcodeInstructionsFile = /[\\/]\.lmcode[\\/]AGENTS\.md$/i.test(path);
   const content = (isLmcodeInstructionsFile ? raw.replace(LEGACY_CC_CONNECT_INJECTION, '') : raw).trim();
   if (content.length === 0) return undefined;
@@ -184,11 +197,26 @@ function renderAgentFiles(files: readonly AgentFile[]): string {
 }
 
 function truncateUtf8(text: string, maxBytes: number): string {
-  let result = text;
-  while (byteLength(result) > maxBytes) {
-    result = result.slice(0, -1);
+  if (maxBytes <= 0 || text.length === 0) return '';
+  if (byteLength(text) <= maxBytes) return text;
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (byteLength(text.slice(0, mid)) <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
   }
-  return result;
+  // Never leave a dangling UTF-16 high surrogate at the cut boundary.
+  if (lo > 0) {
+    const lastCode = text.charCodeAt(lo - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      lo -= 1;
+    }
+  }
+  return text.slice(0, lo);
 }
 
 function byteLength(text: string): number {

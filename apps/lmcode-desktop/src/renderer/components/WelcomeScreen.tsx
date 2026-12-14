@@ -36,6 +36,7 @@ import {
   BUILTIN_SLASH_COMMANDS,
   clampSlashIndex,
   moveSlashIndex,
+  parseDesktopSlashCommand,
   rankSlashCommands,
   resolveSlashAccept,
   resolveSlashPalette,
@@ -93,6 +94,7 @@ export function WelcomeScreen() {
   const slashDismissedRef = useRef<string | null>(null)
   const slashTokenRef = useRef('')
   const attachmentsRef = useRef<UserAttachment[]>([])
+  const startingRef = useRef(false)
   const dragCounter = useRef(0)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
@@ -148,7 +150,7 @@ export function WelcomeScreen() {
    * the command to the composer that mounts for it.
    */
   const acceptSlash = (candidate: SlashCandidate, mode: SlashAcceptMode): void => {
-    if (starting) return
+    if (starting || startingRef.current) return
     const action = resolveSlashAccept(candidate, mode)
     closeSlashPalette()
     const textarea = textareaRef.current
@@ -163,7 +165,14 @@ export function WelcomeScreen() {
       return
     }
 
+    if (attachmentsRef.current.length > 0) {
+      setAttachmentError('斜杠命令不能携带附件，请先移除附件或发送普通消息')
+      textarea?.focus()
+      return
+    }
+
     setDraft('')
+    startingRef.current = true
     setStarting(true)
     const command =
       action.kind === 'skill'
@@ -173,7 +182,10 @@ export function WelcomeScreen() {
       .catch((error: unknown) => {
         setAttachmentError(error instanceof Error ? error.message : '无法创建会话')
       })
-      .finally(() => setStarting(false))
+      .finally(() => {
+        startingRef.current = false
+        setStarting(false)
+      })
   }
 
   const handlePickFolder = async (): Promise<void> => {
@@ -285,23 +297,28 @@ export function WelcomeScreen() {
   const handleSubmit = (): void => {
     const text = draft.trim()
     const pendingAttachments = attachmentsRef.current
-    if ((!text && pendingAttachments.length === 0) || starting) return
-    if (text.startsWith('/')) {
+    if ((!text && pendingAttachments.length === 0) || starting || startingRef.current) return
+    if (parseDesktopSlashCommand(text) !== null) {
       if (pendingAttachments.length > 0) {
         setAttachmentError('斜杠命令不能携带附件，请先移除附件或发送普通消息')
         return
       }
       setDraft('')
       closeSlashPalette()
+      startingRef.current = true
       setStarting(true)
       void startSessionWithCommand(target, { kind: 'text', text })
         .catch((error: unknown) => {
           setDraft(text)
           setAttachmentError(error instanceof Error ? error.message : '无法创建会话')
         })
-        .finally(() => setStarting(false))
+        .finally(() => {
+          startingRef.current = false
+          setStarting(false)
+        })
       return
     }
+    startingRef.current = true
     setStarting(true)
     attachmentsRef.current = []
     setAttachments([])
@@ -312,7 +329,10 @@ export function WelcomeScreen() {
         setAttachments(pendingAttachments)
         setAttachmentError(error instanceof Error ? error.message : '无法创建会话')
       })
-      .finally(() => setStarting(false))
+      .finally(() => {
+        startingRef.current = false
+        setStarting(false)
+      })
   }
 
   return (

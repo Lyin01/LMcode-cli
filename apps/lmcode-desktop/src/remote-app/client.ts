@@ -128,7 +128,12 @@ export class RemoteClient {
         reject,
         timer,
       })
-      this.send({ type: 'request', id, method, params } satisfies RemoteClientMessage)
+      const sent = this.send({ type: 'request', id, method, params } satisfies RemoteClientMessage)
+      if (!sent) {
+        window.clearTimeout(timer)
+        this.pending.delete(id)
+        reject(new Error('连接已断开，请重试'))
+      }
     })
   }
 

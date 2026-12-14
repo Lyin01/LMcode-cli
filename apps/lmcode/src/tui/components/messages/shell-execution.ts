@@ -5,6 +5,7 @@ import chalk from 'chalk';
 import type { ColorPalette } from '#/tui/theme/colors';
 import type { ToolCallBlockData, ToolResultBlockData } from '#/tui/types';
 import { MAX_SHELL_OUTPUT_BYTES } from '#/tui/constant/rendering';
+import { sanitizeTerminalText } from '#/tui/utils/render-text';
 
 import type { ResultRenderer } from './tool-renderers/types';
 import { PREVIEW_LINES } from './tool-renderers/types';
@@ -49,7 +50,7 @@ export class ShellExecutionComponent extends Container {
     previewLines: number | undefined,
   ): void {
     if (command.length === 0) return;
-    const allLines = command.split('\n');
+    const allLines = sanitizeTerminalText(command).split('\n');
     const lines = previewLines === undefined ? allLines : allLines.slice(0, previewLines);
     const dim = chalk.hex(colors.textDim);
     for (const [i, line] of lines.entries()) {

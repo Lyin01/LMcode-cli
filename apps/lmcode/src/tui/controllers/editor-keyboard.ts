@@ -136,24 +136,36 @@ export class EditorKeyboardController {
     editor.onCtrlS = () => {
       if (host.state.appState.streamingPhase === 'idle' || host.state.appState.isCompacting) return;
       const text = editor.getText().trim();
-      const queuedTexts = host.state.queuedMessages.map((m) => m.text);
-      host.clearQueuedMessages();
+      const textOnlyQueued = host.state.queuedMessages.filter(
+        (m) =>
+          (m.parts === undefined || m.parts.length === 0) &&
+          (m.imageAttachmentIds === undefined || m.imageAttachmentIds.length === 0),
+      );
+      const mediaQueued = host.state.queuedMessages.filter(
+        (m) =>
+          (m.parts !== undefined && m.parts.length > 0) ||
+          (m.imageAttachmentIds !== undefined && m.imageAttachmentIds.length > 0),
+      );
 
       const parts: string[] = [];
-      for (const q of queuedTexts) {
-        const trimmed = q.trim();
+      for (const q of textOnlyQueued) {
+        const trimmed = q.text.trim();
         if (trimmed.length > 0) parts.push(trimmed);
       }
       if (text.length > 0) parts.push(text);
 
       if (parts.length > 0) {
-        editor.setText('');
         const session = host.session;
         if (host.state.appState.model.trim().length === 0 || session === undefined) {
           host.showError(LLM_NOT_SET_MESSAGE);
-        } else {
-          host.steerMessage(session, parts);
+          return;
         }
+        host.clearQueuedMessages();
+        for (const item of mediaQueued) {
+          host.state.queuedMessages.push(item);
+        }
+        editor.setText('');
+        host.steerMessage(session, parts);
       }
       host.updateQueueDisplay();
       host.state.ui.requestRender();
@@ -260,13 +272,13 @@ export class EditorKeyboardController {
       const msg = formatErrorMessage(error);
       this.host.showError(`外部编辑器失败： ${msg}`);
     } finally {
+      this.host.setExternalEditorRunning(false);
       if (typeof process.stdin.pause === 'function') {
         process.stdin.pause();
       }
       state.ui.start();
       state.ui.setFocus(state.editor);
       state.ui.requestRender(true);
-      this.host.setExternalEditorRunning(false);
     }
   }
 }

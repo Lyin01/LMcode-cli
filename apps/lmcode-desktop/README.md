@@ -2,6 +2,24 @@
 
 LMCODE 的 Electron 桌面客户端。它复用 `@lmcode-cli/lmcode-sdk` 运行 Agent，会话、目标、审批、MCP、记忆和后台任务与 CLI/TUI 使用同一套核心能力。
 
+## 0.10.1
+
+深度安全、协议保真度与全栈生命周期加固（Wave 5 + Wave 6 RSI）：系统审计并修复 TypeScript 核心层、LLM 协议层、CLI/TUI、Electron 桌面端主进程/渲染器以及 Rust 重写工作区（全部 8 个 crate）中的安全边界、并发竞态与持久化隐患。
+
+- **桌面端主进程、更新签名与 IPC 安全加固（`lmcode-desktop`）**：
+  - **更新签名与 IPC 边界**：升级 Windows 更新签名探针，校验 `SignatureType` 必须为 `Authenticode` 且 `UnknownError` 分支的 `WinVerifyTrust` 错误码严格限定为 `0x800B0109`（`CERT_E_UNTRUSTEDROOT`）；将 MCP 配置 IPC Schema 收紧为严格 `stdio`/`http` 联合校验（拦截空对象、非 `http(s)` URL、NUL 字节与未知字段）；为 Computer Use 驱动安装新增系统原生二次确认对话框。
+  - **Worktree、远程访问与生命周期**：改用 `git worktree list --porcelain -z` 与 `--` 参数隔离，防止分支名注入并支持创建失败回滚；`worktreeSlug` 避开 Windows DOS 保留设备名（`CON`/`NUL`/`COM1-9` 等）与尾点并自动回收已退出 PID 的陈旧锁文件；远程访问守卫拦截不安全 MCP 字段与 `unrestricted` 配置，Git 清理规范化父目录并修复重命名还原；供应商用量查询拒绝非 443 端口/内嵌凭据并限制响应体 ≤ 1 MiB；修复定时任务恢复重入与并发上限、更新检查看门狗超时通知与同步异常恢复、子代理压缩事件隔离与 `AbortSignal` 取消、`about:blank` 菜单延迟派发，以及退出前为 `memoryStore.close()` 预留关闭预算。
+- **桌面端渲染器安全与交互稳定性（`lmcode-desktop`）**：
+  - **零点击外联/SMB 与 SVG 防护**：将 Markdown `<img src>` 与工具结果图片严格限定为内联 base64 光栅图（`png`/`jpeg`/`gif`/`webp`），拦截远程追踪像素、SMB/NTLM（`file://host/...`）、协议相对路径、UNC 路径与 SVG 脚本；同步完善多模态工具结果过滤与所有面板的并发锁/会话切换重置（切换会话时保留后台运行中的终端，消除 `MessageList`、`GitReviewPanel`、`AutomationsPanel`、`PurgePanel`、`SettingsPanel`、`TasksPanel`、`Composer` 与 `WelcomeScreen` 的竞态）。
+  - **渲染与状态治理**：将斜杠命令解析严格限定为已注册命令/技能（避免 `/etc/hosts` 等路径被误吞）；完善消息队列 `finally` 排空、后台会话转录本内存上限、全 5 个面板纳入集中模态栈，以及 O(N) `AnsiStateParser`。
+- **Core、Jian、Liumir、Memory 与 CLI/TUI 加固（`packages/*` / `apps/lmcode`）**：
+  - **权限、沙箱与 KV 缓存**：新增决策感知的 Bash 复合命令/子壳/重定向规则匹配与 `WolfPack` 计划模式门控；将 `mediaToolImageWatermark` 限定于主对话请求，避免辅助调用击穿 KV 缓存；加固 `local-fetch-url` IPv6 链路本地与流式取消、LSP `workspace/configuration` 规范应答、以及 `jian`/文件/RPC/日志/后台任务边界。
+  - **Liumir 与长期记忆**：修复 Anthropic/OpenAI/Responses/Google GenAI/LMcode 流式协议与请求鉴权边界；在 `memory` SQLite 存储加入 FTS5 `integrity-check` 自动修复与缺失行回填，彻底消除 TS 与 Rust 共享库时的 `SQLITE_CORRUPT_VTAB (267)`。
+  - **CLI & TUI**：全路径剥离终端 ANSI/OSC/C0/C1 控制字符；`McpOAuthAuthorizationUrlOpener` 升级 8 段完整 IPv6 展开（封堵 Node `URL` 归一化后的 `::ffff:7f00:1`、NAT64、6to4、Teredo 与尾点 `localhost.`）；细化审批会话级自动放行匹配键并阻止不透明 MCP 调用误放行；修复 `stream-json` EOF 审批死锁、远端插件市场 HTTPS/2 MiB 限制、剪贴板 50 MiB/魔数校验与 Windows 外部编辑器引号转义。
+- **Rust 重写工作区深度安全与健壮性加固（`crates/` 全部 8 个 crate）**：
+  - **`lmcode-core`**：9 个文件/搜索/LSP 工具统一接入显式 `cwd` 敏感文件拦截（`sensitive_file_block_in`）与有界常规文件读取/原子写盘（`create_new` + `sync_all` + `rename`）；`Edit`/`MultiEdit` 保留混合 CRLF/LF 行尾并拒绝归一化空操作；`ReadGroup` 修复并发预算 `try_update` 与失败回退；`FetchURL` 扩展 IPv6 SSRF 封禁范围（NAT64/6to4/Teredo/IPv4 翻译/丢弃段）、禁用系统代理、阻止 `https → http` 降级并实施 30s 全程截止时间；项目本地 `.lmcode/mcp.json` 改为 `LMCODE_TRUST_PROJECT_MCP=1` 显式信任门控；修复 `cron`/`goal`/`session`/`skill`/`grader` 的 UUID 标识、路径穿越校验、原子持久化与 CRLF 围栏解析。
+  - **`lmcode-mcp` / `lmcode-memory` / `lmcode-llm` / 前端 crates**：MCP HTTP 限制 `http(s)` 协议、禁用重定向并限制 JSON/SSE/错误体大小，OAuth 补齐常量时间 CSRF `state` 校验、路径穿越拦截与原子 `0o600` 凭据写盘；`lmcode-memory` 同步 FTS5 自动修复、16 MiB embedding 响应上限与维度/有限数校验、非阻塞本地 embedding 标志及防 `NaN`/`Inf` 评分；同步加固 `lmcode-llm` 用量统计与流式边界、`lmcode-cli`、`lmcode-app-server`、`lmcode-desktop`（Tauri）与 `lmcode-tui`（含 UTF-8 字符边界安全与 `@file` 敏感文件过滤）。
+
 ## 0.10.0
 
 架构级大版本升级（Wave 4 RSI）：全面升级 Agent 核心并行与缓存架构、建立零外部依赖的离线确定性评测门禁、重构桌面端模态/错误隔离/崩溃恢复与远程访问 v2 协议，并推进 Rust 重写工作区（全部 8 个 crate）迈入完整架构对标。

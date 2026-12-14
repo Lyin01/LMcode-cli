@@ -40,9 +40,10 @@ export function ModelSwitcher({ open: controlledOpen, onOpenChange }: ModelSwitc
         setOpen(false)
         return
       }
+      const targetSessionId = currentSessionId
       try {
-        await window.lmcodeAPI.setModel(currentSessionId, modelId)
-        useSessionStore.getState().updateSessionStatus({ model: modelId })
+        await window.lmcodeAPI.setModel(targetSessionId, modelId)
+        useSessionStore.getState().updateSessionStatus({ model: modelId }, targetSessionId)
       } catch (err) {
         console.error('Failed to set model:', err)
       }

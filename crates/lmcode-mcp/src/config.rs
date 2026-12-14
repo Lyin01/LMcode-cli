@@ -186,6 +186,22 @@ pub fn upsert_user_server(
         path: path.display().to_string(),
         message,
     };
+    if name.trim().is_empty() {
+        return Err(config_error("MCP server name cannot be empty".to_string()));
+    }
+    let parsed: McpServerConfig = serde_json::from_value(config.clone()).map_err(|error| {
+        config_error(format!("invalid MCP server config for `{name}`: {error}"))
+    })?;
+    let has_command = parsed
+        .command
+        .as_deref()
+        .is_some_and(|c| !c.trim().is_empty());
+    let has_url = parsed.url.as_deref().is_some_and(|u| !u.trim().is_empty());
+    if !has_command && !has_url {
+        return Err(config_error(format!(
+            "invalid MCP server config for `{name}`: must specify non-empty `command` or `url`"
+        )));
+    }
     let mut document: serde_json::Value = match std::fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str(&text).map_err(|error| {
             config_error(format!(
@@ -330,6 +346,23 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(target.join("mcp.json")).unwrap(),
             "{not json"
+        );
+    }
+
+    #[test]
+    fn upsert_rejects_malformed_server_config_without_modifying_file() {
+        let home = tempfile::tempdir().unwrap();
+        let target = home.path().join(".lmcode");
+        let valid = serde_json::json!({"command": "demo"});
+        upsert_user_server(&target, "ok", &valid).unwrap();
+        let before = std::fs::read_to_string(target.join("mcp.json")).unwrap();
+
+        assert!(upsert_user_server(&target, "", &valid).is_err());
+        assert!(upsert_user_server(&target, "bad", &serde_json::json!({"command": 123})).is_err());
+        assert!(upsert_user_server(&target, "empty", &serde_json::json!({})).is_err());
+        assert_eq!(
+            std::fs::read_to_string(target.join("mcp.json")).unwrap(),
+            before
         );
     }
 }

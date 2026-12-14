@@ -189,14 +189,53 @@ export class LmcodeCore implements PromisableMethods<CoreAPI> {
     await this.jian;
   }
 
+  private readonly pendingCreates = new Map<string, Promise<SessionSummary>>();
+  private readonly sessionGenerations = new Map<string, number>();
+  private configWriteQueue: Promise<unknown> = Promise.resolve();
+
+  private sessionGen(id: string): number {
+    return this.sessionGenerations.get(id) ?? 0;
+  }
+
+  private bumpSessionGen(id: string): number {
+    const next = this.sessionGen(id) + 1;
+    this.sessionGenerations.set(id, next);
+    return next;
+  }
+
+  private runConfigMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.configWriteQueue.then(fn, fn);
+    this.configWriteQueue = next.catch(() => {});
+    return next;
+  }
+
   async createSession(input: CreateSessionPayload): Promise<SessionSummary> {
     const options = input;
     const workDir = requiredWorkDir('createSession', options.workDir);
     const config = this.reloadProviderManager();
     const id = options.id ?? createSessionId();
-    if (this.sessions.has(id)) {
+    if (this.sessions.has(id) || this.pendingCreates.has(id)) {
       throw new LmcodeError(ErrorCodes.SESSION_ALREADY_EXISTS, `Session "${id}" already exists`);
     }
+    const gen = this.sessionGen(id);
+    const pending = this.createSessionUncached(id, workDir, config, options, gen);
+    this.pendingCreates.set(id, pending);
+    try {
+      return await pending;
+    } finally {
+      if (this.pendingCreates.get(id) === pending) {
+        this.pendingCreates.delete(id);
+      }
+    }
+  }
+
+  private async createSessionUncached(
+    id: string,
+    workDir: string,
+    config: LmcodeConfig,
+    options: CreateSessionPayload,
+    gen: number,
+  ): Promise<SessionSummary> {
     const thinkingLevel = resolveThinkingLevel(options.thinking, config);
     const permissionMode = options.permission ?? config.defaultPermissionMode;
     const baseMcpConfig = await resolveSessionMcpConfig({
@@ -207,6 +246,7 @@ export class LmcodeCore implements PromisableMethods<CoreAPI> {
       id,
       workDir,
     });
+    const createdOnDisk = true;
     const result: SessionSummary = {
       ...summary,
       metadata: options.metadata,
@@ -267,13 +307,27 @@ export class LmcodeCore implements PromisableMethods<CoreAPI> {
       if (config.defaultPlanMode === true) {
         await mainAgent.planMode.enter();
       }
+      if (this.sessionGen(id) !== gen) {
+        throw new LmcodeError(
+          ErrorCodes.SESSION_NOT_FOUND,
+          `Session "${id}" was closed or deleted while initializing`,
+        );
+      }
       await session.writeMetadata();
       await session.flushMetadata();
+      if (this.sessionGen(id) !== gen) {
+        throw new LmcodeError(
+          ErrorCodes.SESSION_NOT_FOUND,
+          `Session "${id}" was closed or deleted while initializing`,
+        );
+      }
       this.sessions.set(id, session);
       return result;
     } catch (error) {
       await session?.close().catch(() => {});
-      await this.sessionStore.delete(id);
+      if (createdOnDisk && this.sessionGen(id) === gen) {
+        await this.sessionStore.delete(id).catch(() => {});
+      }
       throw error;
     }
   }
@@ -288,6 +342,15 @@ export class LmcodeCore implements PromisableMethods<CoreAPI> {
   }
 
   async closeSession({ sessionId }: CloseSessionPayload): Promise<void> {
+    this.bumpSessionGen(sessionId);
+    const pendingCreate = this.pendingCreates.get(sessionId);
+    if (pendingCreate !== undefined) {
+      await pendingCreate.catch(() => {});
+    }
+    const pendingResume = this.pendingResumes.get(sessionId);
+    if (pendingResume !== undefined) {
+      await pendingResume.catch(() => {});
+    }
     const session = this.sessions.get(sessionId);
     if (session) {
       try {
@@ -301,6 +364,15 @@ export class LmcodeCore implements PromisableMethods<CoreAPI> {
   }
 
   async deleteSession({ sessionId }: DeleteSessionPayload): Promise<void> {
+    this.bumpSessionGen(sessionId);
+    const pendingCreate = this.pendingCreates.get(sessionId);
+    if (pendingCreate !== undefined) {
+      await pendingCreate.catch(() => {});
+    }
+    const pendingResume = this.pendingResumes.get(sessionId);
+    if (pendingResume !== undefined) {
+      await pendingResume.catch(() => {});
+    }
     const active = this.sessions.get(sessionId);
     if (active) {
       try {
@@ -328,7 +400,8 @@ export class LmcodeCore implements PromisableMethods<CoreAPI> {
       return inflight;
     }
 
-    const pending = this.resumeSessionUncached(summary, input);
+    const gen = this.sessionGen(summary.id);
+    const pending = this.resumeSessionUncached(summary, input, gen);
     this.pendingResumes.set(summary.id, pending);
     try {
       return await pending;
@@ -342,6 +415,7 @@ export class LmcodeCore implements PromisableMethods<CoreAPI> {
   private async resumeSessionUncached(
     summary: SessionSummary,
     input: ResumeSessionPayload,
+    gen: number,
   ): Promise<ResumeSessionResult> {
     const config = this.reloadProviderManager();
     const baseMcpConfig = await resolveSessionMcpConfig({
@@ -375,6 +449,12 @@ export class LmcodeCore implements PromisableMethods<CoreAPI> {
       const resumeResult = await session.resume();
       warning = resumeResult.warning;
       await this.refreshSessionRuntimeConfig(session, config);
+      if (this.sessionGen(summary.id) !== gen) {
+        throw new LmcodeError(
+          ErrorCodes.SESSION_NOT_FOUND,
+          `Session "${summary.id}" was closed or deleted while resuming`,
+        );
+      }
     } catch (error) {
       await session.close().catch(() => {});
       throw error;
@@ -449,61 +529,70 @@ export class LmcodeCore implements PromisableMethods<CoreAPI> {
     if (input?.reload) {
       this.config = loadRuntimeConfig(this.configPath);
     }
-    return this.config;
+    return structuredClone(this.config);
   }
 
   async setGlobalConfig(input: SetGlobalConfigPayload): Promise<LmcodeConfig> {
-    const config = mergeConfigPatch(readConfigFile(this.configPath), input);
-    await writeConfigFile(this.configPath, config);
-    return this.config = loadRuntimeConfig(this.configPath);
+    return this.runConfigMutation(async () => {
+      const config = mergeConfigPatch(readConfigFile(this.configPath), input);
+      await writeConfigFile(this.configPath, config);
+      this.config = loadRuntimeConfig(this.configPath);
+      return structuredClone(this.config);
+    });
   }
 
   async removeProvider(input: RemoveProviderPayload): Promise<LmcodeConfig> {
-    const config = readConfigFile(this.configPath);
-    delete config.providers[input.providerId];
+    return this.runConfigMutation(async () => {
+      const config = readConfigFile(this.configPath);
+      delete config.providers[input.providerId];
 
-    let removedDefault = false;
-    const existingModels = config.models ?? {};
-    for (const [key, model] of Object.entries(existingModels)) {
-      if (
-        typeof model === 'object' &&
-        model !== null &&
-        !Array.isArray(model) &&
-        model['provider'] === input.providerId
-      ) {
-        delete existingModels[key];
-        if (config.defaultModel === key) removedDefault = true;
+      let removedDefault = false;
+      const existingModels = config.models ?? {};
+      for (const [key, model] of Object.entries(existingModels)) {
+        if (
+          typeof model === 'object' &&
+          model !== null &&
+          !Array.isArray(model) &&
+          model['provider'] === input.providerId
+        ) {
+          delete existingModels[key];
+          if (config.defaultModel === key) removedDefault = true;
+        }
       }
-    }
-    config.models = existingModels;
+      config.models = existingModels;
 
-    if (removedDefault) {
-      config.defaultModel = undefined;
-    }
+      if (removedDefault) {
+        config.defaultModel = undefined;
+      }
 
-    if (config.defaultProvider === input.providerId) {
-      config.defaultProvider = undefined;
-    }
+      if (config.defaultProvider === input.providerId) {
+        config.defaultProvider = undefined;
+      }
 
-    await writeConfigFile(this.configPath, config);
-    return this.config = loadRuntimeConfig(this.configPath);
+      await writeConfigFile(this.configPath, config);
+      this.config = loadRuntimeConfig(this.configPath);
+      return structuredClone(this.config);
+    });
   }
 
   async removeModel(input: RemoveModelPayload): Promise<LmcodeConfig> {
-    const config = readConfigFile(this.configPath);
-    if (config.models !== undefined) {
-      delete config.models[input.modelId];
-    }
+    return this.runConfigMutation(async () => {
+      const config = readConfigFile(this.configPath);
+      if (config.models !== undefined) {
+        delete config.models[input.modelId];
+      }
 
-    if (config.defaultModel === input.modelId) {
-      config.defaultModel = undefined;
-    }
-    if (config.utilityModel === input.modelId) {
-      config.utilityModel = undefined;
-    }
+      if (config.defaultModel === input.modelId) {
+        config.defaultModel = undefined;
+      }
+      if (config.utilityModel === input.modelId) {
+        config.utilityModel = undefined;
+      }
 
-    await writeConfigFile(this.configPath, config);
-    return this.config = loadRuntimeConfig(this.configPath);
+      await writeConfigFile(this.configPath, config);
+      this.config = loadRuntimeConfig(this.configPath);
+      return structuredClone(this.config);
+    });
   }
 
   prompt({ sessionId, ...payload }: SessionAgentPayload<PromptPayload>) {

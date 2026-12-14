@@ -113,12 +113,16 @@ pub(crate) fn jaccard(a: &[String], b: &[String]) -> f64 {
 }
 
 /// Linear recency decay: 1.0 at day 0, 0 at day 90+.
+/// Clamped to `0.0..=1.0` so clock-skewed future timestamps cannot exceed 1.0
+/// or overflow subtraction.
 pub fn recency_score(recorded_at_millis: i64) -> f64 {
-    let days = (now_millis() - recorded_at_millis) as f64 / (1000.0 * 60.0 * 60.0 * 24.0);
-    (1.0 - days / 90.0).max(0.0)
+    let elapsed_ms = now_millis().saturating_sub(recorded_at_millis).max(0);
+    let days = elapsed_ms as f64 / (1000.0 * 60.0 * 60.0 * 24.0);
+    (1.0 - days / 90.0).clamp(0.0, 1.0)
 }
 
-/// Cosine similarity clamped to 0 (negative similarity scores nothing).
+/// Cosine similarity clamped to `0.0..=1.0` (negative or non-finite values
+/// score 0.0 so NaN/Inf embeddings never corrupt ranking).
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
@@ -126,15 +130,26 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     let mut dot = 0.0f64;
     let mut norm_a = 0.0f64;
     let mut norm_b = 0.0f64;
-    for (x, y) in a.iter().zip(b.iter()) {
-        dot += (*x as f64) * (*y as f64);
-        norm_a += (*x as f64) * (*x as f64);
-        norm_b += (*y as f64) * (*y as f64);
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if !x.is_finite() || !y.is_finite() {
+            return 0.0;
+        }
+        let xf = x as f64;
+        let yf = y as f64;
+        dot += xf * yf;
+        norm_a += xf * xf;
+        norm_b += yf * yf;
     }
-    if norm_a == 0.0 || norm_b == 0.0 {
+    let denom = norm_a.sqrt() * norm_b.sqrt();
+    if !denom.is_finite() || denom == 0.0 {
         return 0.0;
     }
-    (dot / (norm_a.sqrt() * norm_b.sqrt())).max(0.0)
+    let sim = dot / denom;
+    if sim.is_finite() {
+        sim.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// Project affinity: same directory 1.0, same parent 0.3, otherwise 0.
@@ -226,8 +241,10 @@ pub fn rank_memos(
         .map(|memo| {
             let rule = score_memo(memo, query, current_project_dir, tag_cloud.as_ref());
             let score = match vector_scores.and_then(|scores| scores.get(&memo.id)) {
-                Some(vector) => rule * 0.6 + (*vector as f64).max(0.0) * 0.4,
-                None => rule,
+                Some(&vector) if vector.is_finite() => {
+                    rule * 0.6 + (vector as f64).clamp(0.0, 1.0) * 0.4
+                }
+                _ => rule,
             };
             ScoredMemo {
                 memo: memo.clone(),
@@ -393,5 +410,13 @@ mod tests {
             "blended={} expected={expected}",
             with_vector[0].score
         );
+    }
+
+    #[test]
+    fn recency_clamps_future_timestamps_and_cosine_guards_non_finite_values() {
+        let future = now_millis().saturating_add(10 * 24 * 60 * 60 * 1000);
+        assert_eq!(recency_score(future), 1.0);
+        assert_eq!(cosine_similarity(&[f32::NAN, 1.0], &[1.0, 1.0]), 0.0);
+        assert_eq!(cosine_similarity(&[f32::INFINITY, 1.0], &[1.0, 1.0]), 0.0);
     }
 }

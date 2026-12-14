@@ -582,7 +582,17 @@ export class TasksBrowserApp extends Container implements Focusable {
       body = '[no output captured]';
     else body = this.props.tailOutput;
 
-    const rawLines = body.split('\n');
+    const sanitizedBody = body
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\r', '\n')
+      .replaceAll('\t', '  ')
+      // oxlint-disable-next-line no-control-regex -- strips ANSI OSC escape sequences before terminal rendering
+      .replace(/\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g, '')
+      // oxlint-disable-next-line no-control-regex -- strips ANSI CSI escape sequences before terminal rendering
+      .replace(/\u001B\[[0-?]*[ -/]*[@-~]/g, '')
+      // oxlint-disable-next-line no-control-regex -- strips remaining C0/C1 control characters
+      .replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g, '');
+    const rawLines = sanitizedBody.split('\n');
     const tailLines = rawLines.slice(-innerHeight);
     const styled = tailLines.map((line) => chalk.hex(colors.textDim)(line));
     while (styled.length < innerHeight) styled.push('');

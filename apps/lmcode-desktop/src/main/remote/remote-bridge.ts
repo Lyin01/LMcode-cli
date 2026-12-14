@@ -9,6 +9,7 @@ import type { MemoryMemoStore } from '@lmcode/memory'
 import type { Event } from '@lmcode-cli/lmcode-sdk'
 import { restoreRedactedConfigPatch, sanitizeConfigForRenderer } from '../config-security.js'
 import { createMainEventBatcher, type MainEventBatcher } from '../ipc/main-event-batcher.js'
+import { IdleSessionReaper } from '../session-reaper.js'
 import { isPermissionMode } from '../../shared/permission-mode.js'
 import {
   assertRemoteSafeConfigPatch,
@@ -35,6 +36,8 @@ export interface RemoteConnection {
 interface ActiveSessionEntry {
   readonly session: Session
   readonly unsubscribeEvent: () => void
+  lastActivityAt: number
+  turnActive: boolean
 }
 
 function requireString(
@@ -174,6 +177,7 @@ export class RemoteBridge implements InteractionSurface {
   private readonly resumingSessions = new Map<string, Promise<ActiveSessionEntry>>()
   private readonly tearingDownSessions = new Set<string>()
   private readonly eventBatcher: MainEventBatcher
+  private readonly sessionReaper: IdleSessionReaper
   private readonly memoryStore: MemoryMemoStore
   private closing = false
 
@@ -184,11 +188,21 @@ export class RemoteBridge implements InteractionSurface {
     memoryStore: MemoryMemoStore,
     private readonly onConfigChanged?: () => void,
     private readonly releaseHostSession?: (sessionId: string) => Promise<void>,
+    private readonly isHostSessionActive?: (sessionId: string) => boolean,
   ) {
     this.memoryStore = memoryStore
     this.eventBatcher = createMainEventBatcher((sessionId, event) => {
       this.broadcast({ type: 'event', sessionId, event })
     })
+    this.sessionReaper = new IdleSessionReaper({
+      listCandidates: () =>
+        [...this.activeSessions.entries()]
+          .filter(([, entry]) => !entry.session.isClosed)
+          .map(([sessionId, entry]) => ({ sessionId, lastActivityAt: entry.lastActivityAt })),
+      canReclaim: (sessionId) => this.canReclaimIdleSession(sessionId),
+      reclaim: (sessionId) => this.reclaimIdleSession(sessionId),
+    })
+    this.sessionReaper.start()
     hub.attachSurface(this)
   }
 
@@ -247,6 +261,16 @@ export class RemoteBridge implements InteractionSurface {
 
   private broadcastEvent(sessionId: string, event: Event): void {
     if (this.closing || isNonMainTranscriptEvent(event)) return
+    const entry = this.activeSessions.get(sessionId)
+    if (entry !== undefined) {
+      entry.lastActivityAt = Date.now()
+      const isMain = event.agentId === undefined || event.agentId === 'main'
+      if (isMain && event.type === 'turn.started') {
+        entry.turnActive = true
+      } else if (isMain && event.type === 'turn.ended') {
+        entry.turnActive = false
+      }
+    }
     this.eventBatcher.push(sessionId, event)
   }
 
@@ -271,6 +295,7 @@ export class RemoteBridge implements InteractionSurface {
     }
     const existing = this.takeLiveEntry(sessionId)
     if (existing !== undefined) {
+      existing.lastActivityAt = Date.now()
       this.hub.bindSession(existing.session)
       return existing.session
     }
@@ -313,9 +338,41 @@ export class RemoteBridge implements InteractionSurface {
     const unsubscribeEvent = session.onEvent((event: Event) =>
       this.broadcastEvent(session.id, event),
     )
-    const entry: ActiveSessionEntry = { session, unsubscribeEvent }
+    const entry: ActiveSessionEntry = {
+      session,
+      unsubscribeEvent,
+      lastActivityAt: Date.now(),
+      turnActive: false,
+    }
     this.activeSessions.set(session.id, entry)
     return entry
+  }
+
+  private async canReclaimIdleSession(sessionId: string): Promise<boolean> {
+    if (this.closing) return false
+    const entry = this.activeSessions.get(sessionId)
+    if (entry === undefined || entry.session.isClosed) return false
+    if (Date.now() - entry.lastActivityAt < this.sessionReaper.idleTtlMs) return false
+    if (entry.turnActive) return false
+    if (this.hub.hasPendingForSession(sessionId)) return false
+    if ((await entry.session.listCronJobs()).length > 0) return false
+    if ((await entry.session.listBackgroundTasks({ activeOnly: true })).length > 0) return false
+    if (this.closing) return false
+    const current = this.activeSessions.get(sessionId)
+    if (current !== entry || current.session.isClosed) return false
+    if (Date.now() - current.lastActivityAt < this.sessionReaper.idleTtlMs) return false
+    if (current.turnActive) return false
+    if (this.hub.hasPendingForSession(sessionId)) return false
+    return true
+  }
+
+  private async reclaimIdleSession(sessionId: string): Promise<void> {
+    if (this.isHostSessionActive?.(sessionId) === true) {
+      // Desktop renderer still holds this session; only detach remote forwarding.
+      this.dropSession(sessionId)
+      return
+    }
+    await this.closeSession(sessionId)
   }
 
   dropSession(sessionId: string): void {
@@ -574,6 +631,7 @@ export class RemoteBridge implements InteractionSurface {
 
   async close(): Promise<void> {
     this.closing = true
+    this.sessionReaper.stop()
     this.eventBatcher.dispose()
     this.hub.detachSurface(this.name)
     this.connections.clear()

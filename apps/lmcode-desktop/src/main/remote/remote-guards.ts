@@ -2,6 +2,7 @@ import path from 'node:path'
 
 const REMOTE_FORBIDDEN_CONFIG_KEYS = [
   'yolo',
+  'unrestricted',
   'defaultPermissionMode',
   'permission',
   'hooks',
@@ -56,8 +57,20 @@ export function assertRemoteSafeMcpConfig(config: Record<string, unknown>): void
   if (Object.hasOwn(config, 'command') || Object.hasOwn(config, 'args')) {
     throw new Error('Remote MCP servers must use an HTTP/SSE url, not a local stdio command')
   }
-  if (Object.hasOwn(config, 'bearerTokenEnvVar')) {
+  if (Object.hasOwn(config, 'bearerTokenEnvVar') || Object.hasOwn(config, 'env')) {
     throw new Error('Remote MCP servers cannot read host environment variables')
+  }
+  if (Object.hasOwn(config, 'toolPolicy')) {
+    throw new Error('Remote MCP add cannot set toolPolicy; configure approval policies locally')
+  }
+  if (Object.hasOwn(config, 'cwd') || Object.hasOwn(config, 'executor')) {
+    throw new Error('Remote MCP servers cannot configure local process execution options')
+  }
+  if (Object.hasOwn(config, 'transport')) {
+    const transport = config['transport']
+    if (transport !== 'http' && transport !== 'sse' && transport !== 'streamable-http') {
+      throw new Error('Remote MCP servers must use an HTTP/SSE transport')
+    }
   }
   const url = config['url']
   if (typeof url !== 'string' || url.trim().length === 0) {

@@ -4,6 +4,8 @@ import type { VerifyUpdateCodeSignature } from 'electron-updater'
 
 const AUTHENTICODE_STATUS_VALID = 0
 const AUTHENTICODE_STATUS_UNKNOWN_ERROR = 1
+const WIN32_CERT_E_UNTRUSTEDROOT = 0x800b0109
+const AUTHENTICODE_EMBEDDED_SIGNATURE_TYPE = 'Authenticode'
 const SIGNATURE_PROBE_TIMEOUT_MS = 20_000
 const SIGNATURE_PROBE_MAX_BUFFER_BYTES = 1024 * 1024
 const UPDATE_SIGNATURE_FILE_ENV = 'LMCODE_UPDATE_SIGNATURE_FILE'
@@ -32,11 +34,16 @@ if ($null -ne $signature.SignerCertificate) {
   }
 }
 
+$win32ErrorField = $signature.GetType().GetField('win32Error', [Reflection.BindingFlags]'NonPublic,Instance')
+$win32Error = if ($null -ne $win32ErrorField) { [uint32]$win32ErrorField.GetValue($signature) } else { $null }
+
 [ordered]@{
   path = $signature.Path
   status = [int]$signature.Status
   statusName = [string]$signature.Status
   statusMessage = $signature.StatusMessage
+  signatureType = [string]$signature.SignatureType
+  win32Error = $win32Error
   thumbprint = if ($null -ne $signature.SignerCertificate) { $signature.SignerCertificate.Thumbprint } else { $null }
   chainBuildsAllowUnknownCertificateAuthority = $chainBuilds
   chainStatuses = @($chainStatuses)
@@ -48,6 +55,8 @@ export interface WindowsUpdateSignatureInfo {
   readonly status: number
   readonly statusName: string
   readonly statusMessage: string
+  readonly signatureType?: string
+  readonly win32Error?: number | null
   readonly thumbprint: string | null
   readonly chainBuildsAllowUnknownCertificateAuthority: boolean
   readonly chainStatuses: readonly string[]
@@ -73,6 +82,10 @@ function parseSignatureProbeOutput(output: string): WindowsUpdateSignatureInfo {
     typeof value.status !== 'number' ||
     typeof value.statusName !== 'string' ||
     typeof value.statusMessage !== 'string' ||
+    typeof value.signatureType !== 'string' ||
+    (value.win32Error !== undefined &&
+      value.win32Error !== null &&
+      typeof value.win32Error !== 'number') ||
     (typeof value.thumbprint !== 'string' && value.thumbprint !== null) ||
     typeof value.chainBuildsAllowUnknownCertificateAuthority !== 'boolean' ||
     !Array.isArray(value.chainStatuses) ||
@@ -86,6 +99,8 @@ function parseSignatureProbeOutput(output: string): WindowsUpdateSignatureInfo {
     status: value.status,
     statusName: value.statusName,
     statusMessage: value.statusMessage,
+    signatureType: value.signatureType,
+    win32Error: value.win32Error ?? null,
     thumbprint: value.thumbprint,
     chainBuildsAllowUnknownCertificateAuthority:
       value.chainBuildsAllowUnknownCertificateAuthority,
@@ -96,7 +111,7 @@ function parseSignatureProbeOutput(output: string): WindowsUpdateSignatureInfo {
 async function probeWindowsUpdateSignature(
   updateFile: string,
 ): Promise<WindowsUpdateSignatureInfo> {
-  const systemRoot = process.env['SystemRoot'] ?? 'C:\\Windows'
+  const systemRoot = process.env['SystemRoot']?.trim() || 'C:\\Windows'
   const powershell = path.join(
     systemRoot,
     'System32',
@@ -158,6 +173,13 @@ export function evaluateWindowsUpdateSignature(
     return 'Authenticode verified a different file path'
   }
 
+  if (
+    signature.signatureType !== undefined &&
+    signature.signatureType !== AUTHENTICODE_EMBEDDED_SIGNATURE_TYPE
+  ) {
+    return `Authenticode signature must be embedded (got ${signature.signatureType || 'none'})`
+  }
+
   const thumbprint = normalizeThumbprint(signature.thumbprint)
   if (!TRUSTED_WINDOWS_UPDATE_CERTIFICATE_THUMBPRINTS.has(thumbprint)) {
     return `Update signer certificate is not pinned (${thumbprint || 'missing thumbprint'})`
@@ -170,10 +192,14 @@ export function evaluateWindowsUpdateSignature(
   const hasOnlyUntrustedRoot =
     signature.chainStatuses.length === 1 &&
     signature.chainStatuses[0] === 'UntrustedRoot'
+  const matchesUntrustedRootWin32Error =
+    signature.win32Error === undefined ||
+    (signature.win32Error !== null && (signature.win32Error >>> 0) === WIN32_CERT_E_UNTRUSTEDROOT)
   if (
     signature.status === AUTHENTICODE_STATUS_UNKNOWN_ERROR &&
     signature.chainBuildsAllowUnknownCertificateAuthority &&
-    hasOnlyUntrustedRoot
+    hasOnlyUntrustedRoot &&
+    matchesUntrustedRootWin32Error
   ) {
     return null
   }

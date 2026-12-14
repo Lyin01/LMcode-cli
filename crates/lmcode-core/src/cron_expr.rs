@@ -84,20 +84,81 @@ impl CronExpression {
     }
 
     /// The first matching local time strictly after `from` (minute
-    /// resolution). Searches up to one year ahead.
+    /// resolution). Uses field-by-field skipping across a 5-year horizon so
+    /// unsatisfiable dates (e.g. Feb 31) finish in <100 steps and valid
+    /// leap-day schedules (Feb 29) are found cleanly.
     pub fn next_after(&self, from: &DateTime<Local>) -> Option<DateTime<Local>> {
-        // Start at the next whole minute.
         let mut candidate = (*from + Duration::minutes(1))
             .with_second(0)?
             .with_nanosecond(0)?;
-        let horizon = *from + Duration::days(366);
-        while candidate <= horizon {
-            if self.matches(&candidate) {
-                return Some(candidate);
+        let horizon = *from + Duration::days(5 * 366);
+        let mut guard = 0usize;
+        while candidate <= horizon && guard < 10_000 {
+            guard += 1;
+            if !self.months.matches(candidate.month()) {
+                // Jump to the 1st of the next month at 00:00.
+                let (next_year, next_month) = if candidate.month() == 12 {
+                    (candidate.year() + 1, 1)
+                } else {
+                    (candidate.year(), candidate.month() + 1)
+                };
+                candidate = local_ymd_hm(next_year, next_month, 1, 0, 0)?;
+                continue;
             }
-            candidate += Duration::minutes(1);
+            let day_of_month = self.days.matches(candidate.day());
+            let weekday = candidate.weekday().num_days_from_sunday();
+            let day_of_week = self.weekdays.matches(weekday);
+            let day_ok = if self.days.any && self.weekdays.any {
+                true
+            } else if self.days.any {
+                day_of_week
+            } else if self.weekdays.any {
+                day_of_month
+            } else {
+                day_of_month || day_of_week
+            };
+            if !day_ok {
+                // Jump to the next day at 00:00.
+                let next_date = candidate.date_naive().succ_opt()?;
+                candidate =
+                    local_ymd_hm(next_date.year(), next_date.month(), next_date.day(), 0, 0)?;
+                continue;
+            }
+            if !self.hours.matches(candidate.hour()) {
+                // Jump to the next hour at :00.
+                candidate = (candidate + Duration::hours(1))
+                    .with_minute(0)?
+                    .with_second(0)?
+                    .with_nanosecond(0)?;
+                continue;
+            }
+            if !self.minutes.matches(candidate.minute()) {
+                candidate += Duration::minutes(1);
+                continue;
+            }
+            return Some(candidate);
         }
         None
+    }
+}
+
+fn local_ymd_hm(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+) -> Option<DateTime<Local>> {
+    use chrono::TimeZone;
+    let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour, minute, 0)?;
+    match Local.from_local_datetime(&naive) {
+        chrono::LocalResult::Single(dt) => Some(dt),
+        chrono::LocalResult::Ambiguous(early, _) => Some(early),
+        chrono::LocalResult::None => {
+            // Spring-forward DST gap: step forward by 1 hour.
+            let shifted = naive + Duration::hours(1);
+            Local.from_local_datetime(&shifted).earliest()
+        }
     }
 }
 

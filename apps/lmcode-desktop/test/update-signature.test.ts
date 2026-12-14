@@ -71,4 +71,27 @@ describe('Windows update signature verification', () => {
       ),
     ).toContain('UnknownError')
   })
+
+  it('rejects non-Authenticode signature types and unexpected WinVerifyTrust errors', () => {
+    expect(
+      evaluateWindowsUpdateSignature(
+        signature({ signatureType: 'Authenticode', win32Error: 0x800b0109 }),
+        updateFile,
+      ),
+    ).toBeNull()
+
+    expect(
+      evaluateWindowsUpdateSignature(
+        signature({ signatureType: 'Catalog', win32Error: 0x800b0109 }),
+        updateFile,
+      ),
+    ).toContain('Catalog')
+
+    expect(
+      evaluateWindowsUpdateSignature(
+        signature({ signatureType: 'Authenticode', win32Error: 0x80096010 }),
+        updateFile,
+      ),
+    ).toContain('UnknownError')
+  })
 })

@@ -722,9 +722,15 @@ export class BackgroundProcessManager {
 
   /**
    * Wait for a task to reach a terminal state.
-   * Returns immediately if already terminal. Times out after `timeoutMs`.
+   * Returns immediately if already terminal. Times out after `timeoutMs`, or
+   * rejects immediately if `signal` aborts.
    */
-  async wait(taskId: string, timeoutMs = 30_000): Promise<BackgroundTaskInfo | undefined> {
+  async wait(
+    taskId: string,
+    timeoutMs = 30_000,
+    signal?: AbortSignal,
+  ): Promise<BackgroundTaskInfo | undefined> {
+    signal?.throwIfAborted();
     const entry = this.processes.get(taskId);
     if (!entry) return undefined;
     if (TERMINAL_STATUSES.has(entry.status)) {
@@ -734,6 +740,7 @@ export class BackgroundProcessManager {
 
     let terminalWaiter: (() => void) | undefined;
     let timeout: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
     try {
       await Promise.race([
         new Promise<void>((resolve) => {
@@ -742,10 +749,30 @@ export class BackgroundProcessManager {
         }),
         new Promise<void>((resolve) => {
           timeout = setTimeout(resolve, timeoutMs);
+          timeout.unref?.();
         }),
+        ...(signal !== undefined
+          ? [
+              new Promise<never>((_, reject) => {
+                onAbort = () => {
+                  const err = new Error('Task wait aborted');
+                  err.name = 'AbortError';
+                  reject(signal.reason instanceof Error ? signal.reason : err);
+                };
+                if (signal.aborted) {
+                  onAbort();
+                } else {
+                  signal.addEventListener('abort', onAbort, { once: true });
+                }
+              }),
+            ]
+          : []),
       ]);
     } finally {
       if (timeout !== undefined) clearTimeout(timeout);
+      if (onAbort !== undefined) {
+        signal?.removeEventListener('abort', onAbort);
+      }
       if (terminalWaiter !== undefined) {
         const index = entry.waiters.indexOf(terminalWaiter);
         if (index !== -1) entry.waiters.splice(index, 1);

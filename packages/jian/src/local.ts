@@ -1,19 +1,21 @@
+import { randomUUID } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { spawn } from 'node:child_process';
-import type { Dirent } from 'node:fs';
+import { constants as fsConstants, type Dirent } from 'node:fs';
 import {
-  appendFile,
   lstat,
   mkdir,
   open,
   readdir,
   readFile,
   realpath as fsRealpath,
+  rename,
   stat,
+  unlink,
   writeFile,
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join, normalize } from 'pathe';
+import { dirname, isAbsolute, join, normalize } from 'pathe';
 import type { Readable, Writable } from 'node:stream';
 
 import { detectEnvironmentFromNode, type Environment } from './environment';
@@ -510,10 +512,60 @@ export class LocalJian implements Jian {
     const resolved = this._resolvePath(path);
     const encoding = options?.encoding ?? 'utf-8';
     const mode = options?.mode ?? 'w';
+    const bytes = Buffer.from(data, encoding);
     if (mode === 'a') {
-      await appendFile(resolved, data, encoding);
-    } else {
-      await writeFile(resolved, data, encoding);
+      const noFollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+      const flags =
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | noFollow;
+      const fh = await open(resolved, flags, 0o666);
+      try {
+        await fh.writeFile(bytes);
+      } finally {
+        await fh.close();
+      }
+      return data.length;
+    }
+
+    // Atomic overwrite via temp file in the same directory + fsync + rename:
+    // prevents partial truncation on crash/ENOSPC and refuses to follow a
+    // leaf symlink swapped into place between approval and write.
+    let existingMode: number | undefined;
+    try {
+      const ls = await lstat(resolved);
+      if (ls.isDirectory()) {
+        const err = new Error(`EISDIR: illegal operation on a directory, open '${resolved}'`) as NodeJS.ErrnoException;
+        err.code = 'EISDIR';
+        throw err;
+      }
+      if (ls.isFile()) {
+        existingMode = ls.mode & 0o777;
+      }
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') {
+        throw error;
+      }
+    }
+
+    const parent = dirname(resolved);
+    const tmp = join(parent, `.lmcode-tmp-${process.pid}-${randomUUID()}`);
+    let fh;
+    try {
+      fh = await open(
+        tmp,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+        existingMode ?? 0o666,
+      );
+      await fh.writeFile(bytes);
+      await fh.sync();
+      await fh.close();
+      fh = undefined;
+      await rename(tmp, resolved);
+    } catch (error) {
+      if (fh !== undefined) {
+        await fh.close().catch(() => {});
+      }
+      await unlink(tmp).catch(() => {});
+      throw error;
     }
     return data.length;
   }

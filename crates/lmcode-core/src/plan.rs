@@ -80,20 +80,10 @@ impl PlanMode {
     }
 }
 
-/// Short random id (`plan-<8 hex>`), the Rust stand-in for the TS hero slug.
-/// A process-wide counter guarantees uniqueness within one run.
+/// Short random id (`plan-<8 hex>`), backed by UUIDv4 entropy.
 fn generate_plan_id() -> String {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mixed =
-        nanos ^ (nanos >> 33) ^ ((std::process::id() as u128) << 17) ^ ((counter as u128) << 41);
-    format!("plan-{:08x}", (mixed & 0xffff_ffff) as u32)
+    let raw = uuid::Uuid::new_v4().simple().to_string();
+    format!("plan-{}", &raw[..8])
 }
 
 #[cfg(test)]

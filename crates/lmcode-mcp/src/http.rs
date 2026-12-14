@@ -16,6 +16,11 @@ use crate::config::McpServerConfig;
 use crate::error::McpError;
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+const MIN_TIMEOUT_MS: u64 = 1_000;
+const MAX_TIMEOUT_MS: u64 = 600_000;
+const MAX_HTTP_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_ERROR_BYTES: usize = 64 * 1024;
+const MAX_SSE_BYTES: usize = 16 * 1024 * 1024;
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const CLIENT_NAME: &str = "lmcode";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -34,24 +39,42 @@ pub struct HttpMcpClient {
 
 impl HttpMcpClient {
     pub fn new(name: &str, config: &McpServerConfig) -> Result<Self, McpError> {
-        let Some(url) = config.url.clone().filter(|url| !url.trim().is_empty()) else {
+        let Some(raw_url) = config.url.clone().filter(|url| !url.trim().is_empty()) else {
             return Err(McpError::Config {
                 path: name.to_string(),
                 message: "http transport requires a `url`".to_string(),
             });
         };
+        let parsed = reqwest::Url::parse(raw_url.trim()).map_err(|error| McpError::Config {
+            path: name.to_string(),
+            message: format!("invalid http transport URL: {error}"),
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(McpError::Config {
+                path: name.to_string(),
+                message: format!(
+                    "unsupported URL scheme `{}` (expected http or https)",
+                    parsed.scheme()
+                ),
+            });
+        }
+        let timeout_ms = config
+            .tool_timeout_ms
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .map_err(|error| McpError::Io(format!("failed to build HTTP client: {error}")))?;
         Ok(Self {
             server_name: name.to_string(),
-            url,
+            url: parsed.to_string(),
             headers: config.headers.clone(),
             client,
             session_id: None,
             next_id: 1,
-            timeout: Duration::from_millis(config.tool_timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS)),
+            timeout: Duration::from_millis(timeout_ms),
         })
     }
 
@@ -133,7 +156,9 @@ impl HttpMcpClient {
             "method": method,
             "params": params,
         });
-        let deadline = tokio::time::Instant::now() + self.timeout;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(self.timeout)
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_millis(MAX_TIMEOUT_MS));
         let response = self.post_until(&body, deadline).await?;
 
         if let Some(session) = response
@@ -166,20 +191,20 @@ impl HttpMcpClient {
                 }),
             }
         } else {
-            let value: Value = match tokio::time::timeout_at(deadline, response.json()).await {
-                Ok(Ok(value)) => value,
-                Ok(Err(error)) => {
-                    return Err(McpError::Protocol(format!(
-                        "invalid JSON response: {error}"
-                    )));
-                }
-                Err(_) => {
-                    return Err(McpError::Timeout {
-                        server: self.server_name.clone(),
-                        ms: self.timeout.as_millis() as u64,
-                    });
-                }
+            let bytes = match read_response_bytes_bounded(
+                response,
+                deadline,
+                MAX_HTTP_JSON_BYTES,
+                &self.server_name,
+                self.timeout,
+            )
+            .await
+            {
+                Ok(bytes) => bytes,
+                Err(error) => return Err(error),
             };
+            let value: Value = serde_json::from_slice(&bytes)
+                .map_err(|error| McpError::Protocol(format!("invalid JSON response: {error}")))?;
             extract_result(value, &self.server_name)
         }
     }
@@ -192,7 +217,9 @@ impl HttpMcpClient {
         });
         // Notifications get 202 Accepted with no body; errors here are fatal
         // for the handshake, so surface them.
-        let deadline = tokio::time::Instant::now() + self.timeout;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(self.timeout)
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_millis(MAX_TIMEOUT_MS));
         let _ = self.post_until(&body, deadline).await?;
         Ok(())
     }
@@ -228,11 +255,7 @@ impl HttpMcpClient {
 
         let status = response.status();
         if !status.is_success() {
-            let body = tokio::time::timeout_at(deadline, response.text())
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default();
+            let body = read_error_body_bounded(response, deadline, MAX_HTTP_ERROR_BYTES).await;
             return Err(McpError::Server {
                 server: self.server_name.clone(),
                 message: format!("HTTP {}: {}", status.as_u16(), body.trim()),
@@ -240,6 +263,62 @@ impl HttpMcpClient {
         }
         Ok(response)
     }
+}
+
+async fn read_response_bytes_bounded(
+    response: reqwest::Response,
+    deadline: tokio::time::Instant,
+    max_bytes: usize,
+    server_name: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, McpError> {
+    if let Some(len) = response.content_length()
+        && len as usize > max_bytes
+    {
+        return Err(McpError::Protocol(format!(
+            "HTTP response from `{server_name}` exceeded {max_bytes} bytes limit"
+        )));
+    }
+    let mut stream = response.bytes_stream();
+    let mut out = Vec::new();
+    while let Some(chunk) = match tokio::time::timeout_at(deadline, stream.next()).await {
+        Ok(item) => item,
+        Err(_) => {
+            return Err(McpError::Timeout {
+                server: server_name.to_string(),
+                ms: timeout.as_millis() as u64,
+            });
+        }
+    } {
+        let bytes = chunk.map_err(|error| McpError::Io(error.to_string()))?;
+        if out.len().saturating_add(bytes.len()) > max_bytes {
+            return Err(McpError::Protocol(format!(
+                "HTTP response from `{server_name}` exceeded {max_bytes} bytes limit"
+            )));
+        }
+        out.extend_from_slice(&bytes);
+    }
+    Ok(out)
+}
+
+async fn read_error_body_bounded(
+    response: reqwest::Response,
+    deadline: tokio::time::Instant,
+    max_bytes: usize,
+) -> String {
+    let mut stream = response.bytes_stream();
+    let mut out = Vec::new();
+    while let Ok(Some(Ok(bytes))) = tokio::time::timeout_at(deadline, stream.next()).await {
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        out.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+        if out.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn drain_valid_utf8(pending: &mut Vec<u8>) -> String {
@@ -287,8 +366,15 @@ async fn parse_sse_response(
     let mut pending_utf8: Vec<u8> = Vec::new();
     let mut buffer = String::new();
     let mut data_lines: Vec<String> = Vec::new();
+    let mut total_sse_bytes: usize = 0;
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|error| McpError::Io(error.to_string()))?;
+        total_sse_bytes = total_sse_bytes.saturating_add(bytes.len());
+        if total_sse_bytes > MAX_SSE_BYTES {
+            return Err(McpError::Protocol(format!(
+                "SSE response from `{server_name}` exceeded {MAX_SSE_BYTES} bytes limit"
+            )));
+        }
         pending_utf8.extend_from_slice(&bytes);
         buffer.push_str(&drain_valid_utf8(&mut pending_utf8));
         while let Some(newline) = buffer.find('\n') {
@@ -376,5 +462,31 @@ mod tests {
         assert_eq!(client.server_name(), "http-server");
         assert_eq!(client.session_id(), None);
         assert_eq!(client.timeout.as_millis(), 5_000);
+    }
+
+    #[test]
+    fn http_config_rejects_non_http_scheme_and_clamps_timeout() {
+        let bad = McpServerConfig {
+            command: None,
+            args: vec![],
+            env: Default::default(),
+            url: Some("file:///etc/passwd".to_string()),
+            headers: Default::default(),
+            tool_timeout_ms: None,
+            disabled: None,
+        };
+        assert!(HttpMcpClient::new("bad-scheme", &bad).is_err());
+
+        let huge = McpServerConfig {
+            command: None,
+            args: vec![],
+            env: Default::default(),
+            url: Some("https://example.com/mcp".to_string()),
+            headers: Default::default(),
+            tool_timeout_ms: Some(u64::MAX),
+            disabled: None,
+        };
+        let client = HttpMcpClient::new("clamped", &huge).unwrap();
+        assert_eq!(client.timeout.as_millis(), MAX_TIMEOUT_MS as u128);
     }
 }

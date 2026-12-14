@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::memo::MemoryMemo;
 
 const EMBEDDING_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_EMBEDDING_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Text embedded for a memo (mirrors `buildEmbeddingText`).
 pub fn build_embedding_text(memo: &MemoryMemo) -> String {
@@ -74,6 +75,9 @@ impl EmbeddingEngine for OpenAiEmbeddingEngine {
     }
 
     async fn embed(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Some(Vec::new());
+        }
         let base_url = self.base_url.as_deref()?;
         let url = format!("{}/embeddings", base_url.trim_end_matches('/'));
         let mut request = self
@@ -84,38 +88,74 @@ impl EmbeddingEngine for OpenAiEmbeddingEngine {
             request = request.bearer_auth(api_key);
         }
 
-        let response = request.send().await.ok()?;
+        let mut response = request.send().await.ok()?;
         if !response.status().is_success() {
             return None;
         }
-        let value: Value = response.json().await.ok()?;
-        let data = value.get("data")?.as_array()?;
-        let mut vectors: Vec<(u64, Vec<f32>)> = Vec::with_capacity(data.len());
-        for (position, item) in data.iter().enumerate() {
-            let embedding = item.get("embedding")?.as_array()?;
-            let vector: Vec<f32> = embedding
-                .iter()
-                .filter_map(Value::as_f64)
-                .map(|value| value as f32)
-                .collect();
-            if vector.is_empty() {
-                return None;
-            }
-            // Sort by the response's own index so non-conforming gateways
-            // that reply out of order still map vectors to the right texts.
-            let index = item
-                .get("index")
-                .and_then(Value::as_u64)
-                .unwrap_or(position as u64);
-            vectors.push((index, vector));
-        }
-        vectors.sort_by_key(|(index, _)| *index);
-        let vectors: Vec<Vec<f32>> = vectors.into_iter().map(|(_, vector)| vector).collect();
-        if vectors.len() != texts.len() {
+        if let Some(len) = response.content_length()
+            && len as usize > MAX_EMBEDDING_RESPONSE_BYTES
+        {
             return None;
         }
-        Some(vectors)
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if body.len().saturating_add(chunk.len()) > MAX_EMBEDDING_RESPONSE_BYTES {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let value: Value = serde_json::from_slice(&body).ok()?;
+        parse_openai_embeddings_value(&value, texts.len())
     }
+}
+
+pub(crate) fn parse_openai_embeddings_value(
+    value: &Value,
+    expected_count: usize,
+) -> Option<Vec<Vec<f32>>> {
+    let data = value.get("data")?.as_array()?;
+    if data.len() != expected_count {
+        return None;
+    }
+    let mut vectors: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
+    let mut expected_dim: Option<usize> = None;
+    for (position, item) in data.iter().enumerate() {
+        let embedding = item.get("embedding")?.as_array()?;
+        if embedding.is_empty() {
+            return None;
+        }
+        let mut vector = Vec::with_capacity(embedding.len());
+        for element in embedding {
+            let num = element.as_f64()? as f32;
+            if !num.is_finite() {
+                return None;
+            }
+            vector.push(num);
+        }
+        match expected_dim {
+            Some(dim) if dim != vector.len() => return None,
+            None => expected_dim = Some(vector.len()),
+            _ => {}
+        }
+        // Sort by the response's own index so non-conforming gateways that
+        // reply out of order still map vectors to the right texts, while
+        // rejecting duplicate or out-of-range indices.
+        let index = match item.get("index") {
+            Some(raw) => usize::try_from(raw.as_u64()?).ok()?,
+            None => position,
+        };
+        if index >= expected_count {
+            return None;
+        }
+        vectors.push((index, vector));
+    }
+    vectors.sort_by_key(|(index, _)| *index);
+    for (expected_index, (actual_index, _)) in vectors.iter().enumerate() {
+        if *actual_index != expected_index {
+            return None;
+        }
+    }
+    Some(vectors.into_iter().map(|(_, vector)| vector).collect())
 }
 
 /// Local ONNX engine (fastembed `bge-small-zh-v1.5`), compiled in behind the
@@ -125,6 +165,7 @@ impl EmbeddingEngine for OpenAiEmbeddingEngine {
 #[cfg(feature = "local-embeddings")]
 pub struct LocalEmbeddingEngine {
     model: String,
+    available: std::sync::Arc<std::sync::atomic::AtomicBool>,
     state: std::sync::Arc<std::sync::Mutex<LocalState>>,
 }
 
@@ -143,6 +184,7 @@ impl LocalEmbeddingEngine {
     pub fn new() -> Self {
         Self {
             model: Self::MODEL.to_string(),
+            available: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             state: std::sync::Arc::new(std::sync::Mutex::new(LocalState::Uninitialized)),
         }
     }
@@ -159,10 +201,7 @@ impl Default for LocalEmbeddingEngine {
 #[async_trait]
 impl EmbeddingEngine for LocalEmbeddingEngine {
     fn available(&self) -> bool {
-        match self.state.lock() {
-            Ok(state) => !matches!(*state, LocalState::Failed),
-            Err(_) => false,
-        }
+        self.available.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn model(&self) -> &str {
@@ -170,11 +209,16 @@ impl EmbeddingEngine for LocalEmbeddingEngine {
     }
 
     async fn embed(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
+        if !self.available() {
+            return None;
+        }
         let state_arc = std::sync::Arc::clone(&self.state);
+        let available_arc = std::sync::Arc::clone(&self.available);
         let texts_owned = texts.to_vec();
         tokio::task::spawn_blocking(move || {
             let mut state = state_arc.lock().ok()?;
             if matches!(*state, LocalState::Failed) {
+                available_arc.store(false, std::sync::atomic::Ordering::Release);
                 return None;
             }
             if matches!(*state, LocalState::Uninitialized) {
@@ -185,6 +229,7 @@ impl EmbeddingEngine for LocalEmbeddingEngine {
                     Ok(model) => *state = LocalState::Ready(Box::new(model)),
                     Err(_) => {
                         *state = LocalState::Failed;
+                        available_arc.store(false, std::sync::atomic::Ordering::Release);
                         return None;
                     }
                 }
@@ -237,6 +282,39 @@ mod tests {
         );
         assert!(ready.available());
         assert_eq!(ready.model(), OpenAiEmbeddingEngine::DEFAULT_MODEL);
+    }
+
+    #[test]
+    fn parse_openai_embeddings_rejects_malformed_and_duplicate_entries() {
+        let non_numeric = serde_json::json!({
+            "data": [{ "index": 0, "embedding": [1.0, "bad"] }]
+        });
+        assert!(parse_openai_embeddings_value(&non_numeric, 1).is_none());
+
+        let dup_index = serde_json::json!({
+            "data": [
+                { "index": 0, "embedding": [1.0, 2.0] },
+                { "index": 0, "embedding": [3.0, 4.0] }
+            ]
+        });
+        assert!(parse_openai_embeddings_value(&dup_index, 2).is_none());
+
+        let mismatched_dim = serde_json::json!({
+            "data": [
+                { "index": 0, "embedding": [1.0, 2.0] },
+                { "index": 1, "embedding": [3.0] }
+            ]
+        });
+        assert!(parse_openai_embeddings_value(&mismatched_dim, 2).is_none());
+
+        let valid_reordered = serde_json::json!({
+            "data": [
+                { "index": 1, "embedding": [3.0, 4.0] },
+                { "index": 0, "embedding": [1.0, 2.0] }
+            ]
+        });
+        let parsed = parse_openai_embeddings_value(&valid_reordered, 2).unwrap();
+        assert_eq!(parsed, vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
     }
 }
 

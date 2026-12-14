@@ -42,7 +42,7 @@ export interface TranscriptControllerHost {
 export class TranscriptController {
   private welcomeComponent: WelcomeComponent | undefined;
   private committedComponent: CommittedTranscriptComponent | undefined;
-  private readonly liveComponentToEntry = new Map<Component, TranscriptEntry>();
+  private readonly liveComponentToEntries = new Map<Component, TranscriptEntry[]>();
   private readonly pendingComponents = new Set<Component>();
 
   private static readonly LIVE_LIMIT = 150;
@@ -54,12 +54,27 @@ export class TranscriptController {
   }
 
   findEntryForComponent(component: Component): TranscriptEntry | undefined {
-    return this.liveComponentToEntry.get(component);
+    return this.liveComponentToEntries.get(component)?.[0];
   }
 
   registerLiveComponent(component: Component, entry: TranscriptEntry): void {
-    this.liveComponentToEntry.set(component, entry);
+    this.liveComponentToEntries.set(component, [entry]);
     markTranscriptComponent(component, entry);
+  }
+
+  addEntryForLiveComponent(component: Component, entry: TranscriptEntry): void {
+    const existing = this.liveComponentToEntries.get(component);
+    if (existing !== undefined) {
+      if (!existing.includes(entry)) existing.push(entry);
+    } else {
+      this.liveComponentToEntries.set(component, [entry]);
+      markTranscriptComponent(component, entry);
+    }
+  }
+
+  unregisterLiveComponent(component: Component): void {
+    this.liveComponentToEntries.delete(component);
+    this.pendingComponents.delete(component);
   }
 
   markPending(component: Component): void {
@@ -88,15 +103,15 @@ export class TranscriptController {
     const children = container.children;
     if (children.length <= TranscriptController.LIVE_LIMIT) return;
 
-    const toCommit: { component: Component; entry: TranscriptEntry }[] = [];
+    const toCommit: { component: Component; entries: readonly TranscriptEntry[] }[] = [];
     for (const child of children) {
       if (this.pendingComponents.has(child)) continue;
       if (child === this.welcomeComponent) continue;
       if (child === this.committedComponent) continue;
-      const entry = this.liveComponentToEntry.get(child);
-      if (entry === undefined) continue;
+      const entries = this.liveComponentToEntries.get(child);
+      if (entries === undefined || entries.length === 0) continue;
       if (children.length - toCommit.length <= TranscriptController.LIVE_LIMIT) break;
-      toCommit.push({ component: child, entry });
+      toCommit.push({ component: child, entries });
     }
 
     if (toCommit.length === 0) return;
@@ -106,13 +121,17 @@ export class TranscriptController {
       container.children.unshift(this.committedComponent);
     }
 
-    for (const { component, entry } of toCommit) {
-      this.committedComponent.appendEntry(entry, state.theme.colors);
+    let appendedEntries = 0;
+    for (const { component, entries } of toCommit) {
+      for (const entry of entries) {
+        this.committedComponent.appendEntry(entry, state.theme.colors);
+        appendedEntries += 1;
+      }
       container.removeChild(component);
-      this.liveComponentToEntry.delete(component);
+      this.liveComponentToEntries.delete(component);
     }
 
-    this.committedComponent.setCount(this.committedComponent.getCount() + toCommit.length);
+    this.committedComponent.setCount(this.committedComponent.getCount() + appendedEntries);
     if (process.env['LMCODE_DEBUG'] === '1') {
       this.host.showStatus(
         `[debug] committed=${this.committedComponent.getCount()} live=${this.getLiveCount()}`
@@ -217,7 +236,7 @@ export class TranscriptController {
     this.host.state.transcriptEntries.push(entry);
     const component = this.createComponent(entry);
     if (component) {
-      this.liveComponentToEntry.set(component, entry);
+      this.liveComponentToEntries.set(component, [entry]);
       markTranscriptComponent(component, entry);
       this.host.state.transcriptContainer.addChild(component);
       this.host.state.ui.requestRender();
@@ -232,7 +251,7 @@ export class TranscriptController {
     this.welcomeComponent?.stopBreathing();
     this.welcomeComponent = undefined;
     this.committedComponent = undefined;
-    this.liveComponentToEntry.clear();
+    this.liveComponentToEntries.clear();
     this.pendingComponents.clear();
     for (const child of state.transcriptContainer.children) {
       const disposable = child as Component & { dispose?: () => void };
@@ -324,8 +343,12 @@ export class TranscriptController {
     this.welcomeComponent?.stopBreathing();
     this.welcomeComponent = undefined;
     this.committedComponent = undefined;
-    this.liveComponentToEntry.clear();
+    this.liveComponentToEntries.clear();
     this.pendingComponents.clear();
+    for (const child of state.transcriptContainer.children) {
+      const disposable = child as Component & { dispose?: () => void };
+      disposable.dispose?.();
+    }
     state.transcriptContainer.clear();
     this.clearTerminalInlineImages();
     state.todoPanel.clear();

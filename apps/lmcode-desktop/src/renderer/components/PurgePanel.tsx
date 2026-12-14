@@ -58,17 +58,27 @@ export function PurgePanel({ open, onClose }: PurgePanelProps) {
   // (opening the panel, applying a rule) while the user is still typing.
   const dirtyRef = useRef(false)
   dirtyRef.current = dirty
+  const draftEditEpochRef = useRef(0)
+  const refreshSeqRef = useRef(0)
+  const busyRef = useRef(false)
+  const openRef = useRef(open)
+  openRef.current = open
 
   const refresh = useCallback(async (force = false): Promise<void> => {
+    const seq = (refreshSeqRef.current += 1)
+    const editEpochAtStart = draftEditEpochRef.current
     const next = await window.lmcodeAPI.purgeStatus()
+    if (!openRef.current || refreshSeqRef.current !== seq) return
     setStatus(next)
-    // force：以磁盘为准。面板重新打开或用户点刷新时必须走这条，
-    // 否则会拿着一份关面板前留下的旧草稿去覆盖刚改过的 prompt.md。
-    if (force || !dirtyRef.current) {
+    // force：以磁盘为准，但绝不覆盖本次刷新开始后用户新输入的草稿。
+    const editedDuringRefresh = draftEditEpochRef.current !== editEpochAtStart
+    if ((force && !editedDuringRefresh) || !dirtyRef.current) {
       setDraft(next.promptText)
       setDirty(false)
     }
-    setSkills(await window.lmcodeAPI.purgeListSkills())
+    const nextSkills = await window.lmcodeAPI.purgeListSkills()
+    if (!openRef.current || refreshSeqRef.current !== seq) return
+    setSkills(nextSkills)
   }, [])
 
   useEffect(() => {
@@ -82,6 +92,7 @@ export function PurgePanel({ open, onClose }: PurgePanelProps) {
     })
     return () => {
       cancelled = true
+      refreshSeqRef.current += 1
     }
   }, [open, refresh])
 
@@ -92,6 +103,8 @@ export function PurgePanel({ open, onClose }: PurgePanelProps) {
 
   const run = useCallback(
     async (label: string, action: () => Promise<void>, done?: string): Promise<void> => {
+      if (busyRef.current) return
+      busyRef.current = true
       setBusy(label)
       setError(null)
       setNotice(null)
@@ -101,6 +114,7 @@ export function PurgePanel({ open, onClose }: PurgePanelProps) {
       } catch (err) {
         setError(errorMessage(err, '操作失败'))
       } finally {
+        busyRef.current = false
         setBusy(null)
       }
     },
@@ -108,9 +122,13 @@ export function PurgePanel({ open, onClose }: PurgePanelProps) {
   )
 
   const savePrompt = async (): Promise<PurgeStatus> => {
+    const editEpochAtStart = draftEditEpochRef.current
     const next = await window.lmcodeAPI.purgeSavePrompt(draft)
     setStatus(next)
-    setDirty(false)
+    // Only clear dirty when no further keystrokes arrived while saving.
+    if (draftEditEpochRef.current === editEpochAtStart) {
+      setDirty(false)
+    }
     return next
   }
 
@@ -235,8 +253,9 @@ export function PurgePanel({ open, onClose }: PurgePanelProps) {
               type="button"
               aria-label="刷新状态"
               title="刷新状态"
+              disabled={busy !== null}
               onClick={() => void run('refresh', async () => refresh(true))}
-              className="rounded-md p-1.5 text-[var(--lm-text-muted)] transition-colors hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)]"
+              className="rounded-md p-1.5 text-[var(--lm-text-muted)] transition-colors hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)] disabled:opacity-50"
             >
               <RefreshCw size={15} className={busy === 'refresh' ? 'animate-spin' : undefined} />
             </button>
@@ -337,6 +356,7 @@ export function PurgePanel({ open, onClose }: PurgePanelProps) {
                   value={draft}
                   spellCheck={false}
                   onChange={(event) => {
+                    draftEditEpochRef.current += 1
                     setDraft(event.target.value)
                     setDirty(true)
                   }}

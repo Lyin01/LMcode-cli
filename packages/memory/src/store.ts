@@ -464,6 +464,95 @@ export class MemoryMemoStore {
       CREATE INDEX IF NOT EXISTS idx_memos_recorded_at ON memos(recorded_at DESC);
       CREATE INDEX IF NOT EXISTS idx_memory_embeddings_created_at ON memory_embeddings(created_at DESC);
     `);
+    this.repairAndBackfillFts();
+  }
+
+  /**
+   * Keep the contentless FTS5 index synchronized with `memos` across TS and
+   * Rust runtimes. Pre-Wave-4 Rust wrote rows into `memos` without populating
+   * `memos_fts`; issuing contentless `'delete'` on an unindexed row corrupts
+   * the FTS5 b-tree (`SQLITE_CORRUPT_VTAB`). Verify integrity on startup (full
+   * rebuild if corrupt) and backfill any rows missing from `memos_fts_docsize`.
+   */
+  private repairAndBackfillFts(): void {
+    if (this.db === undefined) return;
+    let corrupt = false;
+    try {
+      this.db.exec(`INSERT INTO memos_fts(memos_fts) VALUES ('integrity-check')`);
+    } catch {
+      corrupt = true;
+    }
+
+    if (corrupt) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.exec(`
+          DROP TABLE IF EXISTS memos_fts;
+          CREATE VIRTUAL TABLE memos_fts USING fts5(
+            user_need,
+            approach,
+            what_failed,
+            what_worked,
+            source_session_title,
+            content=''
+          );
+        `);
+        const allRows = this.db
+          .prepare('SELECT rowid AS _rowid, * FROM memos')
+          .all() as Array<Record<string, unknown>>;
+        const insertFts = this.db.prepare(
+          `INSERT INTO memos_fts(rowid, user_need, approach, what_failed, what_worked, source_session_title)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        );
+        for (const row of allRows) {
+          const memo = rowToMemo(row);
+          insertFts.run(
+            Number(row['_rowid']),
+            toFtsText(memo.userNeed),
+            toFtsText(memo.approach),
+            toFtsText(memo.whatFailed),
+            toFtsText(memo.whatWorked),
+            toFtsText(memo.sourceSessionTitle ?? ''),
+          );
+        }
+        this.db.exec('COMMIT');
+      } catch (cause) {
+        safeRollback(this.db);
+        throw new Error('Failed to rebuild memos_fts index', { cause });
+      }
+      return;
+    }
+
+    const missing = this.db
+      .prepare(
+        `SELECT m.rowid AS _rowid, m.* FROM memos m
+         WHERE NOT EXISTS (SELECT 1 FROM memos_fts_docsize d WHERE d.id = m.rowid)`,
+      )
+      .all() as Array<Record<string, unknown>>;
+    if (missing.length === 0) return;
+
+    const insertFts = this.db.prepare(
+      `INSERT INTO memos_fts(rowid, user_need, approach, what_failed, what_worked, source_session_title)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const row of missing) {
+        const memo = rowToMemo(row);
+        insertFts.run(
+          Number(row['_rowid']),
+          toFtsText(memo.userNeed),
+          toFtsText(memo.approach),
+          toFtsText(memo.whatFailed),
+          toFtsText(memo.whatWorked),
+          toFtsText(memo.sourceSessionTitle ?? ''),
+        );
+      }
+      this.db.exec('COMMIT');
+    } catch (cause) {
+      safeRollback(this.db);
+      throw new Error('Failed to backfill memos_fts index', { cause });
+    }
   }
 
   private async migrateFromJsonl(): Promise<void> {
@@ -709,6 +798,10 @@ export class MemoryMemoStore {
    */
   private deleteFtsEntry(rowid: number, memo: MemoryMemo): void {
     if (this.db === undefined) return;
+    const present = this.db
+      .prepare('SELECT 1 FROM memos_fts_docsize WHERE id = ?')
+      .get(rowid);
+    if (present === undefined) return;
     this.db
       .prepare(
         `INSERT INTO memos_fts(memos_fts, rowid, user_need, approach, what_failed, what_worked, source_session_title)

@@ -12,10 +12,10 @@
  * instructions that users can copy-paste in order.
  */
 
-import { execSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, dirname } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 // ─── Types ────────────────────────────────────────────────────────────────
 
@@ -84,14 +84,49 @@ export function ccConnectVersion(): string | undefined {
  * the absolute path to `run.js` inside the package so pm2 can invoke it
  * directly.
  */
-export function detectCcConnectEntry(): string | null {
+function resolveContainedPackageEntry(pkgPath: string, binScript: string): string | null {
+  if (
+    binScript.length === 0 ||
+    // oxlint-disable-next-line no-control-regex -- rejects control characters in package.json bin entries
+    /[\u0000-\u001F\u007F]/.test(binScript) ||
+    isAbsolute(binScript)
+  ) {
+    return null;
+  }
+  const pkgDir = resolve(dirname(pkgPath));
+  const entryPath = resolve(pkgDir, binScript);
+  const rel = relative(pkgDir, entryPath);
+  if (rel.length === 0 || rel.startsWith("..") || isAbsolute(rel)) {
+    return null;
+  }
+  return existsSync(entryPath) ? entryPath : null;
+}
+
+function resolveGlobalNpmRoot(): string | null {
   try {
-    // Resolve global node_modules — dynamic across OS / user / node version
-    const npmRoot = execSync("npm root -g", {
+    if (process.platform === "win32") {
+      const out = execSync("npm root -g", {
+        encoding: "utf-8",
+        timeout: 5000,
+        windowsHide: true,
+      }).trim();
+      return out.length > 0 ? out : null;
+    }
+    const out = execFileSync("npm", ["root", "-g"], {
       encoding: "utf-8",
       timeout: 5000,
       windowsHide: true,
     }).trim();
+    return out.length > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+export function detectCcConnectEntry(): string | null {
+  try {
+    const npmRoot = resolveGlobalNpmRoot();
+    if (!npmRoot) return null;
 
     // npm publish may produce either layout:
     //   1. repo-root publish  → node_modules/cc-connect/npm/package.json
@@ -107,14 +142,40 @@ export function detectCcConnectEntry(): string | null {
         bin?: Record<string, string>;
       };
       const binScript = pkg?.bin?.["cc-connect"]; // "run.js"
-      if (!binScript) continue;
+      if (typeof binScript !== "string") continue;
 
-      // Resolve relative to the package.json directory
-      const entryPath = join(dirname(pkgPath), binScript);
-      if (existsSync(entryPath)) return entryPath;
+      const entryPath = resolveContainedPackageEntry(pkgPath, binScript);
+      if (entryPath !== null) return entryPath;
     }
 
     return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the JS CLI entry point of a globally-installed `pm2` package so
+ * callers can run `execFile(process.execPath, [pm2Entry, ...])` on Windows
+ * without invoking `cmd.exe` or shell interpolation.
+ */
+export function detectPm2Entry(): string | null {
+  try {
+    const npmRoot = resolveGlobalNpmRoot();
+    if (!npmRoot) return null;
+    const pkgPath = join(npmRoot, "pm2", "package.json");
+    if (!existsSync(pkgPath)) return null;
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf-8")) as {
+      bin?: string | Record<string, string>;
+    };
+    const binScript =
+      typeof pkg.bin === "string"
+        ? pkg.bin
+        : typeof pkg.bin === "object" && pkg.bin !== null
+          ? pkg.bin["pm2"]
+          : undefined;
+    if (typeof binScript !== "string") return null;
+    return resolveContainedPackageEntry(pkgPath, binScript);
   } catch {
     return null;
   }
@@ -194,16 +255,11 @@ export function getDaemonInstructions(
       ? `pm2 start "${entry}" --name cc-connect`
       : "pm2 start cc-connect --name cc-connect";
 
-    // Use the Windows Startup folder for reliable auto-start after reboot.
-    // schtasks + "pm2 resurrect" fails because the PM2 daemon isn't alive
-    // when the scheduled task fires at logon.  A .bat file in the Startup
-    // folder runs in the full user desktop environment where pm2 is on PATH
-    // and auto-spawns a daemon when needed.
-    //
-    // We write the bat file directly from Node.js so the command works
-    // regardless of whether the user's shell is cmd.exe or PowerShell.
+    // Keep instruction generation strictly read-only: never silently drop a
+    // logon startup script into the Windows Startup folder when the user is
+    // merely inspecting setup instructions.
     const batPath = resolveStartupBatPath();
-    const batWritten = writeStartupBat();
+    const batExists = batPath !== null && existsSync(batPath);
 
     const steps: DaemonStep[] = [
       {
@@ -222,9 +278,9 @@ export function getDaemonInstructions(
       },
     ];
 
-    if (batWritten && batPath) {
+    if (batExists && batPath) {
       steps.push({
-        label: "开机自启脚本（已自动写入，重启后生效）",
+        label: "开机自启脚本（已存在，重启后生效）",
         command: batPath,
         once: true,
       });
@@ -249,7 +305,7 @@ export function getDaemonInstructions(
       "pm2 list                           列出所有 pm2 进程",
     ];
 
-    if (batWritten && batPath) {
+    if (batExists && batPath) {
       helpCommands.push(
         "",
         "取消开机自启：",

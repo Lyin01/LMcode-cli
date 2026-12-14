@@ -9,14 +9,20 @@ export const REDACT_MAX_DEPTH = 10;
 const REDACTED_KEYS: ReadonlySet<string> = new Set([
   'authorization',
   'apikey',
+  'xapikey',
+  'xgoogapikey',
   'token',
   'refreshtoken',
   'accesstoken',
   'idtoken',
+  'sessiontoken',
   'password',
   'secret',
   'clientsecret',
   'apisecret',
+  'privatekey',
+  'credential',
+  'credentials',
   'cookie',
   'setcookie',
   'bearer',
@@ -88,6 +94,7 @@ export function redactCtx(ctx: LogContext): LogContext {
   const seen = new WeakSet<object>();
   const walk = (value: unknown, depth: number): unknown => {
     if (depth > REDACT_MAX_DEPTH) return '[REDACTED:depth]';
+    if (typeof value === 'string') return redactString(value);
     if (value === null || typeof value !== 'object') return value;
     if (seen.has(value)) return '[REDACTED:cycle]';
     seen.add(value);
@@ -133,7 +140,7 @@ function serializeValue(raw: unknown): string {
   }
   try {
     const json = JSON.stringify(raw);
-    if (json !== undefined) return json;
+    if (json !== undefined) return redactString(json);
   } catch {
     // fall through to a stable non-contentful fallback
   }
@@ -194,7 +201,7 @@ function indentStack(stack: string): string {
 export function formatEntry(entry: LogEntry, options: FormatOptions = {}): FormattedEntry {
   const ctx = entry.ctx ? redactCtx(entry.ctx) : undefined;
   const omitContextKeys = new Set(options.omitContextKeys ?? []);
-  const msg = truncate(entry.msg, MSG_MAX_CHARS);
+  const msg = truncate(redactString(entry.msg), MSG_MAX_CHARS);
   const pairs: string[] = [];
   if (ctx) {
     for (const [k, v] of Object.entries(ctx)) {

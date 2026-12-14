@@ -82,10 +82,19 @@ impl Tool for BashTool {
     }
 
     fn matches_rule(&self, arguments: &serde_json::Value, pattern: &str) -> bool {
+        self.matches_rule_for_decision(arguments, pattern, true)
+    }
+
+    fn matches_rule_for_decision(
+        &self,
+        arguments: &serde_json::Value,
+        pattern: &str,
+        is_allow: bool,
+    ) -> bool {
         let Some(command) = arguments["command"].as_str() else {
             return false;
         };
-        super::glob_arg_match(pattern, command.trim())
+        super::matches_bash_rule(pattern, command.trim(), is_allow)
     }
 
     async fn execute(&self, arguments: &serde_json::Value, cwd: &Path) -> Result<String, String> {
@@ -147,7 +156,17 @@ impl Tool for BashTool {
         impl Drop for ProcessTreeGuard {
             fn drop(&mut self) {
                 if let Some(pid) = self.pid {
-                    crate::background::kill_process_tree(pid);
+                    // Never block Tokio worker threads with synchronous `taskkill`
+                    // during future cancellation.
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn_blocking(move || {
+                            crate::background::kill_process_tree(pid);
+                        });
+                    } else {
+                        let _ = std::thread::spawn(move || {
+                            crate::background::kill_process_tree(pid);
+                        });
+                    }
                 }
             }
         }

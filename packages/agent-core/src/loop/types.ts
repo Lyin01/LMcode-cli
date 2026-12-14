@@ -134,7 +134,7 @@ export interface RunnableToolExecution {
   readonly display?: ToolInputDisplay | undefined;
   readonly description?: string;
   readonly approvalRule: string;
-  readonly matchesRule?: ((ruleArgs: string) => boolean) | undefined;
+  readonly matchesRule?: ((ruleArgs: string, decision?: 'allow' | 'ask' | 'deny') => boolean) | undefined;
   readonly execute: (ctx: ExecutableToolContext) => Promise<ExecutableToolResult>;
 }
 

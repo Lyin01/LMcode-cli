@@ -451,7 +451,11 @@ export class LspClient {
       // `window/workDoneProgress/create`). Always respond so language servers
       // like pyright/rust-analyzer never deadlock waiting for a reply.
       if (message.method !== undefined) {
-        const result = message.method === 'workspace/configuration' ? [] : null;
+        let result: unknown = null;
+        if (message.method === 'workspace/configuration') {
+          const items = (message.params as { items?: unknown } | undefined)?.items;
+          result = Array.isArray(items) ? items.map(() => null) : [];
+        }
         this.send({ id: message.id, result });
         return;
       }

@@ -83,13 +83,21 @@ impl CronStore {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
+        self.tasks.clear();
+        let mut seen = std::collections::HashSet::new();
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
             if let Ok(text) = std::fs::read_to_string(&path)
                 && let Ok(task) = serde_json::from_str::<CronTask>(&text)
+                && is_safe_task_id(&task.id)
+                && task.id == stem
+                && seen.insert(task.id.clone())
             {
                 self.tasks.push(task);
             }
@@ -115,13 +123,16 @@ impl CronStore {
             recurring: if recurring { None } else { Some(false) },
             last_fired_at: None,
         };
-        persist_task(self.dir.as_deref(), &task);
+        persist_task(self.dir.as_deref(), &task)?;
         self.tasks.push(task.clone());
         Ok(task)
     }
 
     /// Remove a task by id; returns whether it existed.
     pub fn remove(&mut self, id: &str) -> bool {
+        if !is_safe_task_id(id) {
+            return false;
+        }
         let before = self.tasks.len();
         self.tasks.retain(|task| task.id != id);
         let removed = self.tasks.len() != before;
@@ -169,7 +180,7 @@ impl CronStore {
             }
         }
         for task in updated {
-            persist_task(self.dir.as_deref(), &task);
+            let _ = persist_task(self.dir.as_deref(), &task);
         }
         for id in remove {
             self.remove(&id);
@@ -194,32 +205,65 @@ fn string_attr(value: &str) -> String {
     value.replace('&', "&amp;").replace('"', "&quot;")
 }
 
-fn persist_task(dir: Option<&Path>, task: &CronTask) {
+fn is_safe_task_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn persist_task(dir: Option<&Path>, task: &CronTask) -> Result<(), String> {
+    use std::io::Write;
+
     let Some(dir) = dir else {
-        return;
+        return Ok(());
     };
-    let _ = std::fs::create_dir_all(dir);
-    if let Ok(text) = serde_json::to_string_pretty(task) {
-        let _ = std::fs::write(dir.join(format!("{}.json", task.id)), text);
+    if !is_safe_task_id(&task.id) {
+        return Err(format!("invalid cron task id `{}`", task.id));
     }
+    std::fs::create_dir_all(dir)
+        .map_err(|error| format!("failed to create cron directory: {error}"))?;
+    let text = serde_json::to_string_pretty(task)
+        .map_err(|error| format!("failed to serialize cron task: {error}"))?;
+    let target = dir.join(format!("{}.json", task.id));
+    let tmp = dir.join(format!(
+        ".{}.tmp.{}.{}",
+        task.id,
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|error| format!("failed to create cron temp file: {error}"))?;
+    let write_res = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("failed to write cron task: {error}"));
+    }
+    if let Err(error) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("failed to persist cron task: {error}"));
+    }
+    Ok(())
 }
 
 fn millis_to_local(ms: u64) -> DateTime<Local> {
-    DateTime::<Local>::from(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms))
+    i64::try_from(ms)
+        .ok()
+        .and_then(DateTime::from_timestamp_millis)
+        .map(|dt| dt.with_timezone(&Local))
+        .unwrap_or_else(Local::now)
 }
 
 fn generate_task_id() -> String {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mixed =
-        nanos ^ (nanos >> 33) ^ ((std::process::id() as u128) << 17) ^ ((counter as u128) << 41);
-    format!("{:08x}", (mixed & 0xffff_ffff) as u32)
+    let raw = uuid::Uuid::new_v4().simple().to_string();
+    raw[..8].to_string()
 }
 
 fn now_ms() -> u64 {
@@ -339,5 +383,25 @@ mod tests {
         assert!(xml.contains("coalescedCount=\"1\""), "{xml}");
         // The prompt body stays verbatim.
         assert!(xml.contains("keep <b>literal</b>"), "{xml}");
+    }
+
+    #[test]
+    fn cron_store_rejects_traversal_ids_and_dedupes_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let cron_dir = dir.path().join("cron");
+        let mut store = CronStore::with_dir(cron_dir.clone());
+        let task = store.add("3 9 * * 1-5", "standup", true).unwrap();
+        assert!(!store.remove("../outside"));
+        assert!(!store.remove("a/b"));
+        // Drop a mismatched/traversal json file on disk; reload must ignore it and not duplicate.
+        std::fs::write(
+            cron_dir.join("evil.json"),
+            r#"{"id":"../escape","cron":"* * * * *","prompt":"bad","createdAt":1,"recurring":true}"#,
+        )
+        .unwrap();
+        store.load_from_disk();
+        store.load_from_disk();
+        assert_eq!(store.list().len(), 1);
+        assert_eq!(store.list()[0].id, task.id);
     }
 }

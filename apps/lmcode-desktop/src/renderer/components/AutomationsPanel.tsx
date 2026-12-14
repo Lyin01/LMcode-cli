@@ -60,13 +60,23 @@ export function AutomationsPanel({ open, onClose }: AutomationsPanelProps) {
   // Latest-wins guard: cron.fired events, create/delete follow-ups and manual
   // refreshes may overlap; a slow stale resolve must not overwrite the list.
   const refreshGateRef = useRef(createLatestRequestGate())
+  const activeSessionIdRef = useRef(sessionId)
+  activeSessionIdRef.current = sessionId
+  const submittingRef = useRef(false)
+  const runningIdRef = useRef<string | null>(null)
+  const deletingIdRef = useRef<string | null>(null)
 
   const refresh = useCallback(async () => {
     const gate = refreshGateRef.current
     // Begin before the null check so a deleted session (sessionId -> null)
     // still invalidates its in-flight refresh.
     const ticket = gate.begin()
-    if (!sessionId) return
+    if (!sessionId) {
+      setJobs([])
+      setLoading(false)
+      setError(null)
+      return
+    }
     setLoading(true)
     setError(null)
     try {
@@ -84,6 +94,15 @@ export function AutomationsPanel({ open, onClose }: AutomationsPanelProps) {
 
   useEffect(() => {
     setEditingJob(null)
+    setJobs([])
+    setLoading(false)
+    setError(null)
+    setCreating(false)
+    setDeletingId(null)
+    setRunningId(null)
+    submittingRef.current = false
+    runningIdRef.current = null
+    deletingIdRef.current = null
   }, [sessionId])
 
   useEffect(() => {
@@ -110,28 +129,38 @@ export function AutomationsPanel({ open, onClose }: AutomationsPanelProps) {
   }, [open, onClose])
 
   const submitJob = async (): Promise<void> => {
-    if (!sessionId || !cron.trim() || !prompt.trim()) return
+    if (!sessionId || !cron.trim() || !prompt.trim() || submittingRef.current) return
+    const targetSessionId = sessionId
     const priorEditing = editingJob
+    submittingRef.current = true
     setCreating(true)
     setError(null)
     try {
       // Create the replacement BEFORE deleting the previous job so a validation
       // or IPC error never destroys the user's existing automation.
-      await window.lmcodeAPI.createCronJob(sessionId, {
+      await window.lmcodeAPI.createCronJob(targetSessionId, {
         cron: cron.trim(),
         prompt: prompt.trim(),
         recurring,
       })
-      if (priorEditing) {
-        await window.lmcodeAPI.deleteCronJob(sessionId, priorEditing.id)
+      // Clear editing state as soon as the replacement exists so a partial
+      // delete failure cannot cause a retry to create a duplicate job.
+      if (activeSessionIdRef.current === targetSessionId) {
+        setEditingJob(null)
       }
+      if (priorEditing) {
+        await window.lmcodeAPI.deleteCronJob(targetSessionId, priorEditing.id)
+      }
+      if (activeSessionIdRef.current !== targetSessionId) return
       setPrompt('')
-      setEditingJob(null)
       await refresh()
     } catch (reason) {
-      setError(errorMessage(reason))
+      if (activeSessionIdRef.current === targetSessionId) {
+        setError(errorMessage(reason))
+      }
     } finally {
-      setCreating(false)
+      submittingRef.current = false
+      if (activeSessionIdRef.current === targetSessionId) setCreating(false)
     }
   }
 
@@ -152,32 +181,39 @@ export function AutomationsPanel({ open, onClose }: AutomationsPanelProps) {
 
   /** 立即执行一次该任务：把提示词作为转向消息注入当前会话。 */
   const runNow = async (job: CronJobInfo): Promise<void> => {
-    if (!sessionId) return
+    if (!sessionId || runningIdRef.current === job.id) return
+    const targetSessionId = sessionId
+    runningIdRef.current = job.id
     setRunningId(job.id)
     setError(null)
     try {
-      await window.lmcodeAPI.steerMessage(sessionId, {
+      await window.lmcodeAPI.steerMessage(targetSessionId, {
         text: job.prompt,
         attachments: [],
       })
     } catch (reason) {
-      setError(errorMessage(reason))
+      if (activeSessionIdRef.current === targetSessionId) setError(errorMessage(reason))
     } finally {
-      setRunningId(null)
+      if (runningIdRef.current === job.id) runningIdRef.current = null
+      if (activeSessionIdRef.current === targetSessionId) setRunningId(null)
     }
   }
 
   const deleteJob = async (id: string): Promise<void> => {
-    if (!sessionId) return
+    if (!sessionId || deletingIdRef.current === id) return
+    const targetSessionId = sessionId
+    deletingIdRef.current = id
     setDeletingId(id)
     setError(null)
     try {
-      await window.lmcodeAPI.deleteCronJob(sessionId, id)
+      await window.lmcodeAPI.deleteCronJob(targetSessionId, id)
+      if (activeSessionIdRef.current !== targetSessionId) return
       await refresh()
     } catch (reason) {
-      setError(errorMessage(reason))
+      if (activeSessionIdRef.current === targetSessionId) setError(errorMessage(reason))
     } finally {
-      setDeletingId(null)
+      if (deletingIdRef.current === id) deletingIdRef.current = null
+      if (activeSessionIdRef.current === targetSessionId) setDeletingId(null)
     }
   }
 

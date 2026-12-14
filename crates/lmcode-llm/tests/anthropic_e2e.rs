@@ -148,6 +148,8 @@ async fn maps_thinking_text_tool_use_and_usage() {
             ContentPart::Think {
                 think: "pondering".to_string(),
                 encrypted: Some("sig-abc".to_string()),
+                redacted: false,
+                provider: Some("anthropic".to_string()),
             },
             ContentPart::Text {
                 text: "Hello".to_string(),

@@ -1,6 +1,11 @@
 import { UNKNOWN_CAPABILITY, type ModelCapability } from '#/capability';
 import { normalizeLmcodeToolSchema } from './lmcode-schema';
 import type { ContentPart, Message, StreamedMessagePart, ToolCall } from '#/message';
+import {
+  normalizeToolCallIdsForProvider,
+  sanitizeToolCallId,
+  type ToolCallIdPolicy,
+} from '#/providers/tool-call-id';
 import type {
   ChatProvider,
   FinishReason,
@@ -35,6 +40,11 @@ import {
   requireProviderApiKey,
   resolveAuthBackedClient,
 } from './request-auth';
+const LMCODE_TOOL_CALL_ID_POLICY: ToolCallIdPolicy = {
+  normalize: (id) => sanitizeToolCallId(id, 40),
+  maxLength: 40,
+};
+
 export interface LmcodeOptions {
   apiKey?: string | undefined;
   baseUrl?: string | undefined;
@@ -140,7 +150,7 @@ function convertMessage(message: Message): OpenAIMessage {
       const mapped: OpenAIToolCallOut = {
         type: tc.type,
         id: tc.id,
-        function: { name: tc.name, arguments: tc.arguments },
+        function: { name: tc.name, arguments: tc.arguments ?? '{}' },
       };
       if (tc.extras !== undefined) {
         mapped.extras = tc.extras;
@@ -303,7 +313,10 @@ class LmcodeStreamedMessage implements StreamedMessage {
         const rawChunk = chunk as unknown as Record<string, unknown>;
         const rawUsage = extractUsageFromChunk(rawChunk);
         if (rawUsage) {
-          this._usage = extractUsage(rawUsage) ?? null;
+          const extracted = extractUsage(rawUsage);
+          if (extracted !== null) {
+            this._usage = extracted;
+          }
         }
 
         if (!chunk.choices || chunk.choices.length === 0) {
@@ -426,7 +439,8 @@ export class LmcodeChatProvider implements ChatProvider {
     if (systemPrompt) {
       messages.push({ role: 'system', content: systemPrompt });
     }
-    for (const msg of history) {
+    const normalizedHistory = normalizeToolCallIdsForProvider(history, LMCODE_TOOL_CALL_ID_POLICY);
+    for (const msg of normalizedHistory) {
       messages.push(convertMessage(msg));
     }
 

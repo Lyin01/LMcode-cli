@@ -12,9 +12,12 @@
 import { PRODUCT_NAME } from '#/constant/app';
 import { MAX_PROCESS_TITLE_LENGTH } from '#/tui/constant/terminal';
 
+// oxlint-disable-next-line no-control-regex -- deliberately strips C0/C1 control characters from OSC 0 titles
+const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F-\u009F]/g;
+
 export function setProcessTitle(title: string | null): void {
-  const trimmed = title?.trim() ?? '';
-  const label = trimmed.length > 0 ? trimmed.slice(0, MAX_PROCESS_TITLE_LENGTH) : PRODUCT_NAME;
+  const cleaned = (title ?? '').replace(CONTROL_CHARS_RE, '').trim();
+  const label = cleaned.length > 0 ? cleaned.slice(0, MAX_PROCESS_TITLE_LENGTH) : PRODUCT_NAME;
   try {
     process.title = label;
   } catch {

@@ -49,6 +49,8 @@ export function App() {
   const clientRef = useRef<RemoteClient | null>(null)
   const activeIdRef = useRef<string | null>(null)
   const runningRef = useRef(false)
+  const openSeqRef = useRef(0)
+  const transcriptSeqRef = useRef(0)
 
   useEffect(() => {
     activeIdRef.current = activeId
@@ -61,22 +63,27 @@ export function App() {
   const loadTranscript = useCallback(async (sessionId: string) => {
     const client = clientRef.current
     if (client === null) return
+    const seq = (transcriptSeqRef.current += 1)
     setTranscriptLoading(true)
     try {
       const [history, statusResult] = await Promise.all([
         client.request('sessions.history', { id: sessionId }),
         client.request('sessions.status', { id: sessionId }).catch(() => null),
       ])
-      if (activeIdRef.current !== sessionId) return
+      if (transcriptSeqRef.current !== seq || activeIdRef.current !== sessionId) return
       const hydrated = historyToTranscript(Array.isArray(history) ? history : [])
       const statusRecord = statusResult as { isStreaming?: boolean } | null
       setTranscript(
         statusRecord?.isStreaming === true ? { ...hydrated, running: true } : hydrated,
       )
     } catch (loadError) {
-      if (activeIdRef.current === sessionId) setError(errorText(loadError))
+      if (transcriptSeqRef.current === seq && activeIdRef.current === sessionId) {
+        setError(errorText(loadError))
+      }
     } finally {
-      setTranscriptLoading(false)
+      if (transcriptSeqRef.current === seq) {
+        setTranscriptLoading(false)
+      }
     }
   }, [])
 
@@ -190,10 +197,12 @@ export function App() {
     async (id: string) => {
       const client = clientRef.current
       if (client === null) return
+      const seq = (openSeqRef.current += 1)
       setBusy(true)
       setError(null)
       try {
         const resumed = await client.request('sessions.resume', { id })
+        if (openSeqRef.current !== seq) return
         activeIdRef.current = id
         setActiveId(id)
         setActiveTitle(
@@ -202,9 +211,9 @@ export function App() {
         setTranscript(createTranscript())
         await loadTranscript(id)
       } catch (openError) {
-        setError(errorText(openError))
+        if (openSeqRef.current === seq) setError(errorText(openError))
       } finally {
-        setBusy(false)
+        if (openSeqRef.current === seq) setBusy(false)
       }
     },
     [loadTranscript],
@@ -389,12 +398,14 @@ export function App() {
       {body}
       {activeApproval !== undefined && (
         <ApprovalSheet
+          key={activeApproval.requestId}
           request={activeApproval.request}
           onRespond={(response) => respondApproval(activeApproval.requestId, response)}
         />
       )}
       {activeQuestion !== undefined && (
         <QuestionSheet
+          key={activeQuestion.requestId}
           request={activeQuestion.request}
           onSubmit={(result) => respondQuestion(activeQuestion.requestId, result)}
         />

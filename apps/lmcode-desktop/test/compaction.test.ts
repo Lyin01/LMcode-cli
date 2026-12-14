@@ -169,4 +169,28 @@ describe('manual compaction wait', () => {
       vi.useRealTimers()
     }
   })
+
+  it('ignores non-main subagent events and cancels immediately when aborted', async () => {
+    const { session, emit, listenerCount } = createWatchSession()
+    const controller = new AbortController()
+    let settled = false
+    const pending = compactSessionAndWait(session, undefined, { signal: controller.signal }).then(
+      (outcome) => {
+        settled = true
+        return outcome
+      },
+    )
+
+    emit({
+      agentId: 'subagent-1',
+      type: 'compaction.completed',
+      result: { summary: 'sub', compactedCount: 1, tokensBefore: 10, tokensAfter: 5 },
+    })
+    await Promise.resolve()
+    expect(settled).toBe(false)
+
+    controller.abort()
+    await expect(pending).resolves.toMatchObject({ outcome: 'cancelled' })
+    expect(listenerCount()).toBe(0)
+  })
 })

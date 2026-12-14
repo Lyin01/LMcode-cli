@@ -64,6 +64,7 @@ export interface InboxStore {
   markSessionRead: (sessionId: string) => void
   markAllRead: () => void
   remove: (id: string) => void
+  removeBySession: (sessionId: string) => void
   clear: () => void
 }
 
@@ -120,6 +121,12 @@ export const useInboxStore = create<InboxStore>((set, get) => ({
 
   remove: (id) =>
     set((state) => ({ items: state.items.filter((item) => item.id !== id) })),
+
+  removeBySession: (sessionId) =>
+    set((state) => {
+      if (!state.items.some((item) => item.sessionId === sessionId)) return state
+      return { items: state.items.filter((item) => item.sessionId !== sessionId) }
+    }),
 
   clear: () => set({ items: [] }),
 }))

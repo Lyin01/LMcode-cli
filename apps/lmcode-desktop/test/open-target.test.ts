@@ -76,4 +76,17 @@ describe('output file open targets', () => {
     expect(isSafeExternalHref('file:///C:/secret.txt')).toBe(false)
     expect(isSafeExternalHref('data:text/html,hi')).toBe(false)
   })
+
+  it('restricts markdown img src to inline base64 rasters and blocks protocol-relative/UNC hrefs', () => {
+    const png = 'data:image/png;base64,iVBORw0KGgo='
+    expect(markdownUrlTransform(png, 'src')).toBe(png)
+    expect(markdownUrlTransform('https://tracker.example/pixel.png', 'src')).toBe('')
+    expect(markdownUrlTransform('file://attacker.example/share/a.png', 'src')).toBe('')
+    expect(markdownUrlTransform('//attacker.example/a.png', 'src')).toBe('')
+    expect(markdownUrlTransform('data:image/svg+xml;base64,PHN2Zz4=', 'src')).toBe('')
+
+    expect(markdownUrlTransform('//attacker.example/path', 'href')).toBe('')
+    expect(markdownUrlTransform('file://attacker.example/share/notes.md', 'href')).toBe('')
+    expect(markdownUrlTransform('\\\\attacker\\share\\notes.md', 'href')).toBe('')
+  })
 })

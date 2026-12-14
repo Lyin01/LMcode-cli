@@ -175,6 +175,8 @@ function convertMessage(
         result.content = nonThinkParts
           .map((p) => convertContentPart(p))
           .filter((p): p is OpenAIContentPart => p !== null);
+      } else {
+        result.content = '';
       }
     }
   } else {
@@ -197,7 +199,7 @@ function convertMessage(
     result.tool_calls = message.toolCalls.map((tc) => ({
       type: tc.type,
       id: tc.id,
-      function: { name: tc.name, arguments: tc.arguments },
+      function: { name: tc.name, arguments: tc.arguments ?? '{}' },
     }));
   }
 
@@ -317,7 +319,10 @@ export class OpenAILegacyStreamedMessage implements StreamedMessage {
         }
 
         if (chunk.usage) {
-          this._usage = extractUsage(chunk.usage) ?? null;
+          const extracted = extractUsage(chunk.usage);
+          if (extracted !== null) {
+            this._usage = extracted;
+          }
         }
 
         if (!chunk.choices || chunk.choices.length === 0) {

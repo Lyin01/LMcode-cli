@@ -280,7 +280,19 @@ function dispatchMenuCommand(command: DesktopMenuCommand): void {
 // whether to pop a "已是最新" / error dialog vs. staying silent on a background
 // check). Tracked per round so overlapping manual/background checks cannot
 // overwrite each other's attribute.
-const updateChecks = new UpdateCheckCoordinator(() => autoUpdater.checkForUpdates())
+const updateChecks = new UpdateCheckCoordinator(
+  () => autoUpdater.checkForUpdates(),
+  (wasManual) => {
+    if (wasManual) {
+      pushUpdateState({
+        phase: 'error',
+        version: updateState.version,
+        error: '检查更新超时，请稍后重试',
+        manual: true,
+      })
+    }
+  },
+)
 let updaterWired = false
 let updateIpcRegistered = false
 let updateState: DesktopUpdateState = { phase: 'idle' }
@@ -328,7 +340,13 @@ function registerUpdateIpcHandlers(): void {
 
   ipcMain.handle('lmcode:downloadUpdate', async (event): Promise<void> => {
     verifyTrustedUpdateIpc(event)
-    if (!app.isPackaged || downloadInFlight || updateState.phase === 'ready') return
+    if (
+      !app.isPackaged ||
+      downloadInFlight ||
+      (updateState.phase !== 'available' && updateState.phase !== 'error')
+    ) {
+      return
+    }
     downloadInFlight = true
     pushUpdateState({
       phase: 'downloading',
@@ -349,10 +367,13 @@ function registerUpdateIpcHandlers(): void {
     }
   })
 
-  ipcMain.handle('lmcode:installUpdate', (event): void => {
+  ipcMain.handle('lmcode:installUpdate', async (event): Promise<void> => {
     verifyTrustedUpdateIpc(event)
     if (!app.isPackaged || updateState.phase !== 'ready') return
     isQuitting = true
+    await cleanupApplication().catch((error: unknown) => {
+      log.error('desktop pre-install cleanup failed', error)
+    })
     autoUpdater.quitAndInstall()
   })
 }
@@ -374,6 +395,10 @@ function setupAutoUpdater(): void {
   }
 
   autoUpdater.on('update-available', (info) => {
+    // Preserve active download or already-downloaded ready state when a manual
+    // update check runs for the same (or in-flight) update.
+    if (downloadInFlight || updateState.phase === 'downloading') return
+    if (updateState.phase === 'ready' && updateState.version === info.version) return
     pushUpdateState({
       phase: 'available',
       version: info.version,
@@ -475,7 +500,10 @@ function installApplicationMenu(): void {
     state: desktopMenuState,
     actions: {
       dispatch: dispatchMenuCommand,
-      hideWindow: () => mainWindow?.hide(),
+      hideWindow: () => {
+        if (tray === null) mainWindow?.close()
+        else mainWindow?.hide()
+      },
       quit: () => {
         isQuitting = true
         app.quit()
@@ -847,13 +875,30 @@ const closeRuntime = onceAsync(async (options?: HarnessCloseOptions): Promise<vo
   const errors: unknown[] = []
   // Close IPC, remote, and harness sessions first so no in-flight memory
   // lookup or write can hit a closed SQLite handle, then close memoryStore.
-  const results = await Promise.allSettled([
+  // Cap the primary teardown at a sub-budget so memoryStore.close() still runs
+  // before the outer shutdown budget or watchdog terminates the process.
+  const primaryTeardown = Promise.allSettled([
     closeHandlerRegistration(),
     remoteManager?.close(),
     currentHarness?.close(options),
   ])
-  for (const result of results) {
-    if (result.status === 'rejected') errors.push(result.reason)
+  const primaryBudgetMs = Math.floor(RUNTIME_CLOSE_BUDGET_MS * 0.7)
+  const primaryOutcome = await withTimeoutBudget(primaryTeardown, primaryBudgetMs)
+  if (primaryOutcome === 'budget-exceeded') {
+    log.warn('desktop runtime primary teardown exceeded sub-budget; closing memory store', {
+      budgetMs: primaryBudgetMs,
+    })
+    void primaryTeardown.then((results) => {
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          log.error('desktop late teardown failure', result.reason)
+        }
+      }
+    })
+  } else {
+    for (const result of await primaryTeardown) {
+      if (result.status === 'rejected') errors.push(result.reason)
+    }
   }
   if (memoryStore !== null) {
     try {

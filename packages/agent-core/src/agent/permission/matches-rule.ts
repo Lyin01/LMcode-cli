@@ -102,7 +102,11 @@ export function matchPermissionRule({
     return { rule, strategy: 'tool_name_only', hasRuleArgs: true };
   }
 
-  return matcher(parsed.argPattern) === true
+  const matched =
+    matcher.length >= 2
+      ? matcher(parsed.argPattern, rule.decision) === true
+      : matcher(parsed.argPattern) === true;
+  return matched
     ? { rule, strategy: 'matches_rule', hasRuleArgs: true }
     : undefined;
 }

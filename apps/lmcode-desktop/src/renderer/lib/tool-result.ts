@@ -8,6 +8,8 @@
  * `resultImages` instead and are rendered as real images.
  */
 
+import { isSafeInlineRasterImageUrl } from './open-target'
+
 export interface ToolResultView {
   readonly result: string
   readonly resultImages?: string[]
@@ -56,7 +58,7 @@ export function projectToolResult(output: unknown): ToolResultView {
     const resultImages = parts
       .filter((part) => part.type === 'image_url')
       .map((part) => part.imageUrl?.url)
-      .filter((url): url is string => typeof url === 'string' && url.length > 0)
+      .filter((url): url is string => typeof url === 'string' && isSafeInlineRasterImageUrl(url))
 
     if (result.trim().length > 0) {
       return { result, resultImages: resultImages.length > 0 ? resultImages : undefined }

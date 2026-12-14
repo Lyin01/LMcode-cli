@@ -10,7 +10,11 @@ import type {
   ToolExecution,
 } from '../../../loop/types';
 import { renderPrompt } from '../../../utils/render-prompt';
-import { literalRulePattern } from '../../support/rule-match';
+import {
+  escapeRuleSubjectLiteral,
+  literalRulePattern,
+  matchesPathRuleSubject,
+} from '../../support/rule-match';
 import { toInputJsonSchema } from '../../support/input-schema';
 import type { WorkspaceConfig } from '../../support/workspace';
 import { MAX_LINES, ReadTool } from './read';
@@ -94,9 +98,24 @@ export class ReadGroupTool implements BuiltinTool<ReadGroupInput> {
     const accesses = executions
       .filter((e): e is { path: string; exec: RunnableToolExecution } => 'exec' in e)
       .flatMap((e) => e.exec.accesses ?? ToolAccesses.none());
-    const sortedPaths = [...paths].sort();
+    const resolvedPaths = executions.map((item) => {
+      if ('exec' in item) {
+        const firstAccess = item.exec.accesses?.[0];
+        if (firstAccess !== undefined && firstAccess.kind === 'file') {
+          return firstAccess.path;
+        }
+      }
+      return item.path;
+    });
+    const sortedPaths = [...resolvedPaths].sort();
+    const innerApprovalArgs = escapeRuleSubjectLiteral(sortedPaths.join('\n'));
     const approvalRule = literalRulePattern(this.name, sortedPaths.join('\n'));
     const deniedCount = executions.filter((e) => 'error' in e).length;
+    const matchOptions = {
+      cwd: this.workspace.workspaceDir,
+      pathClass: this.jian.pathClass(),
+      homeDir: this.jian.gethome(),
+    };
 
     return {
       accesses,
@@ -106,7 +125,18 @@ export class ReadGroupTool implements BuiltinTool<ReadGroupInput> {
           : `Reading ${String(paths.length)} files`,
       display: { kind: 'file_io', operation: 'read', path: paths.join(', ') },
       approvalRule,
-      matchesRule: (ruleArgs) => ruleArgs === approvalRule,
+      matchesRule: (ruleArgs, decision) => {
+        if (ruleArgs === innerApprovalArgs) return true;
+        if (resolvedPaths.length === 0) return false;
+        if (decision === 'allow') {
+          return resolvedPaths.every((target) =>
+            matchesPathRuleSubject(ruleArgs, target, matchOptions),
+          );
+        }
+        return resolvedPaths.some((target) =>
+          matchesPathRuleSubject(ruleArgs, target, matchOptions),
+        );
+      },
       execute: (ctx: ExecutableToolContext) => this.execution(executions, ctx),
     };
   }

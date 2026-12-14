@@ -35,6 +35,7 @@ export interface RunSourceProcessOptions {
   readonly stdio?: 'pipe' | 'inherit';
   readonly spawnCommand?: typeof spawn;
   readonly terminate?: (child: ChildProcess) => Promise<void>;
+  readonly signal?: AbortSignal;
 }
 
 export type SourceProcessRunner = (
@@ -135,12 +136,24 @@ export async function runSourceProcess(
   cwd: string,
   options: RunSourceProcessOptions = {},
 ): Promise<SourceProcessResult> {
+  if (options.signal?.aborted) {
+    return {
+      outcome: 'failed',
+      exitCode: null,
+      signal: null,
+      stdout: '',
+      stderr: '',
+      errorMessage: '已取消更新。',
+    };
+  }
   const stdio = options.stdio ?? 'pipe';
   const target = spawnTargetForWindows(invocation.cmd, invocation.args);
   const spawnOptions: SpawnOptions = {
     cwd,
     stdio,
-    detached: process.platform !== 'win32',
+    // Keep foreground TTY group intact when inheriting stdio so Ctrl+C reaches
+    // the interactive update child instead of stopping or stranding it.
+    detached: process.platform !== 'win32' && stdio !== 'inherit',
   };
   const child = (options.spawnCommand ?? spawn)(target.cmd, target.args, spawnOptions);
   const terminate = options.terminate ?? terminateProcessTree;
@@ -185,6 +198,22 @@ export async function runSourceProcess(
     });
   });
 
+  const onAbort = (): void => {
+    if (settled) return;
+    settled = true;
+    void terminate(child).finally(() => {
+      resolve({
+        outcome: 'failed',
+        exitCode: child.exitCode,
+        signal: child.signalCode,
+        stdout,
+        stderr,
+        errorMessage: '已取消更新。',
+      });
+    });
+  };
+  options.signal?.addEventListener('abort', onAbort, { once: true });
+
   const timeout = setTimeout(() => {
     if (settled) return;
     settled = true;
@@ -215,6 +244,7 @@ export async function runSourceProcess(
   try {
     return await promise;
   } finally {
+    options.signal?.removeEventListener('abort', onAbort);
     clearTimeout(timeout);
   }
 }

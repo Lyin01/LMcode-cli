@@ -349,13 +349,26 @@ export class LmcodeTUI implements TranscriptControllerHost, LifecycleControllerH
     if (this.isShuttingDown) return;
     this.isShuttingDown = true;
     this.lifecycleController.stopCcConnectPolling();
+    this.lifecycleController.stopMemoryIdleTimer();
     this.lifecycleController.uninstallSignalHandlers();
+    this.tasksBrowserController.close();
+    this.stopWelcomeBreathing();
+    this.state.activitySpinner?.instance.stop();
+    this.state.activitySpinner = null;
+    this.state.pulseWave?.stop();
+    this.state.pulseWave = null;
     this.aborted = true;
     // Cancel any in-flight operation (e.g. OAuth login flow) before teardown.
     this.cancelInFlight?.();
     this.cancelInFlight = undefined;
     this.streamingUI.discardPending();
     this.editorKeyboard.clearPendingExit();
+    const activePanel = this.state.editorContainer.children[0] as
+      | (Component & { cleanup?: () => void })
+      | undefined;
+    if (activePanel !== undefined && activePanel !== this.state.editor) {
+      activePanel.cleanup?.();
+    }
     for (const dispose of this.reverseRpcDisposers) {
       dispose();
     }
@@ -371,6 +384,7 @@ export class LmcodeTUI implements TranscriptControllerHost, LifecycleControllerH
     await this.closeSession();
     await this.harness.close();
     this.sessionEventHandler.stopAllMcpServerStatusSpinners();
+    this.state.footer.dispose();
     this.state.ui.stop();
     if (this.onExit) {
       await this.onExit(exitCode);
@@ -758,6 +772,10 @@ export class LmcodeTUI implements TranscriptControllerHost, LifecycleControllerH
   }
 
   restoreEditor(): void {
+    const outgoing = this.state.editorContainer.children[0] as
+      | (Component & { cleanup?: () => void })
+      | undefined;
+    if (outgoing !== undefined && outgoing !== this.state.editor) outgoing.cleanup?.();
     this.state.editorContainer.clear();
     this.state.editorContainer.addChild(this.state.editor);
     this.state.ui.setFocus(this.state.editor);

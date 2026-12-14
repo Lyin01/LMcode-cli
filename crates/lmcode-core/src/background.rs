@@ -279,6 +279,29 @@ impl BackgroundTaskManager {
         }
         Ok(())
     }
+
+    /// Stop every currently running background task (used on thread delete and server shutdown).
+    pub fn stop_all(&self, reason: &str) {
+        let pids: Vec<u32> = {
+            let mut tasks = self.tasks.lock().expect("background tasks lock");
+            let now = now_millis();
+            let mut pids = Vec::new();
+            for entry in tasks.values_mut() {
+                if entry.status == BackgroundStatus::Running {
+                    entry.status = BackgroundStatus::Killed;
+                    entry.stop_reason = Some(reason.to_string());
+                    entry.finished_at = Some(now);
+                    if let Some(pid) = entry.pid {
+                        pids.push(pid);
+                    }
+                }
+            }
+            pids
+        };
+        for pid in pids {
+            kill_process_tree(pid);
+        }
+    }
 }
 
 /// Append a stream's bytes to the in-memory tail and the on-disk log. A

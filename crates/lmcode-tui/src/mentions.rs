@@ -55,7 +55,13 @@ fn walk(root: &Path, dir: &Path, depth: usize, files: &mut Vec<String>) {
         } else if file_type.is_file()
             && let Ok(rel) = path.strip_prefix(root)
         {
-            files.push(rel.to_string_lossy().replace('\\', "/"));
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if lmcode_core::permission::is_sensitive_file(&rel_str)
+                || lmcode_core::permission::is_sensitive_path(&rel_str)
+            {
+                continue;
+            }
+            files.push(rel_str);
         }
         if files.len() >= SCAN_LIMIT {
             return;
@@ -82,11 +88,19 @@ pub fn filter_candidates(files: &[String], query: &str, limit: usize) -> Vec<Str
     prefix
 }
 
+fn floor_char_boundary(input: &str, index: usize) -> usize {
+    let mut i = index.min(input.len());
+    while i > 0 && !input.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// If the cursor sits inside an unfinished `@token`, return the byte offset of
 /// the `@` and the query after it. The mention only triggers at a word
 /// boundary (start of input or right after whitespace).
 pub fn active_mention(input: &str, byte_cursor: usize) -> Option<(usize, String)> {
-    let byte_cursor = byte_cursor.min(input.len());
+    let byte_cursor = floor_char_boundary(input, byte_cursor);
     let before = &input[..byte_cursor];
     let at = before.rfind('@')?;
     let token = &before[at + 1..];
@@ -102,7 +116,8 @@ pub fn active_mention(input: &str, byte_cursor: usize) -> Option<(usize, String)
 /// Replace the active mention token with `@path ` and return the new text and
 /// the new cursor position (both byte based).
 pub fn apply_mention(input: &str, at: usize, path: &str, byte_cursor: usize) -> (String, usize) {
-    let byte_cursor = byte_cursor.min(input.len());
+    let byte_cursor = floor_char_boundary(input, byte_cursor);
+    let at = floor_char_boundary(input, at).min(byte_cursor);
     let mut text = String::with_capacity(input.len() + path.len() + 2);
     text.push_str(&input[..at]);
     text.push('@');
@@ -192,5 +207,30 @@ mod tests {
         assert_eq!(char_to_byte(text, 0), 0);
         assert_eq!(char_to_byte(text, 2), 3);
         assert_eq!(char_to_byte(text, 999), text.len());
+    }
+
+    #[test]
+    fn mention_helpers_handle_mid_multibyte_offsets_and_scan_skips_sensitive_files() {
+        let text = "你好 @文件";
+        // Byte index 1 lands inside '你' (3 bytes); must not panic.
+        assert_eq!(active_mention(text, 1), None);
+        let mid_query = text.len() - 1; // inside '件'
+        let (at, query) = active_mention(text, mid_query).expect("active mention");
+        assert_eq!(query, "文");
+        let (applied, cursor) = apply_mention(text, at, "src/lib.rs", mid_query);
+        assert!(applied.contains("@src/lib.rs"), "{applied}");
+        assert!(applied.is_char_boundary(cursor));
+
+        let root = std::env::temp_dir().join(format!("lmcode-mention-sens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(root.join("id_rsa"), "PRIVATE").unwrap();
+        std::fs::write(root.join("main.rs"), "fn main() {}").unwrap();
+        let files = scan_files(&root);
+        assert!(files.contains(&"main.rs".to_string()), "files: {files:?}");
+        assert!(!files.contains(&".env".to_string()), "files: {files:?}");
+        assert!(!files.contains(&"id_rsa".to_string()), "files: {files:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

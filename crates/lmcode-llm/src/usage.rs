@@ -23,11 +23,30 @@ pub struct TokenUsage {
         skip_serializing_if = "Option::is_none"
     )]
     pub cache_creation_tokens: Option<u64>,
+    /// True when `input_tokens` excludes cached tokens (Anthropic), so total
+    /// prompt occupancy must add `cache_read_tokens` + `cache_creation_tokens`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub input_excludes_cache: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl TokenUsage {
-    /// Total tokens (input + output).
+    /// Total prompt/input tokens including cached tokens across all providers.
+    pub fn total_input(&self) -> u64 {
+        if self.input_excludes_cache {
+            self.input_tokens
+                .saturating_add(self.cache_read_tokens.unwrap_or(0))
+                .saturating_add(self.cache_creation_tokens.unwrap_or(0))
+        } else {
+            self.input_tokens
+        }
+    }
+
+    /// Total tokens (total input + output).
     pub fn total(&self) -> u64 {
-        self.input_tokens + self.output_tokens
+        self.total_input().saturating_add(self.output_tokens)
     }
 }

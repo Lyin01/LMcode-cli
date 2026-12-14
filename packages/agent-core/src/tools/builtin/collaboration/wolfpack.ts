@@ -82,6 +82,8 @@ export const WolfPackToolInputSchema = z.object({
 
 export type WolfPackToolInput = z.infer<typeof WolfPackToolInputSchema>;
 
+const READ_ONLY_WOLFPACK_PROFILES = new Set(['explore', 'plan']);
+
 export class WolfPackTool implements BuiltinTool<WolfPackToolInput> {
   readonly name: string = 'WolfPack';
   readonly description: string = WOLFPACK_DESCRIPTION;
@@ -90,13 +92,19 @@ export class WolfPackTool implements BuiltinTool<WolfPackToolInput> {
   constructor(
     private readonly subagentHost: SessionSubagentHost,
     private readonly isEnabled: () => boolean,
-    _options?: { log?: Logger },
+    private readonly options?: { log?: Logger; getCwd?: () => string },
   ) {}
 
   resolveExecution(args: WolfPackToolInput): ToolExecution {
+    const profileName = (args.subagent_type ?? 'coder').trim().toLowerCase();
+    const cwd = this.options?.getCwd?.();
+    const accesses =
+      READ_ONLY_WOLFPACK_PROFILES.has(profileName) && cwd !== undefined && cwd.length > 0
+        ? ToolAccesses.readTree(cwd)
+        : ToolAccesses.all();
     return {
       description: `WolfPack: ${args.description} (${args.items.length} agents)`,
-      accesses: ToolAccesses.all(),
+      accesses,
       display: {
         kind: 'generic',
         summary: `WolfPack: ${args.description}`,

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { Keyboard, X } from 'lucide-react'
+import { activateModalPanel } from '@/lib/modal-panel-controller'
 
 interface KeyboardShortcutsPanelProps {
   open: boolean
@@ -56,21 +57,14 @@ export function KeyboardShortcutsPanel({
   open,
   onClose,
 }: KeyboardShortcutsPanelProps) {
-  const closeButtonRef = useRef<HTMLButtonElement>(null)
+  const panelRef = useRef<HTMLElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
 
   useEffect(() => {
-    if (!open) return
-    const previouslyFocused = document.activeElement
-    closeButtonRef.current?.focus()
-    const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', handleKeyDown)
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown)
-      if (previouslyFocused instanceof HTMLElement) previouslyFocused.focus()
-    }
-  }, [onClose, open])
+    if (!open || !panelRef.current) return
+    return activateModalPanel(panelRef.current, { onClose: () => onCloseRef.current() })
+  }, [open])
 
   if (!open) return null
 
@@ -85,6 +79,8 @@ export function KeyboardShortcutsPanel({
       }}
     >
       <section
+        ref={panelRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="keyboard-shortcuts-title"
@@ -106,7 +102,7 @@ export function KeyboardShortcutsPanel({
             </p>
           </div>
           <button
-            ref={closeButtonRef}
+            data-lm-autofocus="true"
             onClick={onClose}
             className="rounded-lg p-2 text-[var(--lm-text-muted)] transition-colors hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)]"
             title="关闭"

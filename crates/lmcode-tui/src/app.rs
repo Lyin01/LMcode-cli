@@ -355,10 +355,14 @@ impl App {
                     respond,
                 });
             }
+            AgentEvent::TurnStarted => {
+                self.status = Status::Generating;
+            }
             AgentEvent::TurnFinished {
                 interrupted,
                 hit_step_limit,
             } => {
+                self.pending_approval = None;
                 self.finalize_assistant();
                 self.status = if interrupted {
                     Status::Interrupted

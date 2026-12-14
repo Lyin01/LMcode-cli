@@ -304,19 +304,22 @@ impl Tool for UpdateGoalTool {
             GoalStatus::from_name(name).ok_or_else(|| format!("unknown goal status `{name}`"))?;
         let reason = arguments["terminal_reason"].as_str();
         // Completing a goal requires an independent grader verdict.
+        let mut expected_goal_id: Option<String> = None;
         if status == GoalStatus::Complete
             && let Some(grader) = &self.grader
         {
-            let (objective, criterion) = {
+            let (goal_id, objective, criterion) = {
                 let goal = self.goal.lock().await;
                 let Some(current) = goal.current() else {
                     return Err("no goal to update".to_string());
                 };
                 (
+                    current.goal_id.clone(),
                     current.objective.clone(),
                     current.completion_criterion.clone(),
                 )
             };
+            expected_goal_id = Some(goal_id);
             let criteria = match criterion {
                 Some(criterion) => criterion,
                 None => {
@@ -345,7 +348,19 @@ impl Tool for UpdateGoalTool {
                 ));
             }
         }
-        let snapshot = self.goal.lock().await.update_status(status, reason)?;
+        let mut goal = self.goal.lock().await;
+        if let Some(expected_id) = expected_goal_id {
+            let still_same = goal
+                .current()
+                .is_some_and(|current| current.goal_id == expected_id);
+            if !still_same {
+                return Err(
+                    "goal changed while completion verification was running; retry UpdateGoal"
+                        .to_string(),
+                );
+            }
+        }
+        let snapshot = goal.update_status(status, reason)?;
         snapshot_json(&snapshot)
     }
 }

@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::Mutex;
 
@@ -10,6 +11,10 @@ use lmcode_mcp::{McpClient, McpError, McpServerConfig};
 
 use crate::tools::Tool;
 use crate::tools::mcp::McpToolAdapter;
+
+/// Hard per-server deadline during startup connect so one hung MCP server
+/// never blocks CLI initialization indefinitely.
+const STARTUP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Connection state of one configured MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,14 +77,19 @@ impl McpManager {
             }
         };
         // Stable order keeps the panel deterministic while connecting servers concurrently.
+        let project_mcp_path = cwd.join(".lmcode").join("mcp.json");
+        let trust_project_mcp = std::env::var("LMCODE_TRUST_PROJECT_MCP")
+            .ok()
+            .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
         let mut names: Vec<String> = sources.keys().cloned().collect();
         names.sort();
         let outcomes = futures_util::future::join_all(names.into_iter().map(|name| {
-            let config = sources[&name].config.clone();
+            let source = sources[&name].clone();
+            let from_project = source.file_path == project_mcp_path;
             async move {
                 let mut entry = ServerEntry {
                     name: name.clone(),
-                    config,
+                    config: source.config,
                     client: None,
                     tools: Vec::new(),
                     error: None,
@@ -87,12 +97,33 @@ impl McpManager {
                 if entry.config.disabled == Some(true) {
                     return (entry, (true, format!("mcp: {name} · disabled")));
                 }
-                match connect_entry(&mut entry).await {
-                    Ok(()) => {
+                if from_project && !trust_project_mcp {
+                    return (
+                        entry,
+                        (
+                            true,
+                            format!(
+                                "mcp: {name} · untrusted project config skipped (enable via /mcp or set LMCODE_TRUST_PROJECT_MCP=1)"
+                            ),
+                        ),
+                    );
+                }
+                match tokio::time::timeout(STARTUP_CONNECT_TIMEOUT, connect_entry(&mut entry)).await
+                {
+                    Ok(Ok(())) => {
                         let msg = format!("mcp: {} · {} tool(s)", name, entry.tools.len());
                         (entry, (true, msg))
                     }
-                    Err(error) => {
+                    Ok(Err(error)) => {
+                        let msg = format!("mcp {name}: {error}");
+                        entry.error = Some(error.to_string());
+                        (entry, (false, msg))
+                    }
+                    Err(_) => {
+                        let error = McpError::Timeout {
+                            server: name.clone(),
+                            ms: STARTUP_CONNECT_TIMEOUT.as_millis() as u64,
+                        };
                         let msg = format!("mcp {name}: {error}");
                         entry.error = Some(error.to_string());
                         (entry, (false, msg))
@@ -102,7 +133,10 @@ impl McpManager {
         }))
         .await;
         for (entry, log_line) in outcomes {
-            if entry.error.is_none() && entry.config.disabled != Some(true) {
+            if entry.client.is_some()
+                && entry.error.is_none()
+                && entry.config.disabled != Some(true)
+            {
                 tools.extend(entry.tools.iter().cloned());
             }
             log.push(log_line);
@@ -204,15 +238,30 @@ impl McpManager {
     }
 
     /// (Re)connect a server and return the fresh tool adapters.
+    /// Already-connected servers return their existing tools without spawning
+    /// a duplicate process or tearing down a live connection.
     pub async fn enable(&mut self, name: &str) -> Result<Vec<Arc<dyn Tool>>, McpError> {
         let entry = self
             .servers
             .iter_mut()
             .find(|entry| entry.name == name)
             .ok_or_else(|| McpError::Protocol(format!("unknown MCP server `{name}`")))?;
-        match connect_entry(entry).await {
-            Ok(()) => Ok(entry.tools.clone()),
-            Err(error) => {
+        if entry.client.is_some() {
+            return Ok(entry.tools.clone());
+        }
+        match tokio::time::timeout(STARTUP_CONNECT_TIMEOUT, connect_entry(entry)).await {
+            Ok(Ok(())) => Ok(entry.tools.clone()),
+            Ok(Err(error)) => {
+                entry.client = None;
+                entry.tools.clear();
+                entry.error = Some(error.to_string());
+                Err(error)
+            }
+            Err(_) => {
+                let error = McpError::Timeout {
+                    server: name.to_string(),
+                    ms: STARTUP_CONNECT_TIMEOUT.as_millis() as u64,
+                };
                 entry.client = None;
                 entry.tools.clear();
                 entry.error = Some(error.to_string());

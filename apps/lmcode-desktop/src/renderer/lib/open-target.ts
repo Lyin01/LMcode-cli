@@ -132,13 +132,26 @@ export function isSafeExternalHref(href: string): boolean {
   return isSafeExternalHttpsUrl(href)
 }
 
+const SAFE_INLINE_RASTER_IMAGE_DATA_URL_RE =
+  /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i
+
+/** Only inline base64 raster data URLs may render in `<img>` elements (blocks SSRF/SMB/SVG). */
+export function isSafeInlineRasterImageUrl(value: string): boolean {
+  const trimmed = value.trim()
+  return trimmed.length > 0 && SAFE_INLINE_RASTER_IMAGE_DATA_URL_RE.test(trimmed)
+}
+
 /**
  * react-markdown v10 drops `file:` by default. Allow local file URLs and
- * Windows drive-letter paths through to MarkdownLink; still strip script/data.
+ * Windows drive-letter paths through to MarkdownLink; restrict `src` strictly
+ * to inline raster data URLs and strip script/data/remote-UNC targets.
  */
-export function markdownUrlTransform(value: string): string {
+export function markdownUrlTransform(value: string, key?: string): string {
   const trimmed = value.trim()
   if (trimmed.length === 0) return ''
+  if (key === 'src') {
+    return isSafeInlineRasterImageUrl(trimmed) ? trimmed : ''
+  }
   // WHATWG URL parsing strips ASCII C0 controls (including tabs/CR/LF) before
   // resolving schemes; strip them here so `java\tscript:` or `\x01data:` cannot
   // bypass the scheme blocklist.
@@ -146,10 +159,17 @@ export function markdownUrlTransform(value: string): string {
   if (
     schemeNormalized.startsWith('javascript:') ||
     schemeNormalized.startsWith('vbscript:') ||
-    schemeNormalized.startsWith('data:')
+    schemeNormalized.startsWith('data:') ||
+    schemeNormalized.startsWith('//')
   ) {
     return ''
   }
+  if (schemeNormalized.startsWith('file:')) {
+    const local = fileUrlToLocalPath(trimmed)
+    if (local === null || isUnsafeRemoteOrUncPath(local)) return ''
+    return trimmed
+  }
+  if (isUnsafeRemoteOrUncPath(trimmed)) return ''
   return trimmed
 }
 

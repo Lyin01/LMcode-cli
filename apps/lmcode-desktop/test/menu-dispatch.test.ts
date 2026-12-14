@@ -86,4 +86,18 @@ describe('MenuCommandDispatcher', () => {
 
     expect(webContents.send).not.toHaveBeenCalled()
   })
+
+  it('defers on about:blank and cleans up listeners if webContents is destroyed', () => {
+    const dispatcher = new MenuCommandDispatcher()
+    const { target, webContents } = createTarget(false)
+    ;(webContents as unknown as { getURL: () => string }).getURL = () => 'about:blank'
+
+    dispatcher.dispatch(target as never, 'show-settings')
+    expect(webContents.send).not.toHaveBeenCalled()
+    expect(webContents.listenerCount('did-finish-load')).toBe(1)
+
+    webContents.emit('destroyed')
+    expect(webContents.listenerCount('did-finish-load')).toBe(0)
+    expect(webContents.listenerCount('did-fail-load')).toBe(0)
+  })
 })

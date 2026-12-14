@@ -52,9 +52,17 @@ pub enum ContentPart {
     },
     Think {
         think: String,
-        /// Provider-specific reasoning signature.
+        /// Provider-specific reasoning signature (or redacted_thinking data).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         encrypted: Option<String>,
+        /// True for Anthropic `redacted_thinking` blocks whose opaque `data`
+        /// lives in `encrypted`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        redacted: bool,
+        /// Originating provider name (e.g. `"anthropic"`, `"openai-responses"`),
+        /// used to prevent foreign thinking/signatures from corrupting replays.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
     },
     ImageUrl {
         #[serde(rename = "imageUrl")]
@@ -74,6 +82,10 @@ pub enum ContentPart {
 }
 
 /// A tool call requested by the assistant.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
@@ -260,12 +272,29 @@ pub fn merge_in_place(target: &mut StreamedMessagePart, source: &StreamedMessage
             true
         }
         (
-            StreamedMessagePart::Content(ContentPart::Think { think, encrypted }),
+            StreamedMessagePart::Content(ContentPart::Think {
+                think,
+                encrypted,
+                redacted,
+                provider,
+            }),
             StreamedMessagePart::Content(ContentPart::Think {
                 think: source_think,
                 encrypted: source_encrypted,
+                redacted: source_redacted,
+                provider: source_provider,
             }),
         ) => {
+            if *redacted != *source_redacted {
+                return false;
+            }
+            if provider.is_some() && source_provider.is_some() && provider != source_provider {
+                return false;
+            }
+            if *redacted {
+                // Never concatenate distinct opaque `redacted_thinking` blobs.
+                return false;
+            }
             if let Some(existing) = encrypted {
                 // Allow streaming `signature_delta` chunks (empty `think`,
                 // non-empty `encrypted`) to concatenate onto the same thinking
@@ -282,6 +311,9 @@ pub fn merge_in_place(target: &mut StreamedMessagePart, source: &StreamedMessage
             think.push_str(source_think);
             if source_encrypted.is_some() {
                 *encrypted = source_encrypted.clone();
+            }
+            if provider.is_none() && source_provider.is_some() {
+                *provider = source_provider.clone();
             }
             true
         }
@@ -346,10 +378,14 @@ mod tests {
         let mut target = StreamedMessagePart::Content(ContentPart::Think {
             think: "a".to_string(),
             encrypted: Some("sig".to_string()),
+            redacted: false,
+            provider: None,
         });
         let source = StreamedMessagePart::Content(ContentPart::Think {
             think: "b".to_string(),
             encrypted: None,
+            redacted: false,
+            provider: None,
         });
         assert!(!merge_in_place(&mut target, &source));
     }

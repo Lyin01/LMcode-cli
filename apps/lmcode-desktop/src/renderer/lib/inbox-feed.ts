@@ -206,7 +206,7 @@ export function startInboxFeed(deps: InboxFeedDeps): () => void {
     for (const agent of state.agents) {
       if (agent.status === 'running') continue
       const previous = subagentStatuses.get(agent.subagentId)
-      if (previous !== undefined && previous !== 'running') continue
+      if (previous !== 'running') continue
       const sessionState = sessionStore.getState()
       inboxStore.getState().add({
         type: 'subagent-finished',

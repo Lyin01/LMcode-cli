@@ -80,6 +80,15 @@ export class Session {
     return !this.isClosed;
   }
 
+  get interactiveAgentId(): string {
+    return this.rpc.getSessionInteractiveAgentId(this.id);
+  }
+
+  set interactiveAgentId(agentId: string) {
+    this.ensureOpen();
+    this.rpc.setSessionInteractiveAgentId(this.id, agentId);
+  }
+
   getResumeState(): ResumedSessionState | undefined {
     this.ensureOpen();
     return this.resumeState;
@@ -537,14 +546,22 @@ export class Session {
   }
 
   private async closeInternal(options: { extractMemories?: boolean }): Promise<void> {
+    // Detach host observers and reverse-RPC handlers immediately so no events
+    // or approval/question dialogs fire into a session that already reports
+    // `isClosed === true` during the up-to-30s exit memory extraction window.
+    this.clearEventSubscriptions();
+    this.rpc.clearSessionHandlers(this.id);
     const extractionAbortController = new AbortController();
     let extractionTimeout: NodeJS.Timeout | undefined;
     if (options.extractMemories !== false) {
       try {
         // Extract memories before closing — give it enough time for LLM
-        const extraction = this.extractMemoriesOnExit({
-          signal: extractionAbortController.signal,
-        }).catch(() => {});
+        const extraction = this.rpc
+          .extractMemoriesOnExit(
+            { sessionId: this.id },
+            { signal: extractionAbortController.signal },
+          )
+          .catch(() => {});
         await Promise.race([
           extraction,
           new Promise<void>((resolve) => {

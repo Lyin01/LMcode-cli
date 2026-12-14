@@ -86,7 +86,7 @@ impl Tool for LspTool {
         let path_arg = arguments["path"]
             .as_str()
             .ok_or("missing `path` argument")?;
-        if let Some(message) = crate::permission::sensitive_file_block(path_arg) {
+        if let Some(message) = crate::permission::sensitive_file_block_in(path_arg, cwd) {
             return Err(message);
         }
         let operation = arguments["operation"]
@@ -107,9 +107,11 @@ impl Tool for LspTool {
                  .tsx, .js, .jsx, .py, .rs, .go."
             ));
         };
-        let content = tokio::fs::read_to_string(&path)
+        let bytes = super::read_regular_file_bounded(&path, 16 * 1024 * 1024)
             .await
             .map_err(|error| format!("Failed to read {path_arg}: {error}"))?;
+        let content = String::from_utf8(bytes)
+            .map_err(|error| format!("Failed to read {path_arg} as UTF-8: {error}"))?;
         let mut client = client.lock().await;
         client
             .did_open(&path, &content)

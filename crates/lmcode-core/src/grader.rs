@@ -3,6 +3,7 @@
 //! (mirrors `tools/builtin/goal/grader.ts`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -14,6 +15,8 @@ use crate::goal::wrap_untrusted;
 
 const MAX_GENERATED_CRITERIA: usize = 8;
 const MAX_GENERATED_CRITERION_LENGTH: usize = 500;
+const GRADER_COMPLETION_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_GRADER_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// Strict evaluator prompt (ported from `grader-system.md`).
 pub const GRADER_SYSTEM_PROMPT: &str = "You are a strict goal completion evaluator. Your \
@@ -265,39 +268,87 @@ pub async fn generate_criteria(provider: Arc<dyn ChatProvider>, objective: &str)
         .join("\n")
 }
 
-/// One no-tools completion; returns the concatenated text parts.
+/// One no-tools completion; returns the concatenated text parts under a strict
+/// wall-clock deadline and byte cap.
 async fn complete_once(
     provider: Arc<dyn ChatProvider>,
     system_prompt: &str,
     prompt: &str,
 ) -> Result<String, String> {
     let history = vec![Message::user(prompt)];
-    let stream = provider
-        .generate(system_prompt, &[], &history, GenerateOptions::default())
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut parts_stream = stream.into_parts();
-    let mut text = String::new();
-    while let Some(part) = parts_stream.next().await {
-        let part = part.map_err(|error| error.to_string())?;
-        if let StreamedMessagePart::Content(ContentPart::Text { text: chunk }) = part {
-            text.push_str(&chunk);
+    let fut = async {
+        let stream = provider
+            .generate(system_prompt, &[], &history, GenerateOptions::default())
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut parts_stream = stream.into_parts();
+        let mut text = String::new();
+        while let Some(part) = parts_stream.next().await {
+            let part = part.map_err(|error| error.to_string())?;
+            if let StreamedMessagePart::Content(ContentPart::Text { text: chunk }) = part {
+                if text.len().saturating_add(chunk.len()) > MAX_GRADER_RESPONSE_BYTES {
+                    return Err(format!(
+                        "grader response exceeded {MAX_GRADER_RESPONSE_BYTES} bytes limit"
+                    ));
+                }
+                text.push_str(&chunk);
+            }
         }
-    }
-    Ok(text)
+        Ok(text)
+    };
+    tokio::time::timeout(GRADER_COMPLETION_TIMEOUT, fut)
+        .await
+        .map_err(|_| {
+            format!(
+                "grader completion timed out after {}s",
+                GRADER_COMPLETION_TIMEOUT.as_secs()
+            )
+        })?
 }
 
-/// Parse JSON from a reply, tolerating a single fenced block.
+/// Parse JSON from a reply, tolerating case-insensitive fenced blocks (` ```JSON `),
+/// CRLF line endings, and leading/trailing prose around a fenced or bare JSON object.
 fn parse_json_response(text: &str) -> Option<serde_json::Value> {
     let trimmed = text.trim();
-    let json_text = if let Some(rest) = trimmed.strip_prefix("```") {
-        let rest = rest.strip_prefix("json").unwrap_or(rest);
-        let rest = rest.trim_start_matches('\n');
-        rest.strip_suffix("```").unwrap_or(rest).trim()
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return Some(value);
+    }
+    // Extract a fenced block line-by-line (handles ```json, ```JSON, bare ```, CRLF).
+    let mut in_fence = false;
+    let mut fence_body = String::new();
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let line_trimmed = line.trim();
+        if !in_fence {
+            if let Some(tag) = line_trimmed.strip_prefix("```") {
+                let lang = tag.trim().to_ascii_lowercase();
+                if lang.is_empty() || lang == "json" {
+                    in_fence = true;
+                    fence_body.clear();
+                }
+            }
+        } else if line_trimmed == "```" {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(fence_body.trim()) {
+                return Some(value);
+            }
+            in_fence = false;
+            fence_body.clear();
+        } else {
+            fence_body.push_str(line);
+            fence_body.push('\n');
+        }
+    }
+    if in_fence && let Ok(value) = serde_json::from_str::<serde_json::Value>(fence_body.trim()) {
+        return Some(value);
+    }
+    // Fallback: slice from first `{` to last `}`.
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end > start {
+        serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]).ok()
     } else {
-        trimmed
-    };
-    serde_json::from_str(json_text).ok()
+        None
+    }
 }
 
 /// Extract recent execution evidence from the history: the tail of the most
@@ -426,5 +477,18 @@ mod tests {
         assert!(evidence.contains("old result"), "{evidence}");
         // The assistant claim is not evidence.
         assert!(!evidence.contains("done"), "{evidence}");
+    }
+
+    #[test]
+    fn parses_uppercase_crlf_fenced_json_with_surrounding_prose() {
+        let reply = concat!(
+            "Here is my verdict:\r\n",
+            "```JSON\r\n",
+            "{\"completeness\":{\"pass\":true,\"detail\":\"a\"},\"conformance\":{\"pass\":true,\"detail\":\"b\"},\"substance\":{\"pass\":true,\"detail\":\"c\"},\"issues\":[],\"pass\":true,\"reason\":\"ok\"}\r\n",
+            "```\r\n",
+            "End of review.\r\n"
+        );
+        let result = parse_grader_response(reply);
+        assert!(result.pass, "expected pass, got: {}", result.reason);
     }
 }

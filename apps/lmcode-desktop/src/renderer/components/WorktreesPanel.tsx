@@ -133,32 +133,50 @@ export function WorktreesPanel({ open, onClose }: WorktreesPanelProps) {
     return activateModalPanel(panelRef.current, { onClose: () => onCloseRef.current() })
   }, [open])
 
+  const submittingRef = useRef(false)
+  const openRef = useRef(open)
+  openRef.current = open
+  const sessionIdRef = useRef(sessionId)
+  sessionIdRef.current = sessionId
+
   const createAndHandoff = async (): Promise<void> => {
-    if (!sessionId || !branchName.trim() || isStreaming) return
+    if (!sessionId || !branchName.trim() || isStreaming || submittingRef.current) return
+    submittingRef.current = true
+    const targetSessionId = sessionId
     setCreating(true)
     setError(null)
     try {
-      const result = await window.lmcodeAPI.createWorktreeHandoff(sessionId, branchName.trim())
+      const result = await window.lmcodeAPI.createWorktreeHandoff(targetSessionId, branchName.trim())
+      if (!openRef.current || sessionIdRef.current !== targetSessionId) return
       adoptSession(result.session, { hydrated: false })
-      onClose()
+      onCloseRef.current()
     } catch (reason) {
-      setError(errorMessage(reason))
+      if (openRef.current && sessionIdRef.current === targetSessionId) {
+        setError(errorMessage(reason))
+      }
     } finally {
+      submittingRef.current = false
       setCreating(false)
     }
   }
 
   const openWorktree = async (worktree: GitWorktreeInfo): Promise<void> => {
-    if (!sessionId || isStreaming) return
+    if (!sessionId || isStreaming || submittingRef.current) return
+    submittingRef.current = true
+    const targetSessionId = sessionId
     setOpeningPath(worktree.path)
     setError(null)
     try {
-      const result = await window.lmcodeAPI.handoffToWorktree(sessionId, worktree.path)
+      const result = await window.lmcodeAPI.handoffToWorktree(targetSessionId, worktree.path)
+      if (!openRef.current || sessionIdRef.current !== targetSessionId) return
       adoptSession(result.session, { hydrated: false })
-      onClose()
+      onCloseRef.current()
     } catch (reason) {
-      setError(errorMessage(reason))
+      if (openRef.current && sessionIdRef.current === targetSessionId) {
+        setError(errorMessage(reason))
+      }
     } finally {
+      submittingRef.current = false
       setOpeningPath(null)
     }
   }

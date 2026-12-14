@@ -453,4 +453,44 @@ describe('desktop provider usage', () => {
       )?.summary,
     ).toMatchObject({ name: '每月', used: 2, limit: 10 })
   })
+
+  it('rejects non-443 ports, embedded credentials, and oversized usage responses', async () => {
+    const config: LmcodeConfig = {
+      providers: {
+        badPort: {
+          type: 'openai',
+          baseUrl: 'https://api.deepseek.com:8443/v1',
+          apiKey: 'secret-1',
+        },
+        badAuth: {
+          type: 'openai',
+          baseUrl: 'https://user:pass@api.deepseek.com/v1',
+          apiKey: 'secret-2',
+        },
+        oversized: {
+          type: 'openai',
+          baseUrl: 'https://api.deepseek.com/v1',
+          apiKey: 'secret-3',
+        },
+      },
+    }
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      new Response('{"pad":"' + 'x'.repeat(1_048_600) + '"}', {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+
+    const snapshot = await fetchConfiguredProviderUsage(config, {
+      fetchImpl: fetchMock,
+      now: () => 1,
+    })
+
+    // Only the clean https://api.deepseek.com/v1 provider was queried, and its >1 MiB body was rejected.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(snapshot.apiBalances).toEqual([])
+    expect(snapshot.issues).toEqual([
+      expect.objectContaining({ providerId: 'oversized', message: '响应体过大' }),
+    ])
+  })
 })

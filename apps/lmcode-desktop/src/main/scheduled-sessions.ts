@@ -36,13 +36,23 @@ async function hasPersistedCronJob(session: SessionSummary): Promise<boolean> {
   }
 }
 
+const SCHEDULED_SCAN_CONCURRENCY = 16
+
 export async function scheduledSessionIds(
   sessions: readonly SessionSummary[],
 ): Promise<readonly string[]> {
-  const checks = await Promise.all(
-    sessions.map(async (session) => {
+  if (sessions.length === 0) return []
+  const scheduledFlags = Array.from({ length: sessions.length }, () => false)
+  let nextIndex = 0
+  const workerCount = Math.min(SCHEDULED_SCAN_CONCURRENCY, sessions.length)
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const idx = nextIndex
+      if (idx >= sessions.length) return
+      nextIndex += 1
+      const session = sessions[idx]!
       try {
-        return { id: session.id, scheduled: await hasPersistedCronJob(session) }
+        scheduledFlags[idx] = await hasPersistedCronJob(session)
       } catch (error) {
         // One corrupted session directory (permission error, invalid path,
         // etc.) must not fail the whole batch: the startup resume caller
@@ -52,11 +62,12 @@ export async function scheduledSessionIds(
           `[scheduled-sessions] cannot inspect cron jobs for session ${session.id}, skipping`,
           error,
         )
-        return { id: session.id, scheduled: false }
+        scheduledFlags[idx] = false
       }
-    }),
-  )
-  return checks.filter((check) => check.scheduled).map((check) => check.id)
+    }
+  }
+  await Promise.all(Array.from({ length: workerCount }, () => worker()))
+  return sessions.filter((_, idx) => scheduledFlags[idx] === true).map((session) => session.id)
 }
 
 export async function resumeScheduledSessions(input: {
@@ -70,25 +81,33 @@ export async function resumeScheduledSessions(input: {
   const delays = input.retryDelaysMs ?? [0, 1_000, 4_000]
   const sleep = input.sleep ?? ((ms: number) => interruptibleSleep(ms, input.isClosing))
   let lastError: unknown
+  let pendingIds: readonly string[] | undefined
   for (const delay of delays) {
     if (input.isClosing()) return
     if (delay > 0) await sleep(delay)
     if (input.isClosing()) return
-    try {
-      const ids = await input.listIds()
-      for (const id of ids) {
-        if (input.isClosing()) return
-        try {
-          await input.resume(id)
-        } catch (error) {
-          input.logWarn?.(`cannot resume scheduled session ${id}`, error)
-        }
+    if (pendingIds === undefined) {
+      try {
+        pendingIds = await input.listIds()
+      } catch (error) {
+        lastError = error
+        input.logWarn?.('scheduled session discovery failed, will retry', error)
+        continue
       }
-      return
-    } catch (error) {
-      lastError = error
-      input.logWarn?.('scheduled session discovery failed, will retry', error)
     }
+    const failedIds: string[] = []
+    for (const id of pendingIds) {
+      if (input.isClosing()) return
+      try {
+        await input.resume(id)
+      } catch (error) {
+        lastError = error
+        failedIds.push(id)
+        input.logWarn?.(`cannot resume scheduled session ${id}`, error)
+      }
+    }
+    if (failedIds.length === 0) return
+    pendingIds = failedIds
   }
   if (lastError !== undefined) {
     input.logWarn?.('scheduled session discovery gave up', lastError)

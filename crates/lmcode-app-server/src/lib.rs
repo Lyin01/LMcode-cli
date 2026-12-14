@@ -23,7 +23,8 @@ use lmcode_core::computer_use::{
 use lmcode_core::config::{
     ComputerUseConfig, ComputerUsePermissionMode, FileSandboxMode, LoopControlConfig,
     PermissionConfig, PermissionMode, RawConfig, RawModelAlias, RawProvider, default_config_path,
-    load_config, resolve_model, save_config,
+    lmcode_home, load_config, resolve_model, save_config, validate_config_text,
+    write_secret_file_atomic,
 };
 use lmcode_core::cron::{CronStore, CronTask, render_cron_fire_xml};
 use lmcode_core::error::CoreError;
@@ -88,11 +89,35 @@ struct ActiveThread {
     permission: String,
     agent: Arc<Mutex<Agent>>,
     steer: Arc<SteerSlot>,
-    cancel: Arc<Notify>,
+    /// Per-turn cancel handle. Swapped with a fresh `Notify` on every turn so
+    /// a late or duplicate `turn/interrupt` can never leave a stale permit
+    /// that immediately cancels the next turn.
+    active_cancel: Arc<std::sync::Mutex<Option<Arc<Notify>>>>,
     goal: GoalHandle,
     cron: CronHandle,
     background: Arc<BackgroundTaskManager>,
     running: Arc<AtomicBool>,
+}
+
+struct PendingCleanupGuard {
+    pending: Pending,
+    key: Option<String>,
+}
+
+impl Drop for PendingCleanupGuard {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        if let Ok(mut guard) = self.pending.try_lock() {
+            guard.remove(&key);
+        } else {
+            let pending = Arc::clone(&self.pending);
+            tokio::spawn(async move {
+                pending.lock().await.remove(&key);
+            });
+        }
+    }
 }
 
 struct JsonUi {
@@ -118,29 +143,29 @@ impl JsonUi {
         let (tx, rx) = oneshot::channel();
         let key = id_key(&Value::String(id.clone()));
         self.pending.lock().await.insert(key.clone(), tx);
-        if let Err(error) = send_value(
+        // Ensure `key` is removed even if this future is dropped/cancelled mid-await.
+        let mut cleanup = PendingCleanupGuard {
+            pending: Arc::clone(&self.pending),
+            key: Some(key.clone()),
+        };
+        send_value(
             &self.out,
             &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
         )
-        .await
-        {
-            self.pending.lock().await.remove(&key);
-            return Err(error);
-        }
+        .await?;
         // Desktop approval dialogs stay open while the operator reads the
         // command. 60s was shorter than a normal review.
         match tokio::time::timeout(std::time::Duration::from_secs(600), rx).await {
             Ok(Ok(value)) => {
+                // Already removed from `self.pending` by the stdin reader.
+                cleanup.key = None;
                 if let Some(error) = value.get("error") {
                     Err(error.to_string())
                 } else {
                     Ok(value.get("result").cloned().unwrap_or(Value::Null))
                 }
             }
-            _ => {
-                self.pending.lock().await.remove(&key);
-                Err("client did not answer".to_string())
-            }
+            _ => Err("client did not answer".to_string()),
         }
     }
 }
@@ -344,6 +369,19 @@ impl Server {
             return;
         };
         let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+        if method == "thread/compact" {
+            if let Err(error) = self.spawn_thread_compact(id.clone(), &params) {
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": error.code, "message": error.message},
+                });
+                if let Err(send_err) = send_value(&self.out, &response).await {
+                    eprintln!("app-server: {send_err}");
+                }
+            }
+            return;
+        }
         let response = match self.dispatch(&method, &params).await {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
             Err(error) => json!({
@@ -355,6 +393,13 @@ impl Server {
         if let Err(error) = send_value(&self.out, &response).await {
             eprintln!("app-server: {error}");
         }
+    }
+
+    fn shutdown(&mut self) {
+        for manager in self.backgrounds.values() {
+            manager.stop_all("app-server shutting down");
+        }
+        self.backgrounds.clear();
     }
 
     async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
@@ -387,7 +432,6 @@ impl Server {
             "thread/setPermission" => self.thread_set_permission(params).await,
             "thread/setPlanMode" => self.thread_set_plan_mode(params).await,
             "thread/undo" => self.thread_undo(params).await,
-            "thread/compact" => self.thread_compact(params).await,
             "skills/list" => self.skills_list(params),
             "skills/activate" => self.skills_activate(params).await,
             "background/list" => self.background_list(params),
@@ -566,6 +610,9 @@ impl Server {
         })?;
         SessionStore::new().delete(&cwd, &id).map_err(failed)?;
         self.threads.remove(&id);
+        if let Some(manager) = self.backgrounds.remove(&id) {
+            manager.stop_all("thread deleted");
+        }
         if self.focused.as_deref() == Some(id.as_str()) {
             self.focused = None;
         }
@@ -704,9 +751,10 @@ impl Server {
         .await
     }
 
-    async fn thread_compact(&mut self, params: &Value) -> Result<Value, RpcError> {
+    /// Run compaction off the main JSON-RPC loop so other threads, approvals,
+    /// and interrupts remain responsive while the compaction LLM call executes.
+    fn spawn_thread_compact(&mut self, request_id: Value, params: &Value) -> Result<(), RpcError> {
         let id = self.resolve_id(params)?;
-        self.ensure_thread_idle(&id)?;
         let instruction = params
             .get("instruction")
             .and_then(Value::as_str)
@@ -715,32 +763,72 @@ impl Server {
             .threads
             .get(&id)
             .ok_or_else(|| RpcError::failed("no active thread"))?;
+        if active.running.swap(true, Ordering::SeqCst) {
+            return Err(RpcError::failed("a turn is already running"));
+        }
         let cwd = active.cwd.clone();
-        let outcome = {
-            let mut agent = active.agent.lock().await;
-            agent
-                .compact_now(instruction.as_deref())
-                .await
-                .map_err(failed)?
-        };
-        let _ = send_value(
-            &self.out,
-            &json!({
-                "jsonrpc": "2.0",
-                "method": "compaction/completed",
-                "params": {
-                    "threadId": id,
-                    "result": {
-                        "summary": outcome.summary,
-                        "compactedCount": outcome.compacted_count,
-                        "tokensBefore": outcome.tokens_before,
-                        "tokensAfter": outcome.tokens_after,
+        let agent = Arc::clone(&active.agent);
+        let running = Arc::clone(&active.running);
+        let out = Arc::clone(&self.out);
+        tokio::spawn(async move {
+            struct RunningResetGuard(Arc<AtomicBool>);
+            impl Drop for RunningResetGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _running_guard = RunningResetGuard(running);
+            let outcome = {
+                let mut agent = agent.lock().await;
+                agent.compact_now(instruction.as_deref()).await
+            };
+            drop(_running_guard);
+            let response = match outcome {
+                Ok(outcome) => {
+                    let _ = send_value(
+                        &out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "compaction/completed",
+                            "params": {
+                                "threadId": id,
+                                "result": {
+                                    "summary": outcome.summary,
+                                    "compactedCount": outcome.compacted_count,
+                                    "tokensBefore": outcome.tokens_before,
+                                    "tokensAfter": outcome.tokens_after,
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                    match load_thread(&cwd, &id) {
+                        Ok(thread) => json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": {"thread": thread},
+                        }),
+                        Err(error) => json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "error": {"code": error.code, "message": error.message},
+                        }),
                     }
                 }
-            }),
-        )
-        .await;
-        Ok(json!({"thread": load_thread(&cwd, &id)?}))
+                Err(error) => {
+                    let error = failed(error);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "error": {"code": error.code, "message": error.message},
+                    })
+                }
+            };
+            if let Err(error) = send_value(&out, &response).await {
+                eprintln!("app-server: {error}");
+            }
+        });
+        Ok(())
     }
 
     fn skills_list(&self, params: &Value) -> Result<Value, RpcError> {
@@ -925,19 +1013,33 @@ impl Server {
         let thread_id = active.id.clone();
         let agent = Arc::clone(&active.agent);
         let running = Arc::clone(&active.running);
+        let active_cancel = Arc::clone(&active.active_cancel);
+        let turn_cancel = Arc::new(Notify::new());
+        if let Ok(mut guard) = active_cancel.lock() {
+            *guard = Some(Arc::clone(&turn_cancel));
+        }
         let out = Arc::clone(&self.out);
         let pending = Arc::clone(&self.pending);
         let next_id = Arc::clone(&self.next_server_id);
         let turn_for_task = turn_id.clone();
         let thread_for_task = thread_id.clone();
         tokio::spawn(async move {
-            struct RunningResetGuard(Arc<std::sync::atomic::AtomicBool>);
-            impl Drop for RunningResetGuard {
+            struct TurnCleanupGuard {
+                running: Arc<AtomicBool>,
+                active_cancel: Arc<std::sync::Mutex<Option<Arc<Notify>>>>,
+            }
+            impl Drop for TurnCleanupGuard {
                 fn drop(&mut self) {
-                    self.0.store(false, Ordering::SeqCst);
+                    if let Ok(mut guard) = self.active_cancel.lock() {
+                        *guard = None;
+                    }
+                    self.running.store(false, Ordering::SeqCst);
                 }
             }
-            let _running_guard = RunningResetGuard(Arc::clone(&running));
+            let _running_guard = TurnCleanupGuard {
+                running: Arc::clone(&running),
+                active_cancel: Arc::clone(&active_cancel),
+            };
             let mut ui = JsonUi {
                 out: Arc::clone(&out),
                 pending,
@@ -956,6 +1058,7 @@ impl Server {
             .await;
             let outcome = {
                 let mut agent = agent.lock().await;
+                agent.set_cancel_signal(Arc::clone(&turn_cancel));
                 agent.run_turn_with_images(&text, &images, &mut ui).await
             };
             drop(_running_guard);
@@ -1028,6 +1131,20 @@ impl Server {
             .and_then(Value::as_str)
             .map(PathBuf::from)
             .unwrap_or_else(|| cwd.join(format!("lmcode-session-{id}.zip")));
+        if !output
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        {
+            return Err(RpcError::params("outputPath must end with .zip"));
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&output)
+            && meta.file_type().is_symlink()
+        {
+            return Err(RpcError::params(
+                "refusing to export session archive through a symlink",
+            ));
+        }
         if let Some(parent) = output.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1044,8 +1161,13 @@ impl Server {
                 if !active.running.load(Ordering::SeqCst) {
                     return false;
                 }
-                active.cancel.notify_one();
-                true
+                let maybe_cancel = active.active_cancel.lock().ok().and_then(|g| g.clone());
+                if let Some(cancel) = maybe_cancel {
+                    cancel.notify_one();
+                    true
+                } else {
+                    false
+                }
             })
         });
         Ok(json!({"interrupted": interrupted}))
@@ -1346,8 +1468,6 @@ async fn open_thread(
     agent.attach_plan(Arc::clone(&plan_handle));
     agent.attach_goal(Arc::clone(&goal));
     agent.attach_cron(Arc::clone(&cron));
-    let cancel = Arc::new(Notify::new());
-    agent.set_cancel_signal(Arc::clone(&cancel));
     if let Ok(store) = MemoStore::open(&MemoStore::default_path()) {
         agent.attach_memo_store(Arc::new(store));
     }
@@ -1363,7 +1483,7 @@ async fn open_thread(
         permission,
         agent: Arc::new(Mutex::new(agent)),
         steer,
-        cancel,
+        active_cancel: Arc::new(std::sync::Mutex::new(None)),
         goal,
         cron,
         background,
@@ -1437,53 +1557,64 @@ fn goal_value(goal: Option<lmcode_core::goal::GoalSnapshot>) -> Result<Value, Rp
 }
 
 fn config_read(params: &Value) -> Result<Value, RpcError> {
-    let path = config_path(params);
+    let path = config_path(params)?;
     let text = std::fs::read_to_string(&path).map_err(failed)?;
     Ok(json!({"path": path.display().to_string(), "text": text}))
 }
 
 fn config_write(params: &Value) -> Result<Value, RpcError> {
     let text = require_str(params, "text")?;
-    let path = config_path(params);
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(failed)?;
-    }
-    let temp = path.with_extension(format!("toml.checking.{}", std::process::id()));
-    std::fs::write(&temp, text).map_err(failed)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
-    }
-    if let Err(error) = load_config(Some(&temp)) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(failed(error));
-    }
-    if let Err(rename_err) = std::fs::rename(&temp, &path) {
-        // On Windows `rename` does not overwrite an existing destination.
-        #[cfg(windows)]
-        {
-            let _ = rename_err;
-            std::fs::write(&path, text).map_err(failed)?;
-            let _ = std::fs::remove_file(&temp);
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = std::fs::remove_file(&temp);
-            return Err(failed(rename_err));
-        }
-    }
+    let path = config_path(params)?;
+    validate_config_text(&path, text).map_err(failed)?;
+    write_secret_file_atomic(&path, text).map_err(failed)?;
     Ok(json!({"path": path.display().to_string()}))
 }
 
-fn config_path(params: &Value) -> PathBuf {
-    params
+fn config_path(params: &Value) -> Result<PathBuf, RpcError> {
+    let Some(raw) = params
         .get("path")
         .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .unwrap_or_else(default_config_path)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(default_config_path());
+    };
+    let home = lmcode_home();
+    let candidate = PathBuf::from(raw);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        home.join(candidate)
+    };
+    if !resolved
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+    {
+        return Err(RpcError::params("config path must end with .toml"));
+    }
+    let home_canon = lmcode_core::permission::canonicalize_for_containment(&home.to_string_lossy());
+    let target_canon =
+        lmcode_core::permission::canonicalize_for_containment(&resolved.to_string_lossy());
+    let home_norm = home_canon.replace('\\', "/");
+    let target_norm = target_canon.replace('\\', "/");
+    let contained = if cfg!(windows) {
+        let h = home_norm.to_ascii_lowercase();
+        let t = target_norm.to_ascii_lowercase();
+        let prefix = if h.ends_with('/') { h } else { format!("{h}/") };
+        t.starts_with(&prefix)
+    } else {
+        let prefix = if home_norm.ends_with('/') {
+            home_norm
+        } else {
+            format!("{home_norm}/")
+        };
+        target_norm.starts_with(&prefix)
+    };
+    if !contained {
+        return Err(RpcError::params("config path must stay inside LMCODE_HOME"));
+    }
+    Ok(PathBuf::from(target_canon))
 }
 
 /// CamelCase view of the modeled config plus unknown keys kept in `extra`.
@@ -1492,7 +1623,7 @@ fn config_path(params: &Value) -> PathBuf {
 /// can render before the desktop writes the first file. `config/read` still
 /// errors when the file is absent.
 fn config_get(params: &Value) -> Result<Value, RpcError> {
-    let path = config_path(params);
+    let path = config_path(params)?;
     let config = match load_config(Some(&path)) {
         Ok(config) => config,
         Err(_) if !path.exists() => RawConfig::default(),
@@ -1507,7 +1638,7 @@ fn config_get(params: &Value) -> Result<Value, RpcError> {
 /// Keys this schema does not model are stored as-is so a desktop startup flag
 /// such as `anchoredBootstrap` round-trips.
 fn config_patch(params: &Value) -> Result<Value, RpcError> {
-    let path = config_path(params);
+    let path = config_path(params)?;
     let patch = params
         .get("patch")
         .cloned()
@@ -2063,7 +2194,11 @@ fn json_to_toml(value: &Value) -> Result<toml::Value, RpcError> {
 
 fn persist_computer_use(enabled: bool) -> Result<(), RpcError> {
     let path = default_config_path();
-    let mut config = load_config(Some(&path)).map_err(failed)?;
+    let mut config = match load_config(Some(&path)) {
+        Ok(config) => config,
+        Err(_) if !path.exists() => RawConfig::default(),
+        Err(error) => return Err(failed(error)),
+    };
     let mut section = config.computer_use.take().unwrap_or(ComputerUseConfig {
         enabled: false,
         provider: None,
@@ -2322,16 +2457,63 @@ async fn send_value(out: &Out, value: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Maximum bytes accepted for a single JSON-RPC line on stdin (16 MiB).
+const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Read JSON-RPC requests from stdin and write responses to stdout.
 pub async fn serve_stdio() -> anyhow::Result<()> {
-    let stdin = BufReader::new(tokio::io::stdin());
+    let mut stdin = BufReader::new(tokio::io::stdin());
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel(256);
     let pending_reader = Arc::clone(&pending);
     tokio::spawn(async move {
-        let mut lines = stdin.lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            buf.clear();
+            let mut oversized = false;
+            loop {
+                match stdin.fill_buf().await {
+                    Ok([]) => break,
+                    Ok(available) => {
+                        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+                            let take = newline_pos + 1;
+                            if !oversized && buf.len() + take <= MAX_RPC_LINE_BYTES {
+                                buf.extend_from_slice(&available[..take]);
+                            } else {
+                                oversized = true;
+                            }
+                            stdin.consume(take);
+                            break;
+                        }
+                        let len = available.len();
+                        if !oversized && buf.len() + len <= MAX_RPC_LINE_BYTES {
+                            buf.extend_from_slice(available);
+                        } else {
+                            oversized = true;
+                        }
+                        stdin.consume(len);
+                    }
+                    Err(_) => {
+                        buf.clear();
+                        oversized = false;
+                        break;
+                    }
+                }
+            }
+            if oversized {
+                eprintln!(
+                    "app-server: rejecting oversized json-rpc frame (> {MAX_RPC_LINE_BYTES} bytes)"
+                );
+                continue;
+            }
+            if buf.is_empty() {
+                break;
+            }
+            let Ok(line) = std::str::from_utf8(&buf) else {
+                eprintln!("app-server: invalid utf-8 frame");
+                continue;
+            };
             let line = line.trim();
             if line.is_empty() {
                 continue;
@@ -2344,7 +2526,9 @@ pub async fn serve_stdio() -> anyhow::Result<()> {
                 }
             };
             if value.get("method").is_some() {
-                let _ = tx.send(value);
+                if tx.send(value).await.is_err() {
+                    break;
+                }
             } else if let Some(id) = value.get("id") {
                 let key = id_key(id);
                 if let Some(sender) = pending_reader.lock().await.remove(&key) {
@@ -2370,5 +2554,6 @@ pub async fn serve_stdio() -> anyhow::Result<()> {
             }
         }
     }
+    server.shutdown();
     Ok(())
 }

@@ -77,13 +77,19 @@ export function parsePluginMarketplace(raw: string, location: MarketplaceLocatio
   };
 }
 
+const MARKETPLACE_FETCH_TIMEOUT_MS = 15_000;
+const MARKETPLACE_MAX_BYTES = 2 * 1024 * 1024;
+
 function resolveMarketplaceLocation(source: string, workDir: string): MarketplaceLocation {
   const trimmed = source.trim();
   if (trimmed.length === 0) {
     throw new Error(`${LMCODE_PLUGIN_MARKETPLACE_URL_ENV} 不能为空.`);
   }
-  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+  if (trimmed.startsWith('https://')) {
     return { raw: trimmed, kind: 'remote', resolved: trimmed };
+  }
+  if (trimmed.startsWith('http://')) {
+    throw new Error('远程插件市场必须使用 HTTPS URL.');
   }
   if (trimmed.startsWith('file://')) {
     const path = fileURLToPath(trimmed);
@@ -99,11 +105,27 @@ async function readMarketplaceText(
   if (location.kind === 'local') {
     return readFile(location.resolved, 'utf8');
   }
-  const response = await fetchImpl(location.resolved);
+  const response =
+    fetchImpl === fetch
+      ? await fetchImpl(location.resolved, {
+          signal: AbortSignal.timeout(MARKETPLACE_FETCH_TIMEOUT_MS),
+        })
+      : await fetchImpl(location.resolved);
   if (!response.ok) {
     throw new Error(`插件市场返回 HTTP ${response.status}`);
   }
-  return response.text();
+  const contentLengthRaw = response.headers?.get?.('content-length');
+  if (contentLengthRaw !== null && contentLengthRaw !== undefined) {
+    const cl = Number(contentLengthRaw);
+    if (Number.isFinite(cl) && cl > MARKETPLACE_MAX_BYTES) {
+      throw new Error(`插件市场响应过大 (${String(cl)} bytes).`);
+    }
+  }
+  const text = await response.text();
+  if (Buffer.byteLength(text, 'utf8') > MARKETPLACE_MAX_BYTES) {
+    throw new Error(`插件市场响应过大 (exceeds ${String(MARKETPLACE_MAX_BYTES)} bytes).`);
+  }
+  return text;
 }
 
 function parseMarketplaceEntry(
@@ -154,6 +176,24 @@ function parseMarketplaceTier(
 
 function resolveEntrySource(source: string, location: MarketplaceLocation): string {
   const trimmed = source.trim();
+  if (location.kind === 'remote') {
+    if (
+      trimmed.startsWith('file://') ||
+      trimmed.startsWith('http://') ||
+      trimmed.startsWith('~/') ||
+      trimmed === '~' ||
+      trimmed.startsWith('\\\\') ||
+      /^[A-Za-z]:[\\/]/.test(trimmed) ||
+      isAbsolute(trimmed)
+    ) {
+      throw new Error(`远程插件市场条目不能指向本地、UNC 或非 HTTPS 来源: ${trimmed}`);
+    }
+    const resolved = new URL(trimmed, location.resolved);
+    if (resolved.protocol !== 'https:') {
+      throw new Error(`远程插件市场条目必须使用 HTTPS URL: ${resolved.toString()}`);
+    }
+    return resolved.toString();
+  }
   if (
     trimmed.startsWith('http://') ||
     trimmed.startsWith('https://') ||
@@ -164,9 +204,6 @@ function resolveEntrySource(source: string, location: MarketplaceLocation): stri
     return trimmed;
   }
   if (trimmed.startsWith('file://')) return fileURLToPath(trimmed);
-  if (location.kind === 'remote') {
-    return new URL(trimmed, location.resolved).toString();
-  }
   return resolve(dirname(location.resolved), trimmed);
 }
 

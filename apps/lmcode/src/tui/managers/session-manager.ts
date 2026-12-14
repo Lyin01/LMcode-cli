@@ -182,8 +182,10 @@ export class SessionManager {
     this.host.sessionEventUnsubscribe?.();
     this.host.sessionEventUnsubscribe = undefined;
     this.clearReverseRpcPanels();
-    previous?.setApprovalHandler(undefined);
-    previous?.setQuestionHandler(undefined);
+    if (previous !== undefined && previous.isOpen) {
+      previous.setApprovalHandler(undefined);
+      previous.setQuestionHandler(undefined);
+    }
     this.host.approvalController.cancelAll(reason);
     this.host.questionController.cancelAll(reason);
     this.host.session = undefined;
@@ -191,10 +193,11 @@ export class SessionManager {
   }
 
   private clearReverseRpcPanels(): void {
+    // Keep disposers registered across session switches; LmcodeTUI.stop() clears
+    // the array on final shutdown.
     for (const dispose of this.host.reverseRpcDisposers) {
       dispose();
     }
-    this.host.reverseRpcDisposers.length = 0;
   }
 
   private registerSessionHandlers(session: Session): void {

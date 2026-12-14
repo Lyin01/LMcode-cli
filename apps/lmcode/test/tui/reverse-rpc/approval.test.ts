@@ -139,4 +139,57 @@ describe('approval reverse-rpc', () => {
       feedback: 'approval handler failed',
     });
   });
+
+  it('does not session-auto-approve queued MCP calls with distinct arguments or opaque empty display', async () => {
+    const controller = new ApprovalController();
+    const first = controller.show({
+      id: 'tc-mcp-1',
+      tool_call_id: 'tc-mcp-1',
+      tool_name: 'mcp__db__query',
+      action: 'call tool',
+      description: '',
+      display: [{ type: 'brief', text: 'SELECT 1' }],
+      choices: [],
+    });
+    const second = controller.show({
+      id: 'tc-mcp-2',
+      tool_call_id: 'tc-mcp-2',
+      tool_name: 'mcp__db__query',
+      action: 'call tool',
+      description: '',
+      display: [{ type: 'brief', text: 'DROP TABLE users' }],
+      choices: [],
+    });
+
+    controller.respond({ decision: 'approved', scope: 'session' });
+    await expect(first).resolves.toEqual({ decision: 'approved', scope: 'session' });
+    // Distinct display payload must NOT inherit session auto-approval.
+    expect(controller.hasPending()).toBe(true);
+    controller.respond({ decision: 'rejected' });
+    await expect(second).resolves.toEqual({ decision: 'rejected' });
+
+    const opaque1 = controller.show({
+      id: 'tc-opaque-1',
+      tool_call_id: 'tc-opaque-1',
+      tool_name: 'mcp__ops__run',
+      action: 'call tool',
+      description: '',
+      display: [],
+      choices: [],
+    });
+    const opaque2 = controller.show({
+      id: 'tc-opaque-2',
+      tool_call_id: 'tc-opaque-2',
+      tool_name: 'mcp__ops__run',
+      action: 'call tool',
+      description: '',
+      display: [],
+      choices: [],
+    });
+    controller.respond({ decision: 'approved', scope: 'session' });
+    await expect(opaque1).resolves.toEqual({ decision: 'approved', scope: 'session' });
+    expect(controller.hasPending()).toBe(true);
+    controller.respond({ decision: 'rejected' });
+    await expect(opaque2).resolves.toEqual({ decision: 'rejected' });
+  });
 });

@@ -18,7 +18,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, statSync, unlinkSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -189,6 +189,9 @@ function splitClipboardPathLines(text: string): string[] {
   return lines;
 }
 
+const MAX_CLIPBOARD_IMAGE_BYTES = 50 * 1024 * 1024;
+const IMAGE_SNIFF_HEADER_BYTES = 64;
+
 function readImagePath(path: string): ClipboardImage | null {
   let stat: ReturnType<typeof statSync>;
   try {
@@ -196,7 +199,29 @@ function readImagePath(path: string): ClipboardImage | null {
   } catch {
     return null;
   }
-  if (!stat.isFile()) return null;
+  if (!stat.isFile() || stat.size === 0 || stat.size > MAX_CLIPBOARD_IMAGE_BYTES) return null;
+
+  // Sniff magic bytes from a tiny header buffer before loading the full file
+  // so pasting a large non-image file path never blocks or OOMs the TUI.
+  let headerBytes: Buffer;
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, 'r');
+    const buf = Buffer.alloc(Math.min(IMAGE_SNIFF_HEADER_BYTES, stat.size));
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    headerBytes = buf.subarray(0, n);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  if (headerBytes.length === 0 || parseImageMeta(headerBytes) === null) return null;
 
   let bytes: Buffer;
   try {
@@ -204,7 +229,7 @@ function readImagePath(path: string): ClipboardImage | null {
   } catch {
     return null;
   }
-  if (bytes.length === 0) return null;
+  if (bytes.length === 0 || bytes.length > MAX_CLIPBOARD_IMAGE_BYTES) return null;
 
   const meta = parseImageMeta(bytes);
   if (meta === null) return null;

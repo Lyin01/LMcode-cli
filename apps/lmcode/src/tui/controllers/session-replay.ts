@@ -232,6 +232,9 @@ export class SessionReplayRenderer {
         this.renderUserMessage(context, message);
         return;
       case 'assistant':
+        if (message.origin?.kind === 'compaction_summary') {
+          return;
+        }
         if (message.origin?.kind === 'hook_result') {
           this.renderHookResult(context, message);
           this.renderToolCalls(context, message.toolCalls);
@@ -270,7 +273,12 @@ export class SessionReplayRenderer {
       return;
     }
     if (message.origin?.kind === 'cron_job') {
-      this.renderCronJob(context, message.origin);
+      this.flushAssistant(context);
+      this.renderCronJob(
+        context,
+        message.origin,
+        extractCronPromptText(contentPartsToText(message.content)),
+      );
       return;
     }
     if (message.origin?.kind === 'cron_missed') {
@@ -387,9 +395,10 @@ export class SessionReplayRenderer {
   private renderCronJob(
     context: ReplayRenderContext,
     origin: import('@lmcode-cli/lmcode-sdk').CronJobOrigin,
+    promptText: string,
   ): void {
     this.host.appendTranscriptEntry({
-      ...replayEntry(context, 'cron', '', 'plain'),
+      ...replayEntry(context, 'cron', promptText, 'plain'),
       cronData: {
         jobId: origin.jobId,
         cron: origin.cron,
@@ -563,4 +572,12 @@ export class SessionReplayRenderer {
     });
     sessionEventHandler.backgroundAgentMetadata.delete(meta.agentId);
   }
+}
+
+function extractCronPromptText(raw: string): string {
+  const match = /<cron-fire\b[^>]*>([\s\S]*?)<\/cron-fire>/i.exec(raw);
+  if (match !== null) {
+    return match[1]?.trim() ?? '';
+  }
+  return raw.trim();
 }

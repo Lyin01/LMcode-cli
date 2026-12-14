@@ -8,6 +8,9 @@ use lmcode_llm::message::{Message, Role};
 use serde_json::json;
 use zip::write::SimpleFileOptions;
 
+/// Per-file streaming copy cap when creating a session archive (64 MiB).
+const MAX_ARCHIVE_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Write the export archive. Session files land under `session/`.
 pub fn export_session_archive(
     cwd: &Path,
@@ -20,10 +23,20 @@ pub fn export_session_archive(
     let session_dir = sessions_root()
         .join(encode_workdir_key(cwd))
         .join(session_id);
-    if !session_dir.is_dir() {
+    let session_meta = std::fs::symlink_metadata(&session_dir)
+        .map_err(|_| format!("session directory not found: {}", session_dir.display()))?;
+    if !session_meta.file_type().is_dir() {
         return Err(format!(
-            "session directory not found: {}",
+            "session directory is not a regular directory: {}",
             session_dir.display()
+        ));
+    }
+    if let Ok(out_meta) = std::fs::symlink_metadata(output_path)
+        && out_meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to write archive through symlink: {}",
+            output_path.display()
         ));
     }
 
@@ -75,34 +88,40 @@ pub fn export_session_archive(
     let entries = std::fs::read_dir(&session_dir).map_err(|error| error.to_string())?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        let is_regular_file = std::fs::symlink_metadata(&path)
+            .map(|meta| meta.file_type().is_file())
+            .unwrap_or(false);
+        if !is_regular_file {
             continue;
         }
         let name = match path.file_name().and_then(|name| name.to_str()) {
             Some(name) => name,
             None => continue,
         };
-        let mut data = Vec::new();
-        std::fs::File::open(&path)
-            .and_then(|mut file| file.read_to_end(&mut data))
+        let file = std::fs::File::open(&path)
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
         zip.start_file(format!("session/{name}"), options)
             .map_err(|error| error.to_string())?;
-        zip.write_all(&data).map_err(|error| error.to_string())?;
+        let mut limited = file.take(MAX_ARCHIVE_ENTRY_BYTES);
+        std::io::copy(&mut limited, &mut zip)
+            .map_err(|error| format!("cannot archive {}: {error}", path.display()))?;
     }
 
     if !no_include_global_log {
         let log_path = lmcode_core::config::lmcode_home()
             .join("logs")
             .join("lmcode.log");
-        if log_path.is_file() {
-            let mut data = Vec::new();
-            std::fs::File::open(&log_path)
-                .and_then(|mut file| file.read_to_end(&mut data))
+        let is_regular_log = std::fs::symlink_metadata(&log_path)
+            .map(|meta| meta.file_type().is_file())
+            .unwrap_or(false);
+        if is_regular_log {
+            let file = std::fs::File::open(&log_path)
                 .map_err(|error| format!("cannot read {}: {error}", log_path.display()))?;
             zip.start_file("logs/lmcode.log", options)
                 .map_err(|error| error.to_string())?;
-            zip.write_all(&data).map_err(|error| error.to_string())?;
+            let mut limited = file.take(MAX_ARCHIVE_ENTRY_BYTES);
+            std::io::copy(&mut limited, &mut zip)
+                .map_err(|error| format!("cannot archive {}: {error}", log_path.display()))?;
         }
     }
 

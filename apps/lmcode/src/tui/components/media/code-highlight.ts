@@ -7,6 +7,8 @@ import { extname } from 'node:path';
 
 import { highlight, supportsLanguage } from 'cli-highlight';
 
+import { stripTerminalEscapes } from '#/tui/utils/render-text';
+
 const EXT_LANG_MAP: Record<string, string> = {
   ts: 'typescript',
   tsx: 'typescript',
@@ -42,11 +44,12 @@ export function langFromPath(filePath: string): string | undefined {
 }
 
 export function highlightLines(code: string, lang: string | undefined): string[] {
+  const sanitized = stripTerminalEscapes(code).replaceAll('\r', '').replaceAll('\t', '  ');
   const normalizedLang = lang?.trim().toLowerCase();
-  if (!normalizedLang || !supportsLanguage(normalizedLang)) return code.split('\n');
+  if (!normalizedLang || !supportsLanguage(normalizedLang)) return sanitized.split('\n');
   try {
-    return highlight(code, { language: normalizedLang, ignoreIllegals: true }).split('\n');
+    return highlight(sanitized, { language: normalizedLang, ignoreIllegals: true }).split('\n');
   } catch {
-    return code.split('\n');
+    return sanitized.split('\n');
   }
 }

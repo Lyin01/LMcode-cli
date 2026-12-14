@@ -61,13 +61,21 @@ export class CatalogFetchError extends Error {
   }
 }
 
+const CATALOG_FETCH_TIMEOUT_MS = 10_000;
+
 /** Fetches a models.dev-style catalog. Public endpoint, no credentials needed. */
 export async function fetchCatalog(
   url: string,
   signal?: AbortSignal,
   fetchImpl: typeof fetch = fetch,
 ): Promise<Catalog> {
-  const res = await fetchImpl(url, { headers: { Accept: 'application/json' }, signal });
+  const timeoutSignal = AbortSignal.timeout(CATALOG_FETCH_TIMEOUT_MS);
+  const combinedSignal =
+    signal !== undefined ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  const res = await fetchImpl(url, {
+    headers: { Accept: 'application/json' },
+    signal: combinedSignal,
+  });
   if (!res.ok) {
     throw new CatalogFetchError(`Failed to fetch catalog (HTTP ${res.status}).`, res.status);
   }

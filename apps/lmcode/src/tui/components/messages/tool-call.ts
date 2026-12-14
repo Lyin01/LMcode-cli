@@ -17,6 +17,7 @@ import type { ToolCallBlockData, ToolResultBlockData } from '#/tui/types';
 import type { TokenUsage } from '@lmcode-cli/lmcode-sdk';
 import { appendStreamingArgsPreview } from '#/tui/utils/event-payload';
 import { decodeMcpToolName } from '#/tui/utils/mcp-tool-name';
+import { sanitizeTerminalLine, sanitizeTerminalText } from '#/tui/utils/render-text';
 
 import {
   extractApprovedPlan,
@@ -58,7 +59,6 @@ const SUBAGENT_ELAPSED_INTERVAL_MS = 1000;
 // Exclude control characters so untrusted progress URLs cannot inject ESC/BEL
 // to break out of OSC 8 hyperlinks.
 const PROGRESS_URL_RE = /https?:\/\/[^\s\p{Cc}]+/gu;
-const STRIP_CONTROL_CHARS_RE = /(?!\t|\n)\p{Cc}/gu;
 
 /**
  * Immutable subagent state snapshot. `AgentGroupComponent` reads one-time
@@ -868,7 +868,8 @@ export class ToolCallComponent extends Container {
     }
 
     const verb = isFinished ? '已使用' : isTruncated ? '已截断' : '正在使用';
-    const keyArg = extractKeyArgument(toolCall.name, toolCall.args, this.workspaceDir);
+    const rawKeyArg = extractKeyArgument(toolCall.name, toolCall.args, this.workspaceDir);
+    const keyArg = rawKeyArg ? sanitizeTerminalLine(rawKeyArg) : '';
     const decoded = decodeMcpToolName(toolCall.name);
     const dim = chalk.hex(colors.textDim);
     const verbStyled = isTruncated
@@ -876,8 +877,8 @@ export class ToolCallComponent extends Container {
       : verb;
     const toolLabel =
       decoded !== null
-        ? `${chalk.hex(colors.primary).bold(decoded.toolName)}${dim(` · MCP/${decoded.serverName}`)}`
-        : chalk.hex(colors.primary).bold(toolCall.name);
+        ? `${chalk.hex(colors.primary).bold(sanitizeTerminalLine(decoded.toolName))}${dim(` · MCP/${sanitizeTerminalLine(decoded.serverName)}`)}`
+        : chalk.hex(colors.primary).bold(sanitizeTerminalLine(toolCall.name));
     const argStr = keyArg ? dim(` (${keyArg})`) : '';
     let chipStr = '';
     if (isFinished && result) chipStr = this.buildHeaderChip(result);
@@ -927,7 +928,7 @@ export class ToolCallComponent extends Container {
     if (this.progressLines.length === 0) return;
     if (this.result !== undefined) return;
     for (const raw of this.progressLines) {
-      const sanitized = raw.replace(STRIP_CONTROL_CHARS_RE, '');
+      const sanitized = sanitizeTerminalLine(raw);
       if (sanitized.length === 0) {
         this.addChild(new Text('', 2, 0));
         continue;
@@ -999,7 +1000,7 @@ export class ToolCallComponent extends Container {
     }
 
     if (this.subagentText.length > 0) {
-      const tailLines = this.subagentText.split('\n').slice(-3);
+      const tailLines = sanitizeTerminalText(this.subagentText).split('\n').slice(-3);
       for (const line of tailLines) {
         this.addChild(new Text(`    ${dim(line)}`, 0, 0));
       }
@@ -1007,7 +1008,7 @@ export class ToolCallComponent extends Container {
 
     // Result summary from subagent.completed.
     if (this.subagentPhase === 'done' && this.subagentResultSummary !== undefined) {
-      const summaryLines = this.subagentResultSummary.split('\n').slice(0, 2);
+      const summaryLines = sanitizeTerminalText(this.subagentResultSummary).split('\n').slice(0, 2);
       for (const line of summaryLines) {
         this.addChild(new Text(`    ${dim('└')} ${line}`, 0, 0));
       }
@@ -1015,7 +1016,7 @@ export class ToolCallComponent extends Container {
 
     // Full error text from subagent.failed; do not collapse it.
     if (this.subagentPhase === 'failed' && this.subagentError !== undefined) {
-      const errLines = this.subagentError.split('\n');
+      const errLines = sanitizeTerminalText(this.subagentError).split('\n');
       for (const line of errLines) {
         this.addChild(new Text(`    ${chalk.hex(this.colors.error)('└')} ${line}`, 0, 0));
       }
@@ -1175,7 +1176,7 @@ export class ToolCallComponent extends Container {
     }
 
     if (this.getDerivedSubagentPhase() === 'failed' && this.subagentError !== undefined) {
-      const errorLine = tailNonEmptyLines(this.subagentError, 1).at(-1);
+      const errorLine = tailNonEmptyLines(sanitizeTerminalText(this.subagentError), 1).at(-1);
       if (errorLine !== undefined) {
         this.addChild(
           new PrefixedWrappedLine(
@@ -1188,8 +1189,8 @@ export class ToolCallComponent extends Container {
       return;
     }
 
-    const outputLine = tailNonEmptyLines(this.subagentText, 1).at(-1);
-    const thinkingLine = tailNonEmptyLines(this.subagentThinkingText, 1).at(-1);
+    const outputLine = tailNonEmptyLines(sanitizeTerminalText(this.subagentText), 1).at(-1);
+    const thinkingLine = tailNonEmptyLines(sanitizeTerminalText(this.subagentThinkingText), 1).at(-1);
     const dim = chalk.hex(this.colors.textDim);
     if (this.getDerivedSubagentPhase() !== 'done' && thinkingLine !== undefined) {
       this.addChild(
@@ -1286,7 +1287,7 @@ export class ToolCallComponent extends Container {
 
     // Fallback for tools without a dedicated preview (e.g. MCP / user tools):
     // show the one-line description so the expanded card isn't blank.
-    const description = str(this.toolCall.description);
+    const description = sanitizeTerminalLine(str(this.toolCall.description));
     if (this.expanded && description.length > 0) {
       this.addChild(new Text(chalk.hex(this.colors.textDim)(description), 2, 0));
     }

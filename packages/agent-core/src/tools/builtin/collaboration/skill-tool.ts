@@ -99,7 +99,24 @@ export class SkillTool implements BuiltinTool<SkillToolInput> {
     // child to depth+1 which violates the invariant. Throw a structured
     // error (rather than a soft tool-error) so Runtime can distinguish
     // "LLM mis-dispatched" from "safety net fired".
-    const currentDepth = this.options.initialQueryDepth ?? this.options.queryDepth ?? 0;
+    const baseDepth = this.options.initialQueryDepth ?? this.options.queryDepth ?? 0;
+    let activeTurnSkillActivations = 0;
+    const context = this.agent.context as { snapshot?: () => { history: readonly { role: string; origin?: { kind?: string } }[] } } | undefined;
+    const history = typeof context?.snapshot === 'function' ? context.snapshot().history : undefined;
+    if (history !== undefined) {
+      for (let i = history.length - 1; i >= 0; i -= 1) {
+        const msg = history[i];
+        if (msg === undefined) continue;
+        if (msg.origin?.kind === 'skill_activation') {
+          activeTurnSkillActivations += 1;
+          continue;
+        }
+        if (msg.role === 'user' && (msg.origin === undefined || msg.origin.kind === 'user_prompt')) {
+          break;
+        }
+      }
+    }
+    const currentDepth = baseDepth + activeTurnSkillActivations;
     if (currentDepth >= MAX_SKILL_QUERY_DEPTH) {
       throw new NestedSkillTooDeepError(MAX_SKILL_QUERY_DEPTH, args.skill);
     }

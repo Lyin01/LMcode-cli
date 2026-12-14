@@ -128,6 +128,8 @@ async fn streams_text_reasoning_usage_and_finish_reason() {
             ContentPart::Think {
                 think: "think-part".to_string(),
                 encrypted: None,
+                redacted: false,
+                provider: Some("openai".to_string()),
             },
             ContentPart::Text {
                 text: "Hello".to_string(),

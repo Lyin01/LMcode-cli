@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { X, Terminal, Square, Clock, CheckCircle2, XCircle, AlertTriangle, Loader2, FileText } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { activateModalPanel } from '@/lib/modal-panel-controller'
 import { useTaskStore, type TaskEntry } from '@/stores/task-store'
 
 interface TasksPanelProps {
@@ -36,6 +37,38 @@ function TaskCard({ task }: { task: TaskEntry }) {
   const [output, setOutput] = useState<string | null>(null)
   const [outputLoading, setOutputLoading] = useState(false)
   const [outputError, setOutputError] = useState<string | null>(null)
+  const outputSeqRef = useRef(0)
+  const hasLoadedOutputRef = useRef(false)
+
+  const fetchOutput = useCallback(
+    async (showSpinner: boolean) => {
+      const seq = (outputSeqRef.current += 1)
+      if (showSpinner) setOutputLoading(true)
+      setOutputError(null)
+      try {
+        const text = await window.lmcodeAPI.getTaskOutput(task.sessionId, task.taskId)
+        if (outputSeqRef.current !== seq) return
+        hasLoadedOutputRef.current = true
+        setOutput(text)
+      } catch (err) {
+        if (outputSeqRef.current !== seq) return
+        setOutputError(err instanceof Error ? err.message : String(err))
+      } finally {
+        if (outputSeqRef.current === seq) setOutputLoading(false)
+      }
+    },
+    [task.sessionId, task.taskId],
+  )
+
+  useEffect(() => {
+    if (!outputOpen) return
+    void fetchOutput(!hasLoadedOutputRef.current)
+    if (!isActive) return
+    const timer = window.setInterval(() => {
+      void fetchOutput(false)
+    }, 2000)
+    return () => window.clearInterval(timer)
+  }, [fetchOutput, isActive, outputOpen, task.status])
 
   const handleStop = async () => {
     try {
@@ -45,23 +78,8 @@ function TaskCard({ task }: { task: TaskEntry }) {
     }
   }
 
-  const handleToggleOutput = async () => {
-    if (outputOpen) {
-      setOutputOpen(false)
-      return
-    }
-    setOutputOpen(true)
-    if (output !== null || outputLoading) return
-    setOutputLoading(true)
-    setOutputError(null)
-    try {
-      const text = await window.lmcodeAPI.getTaskOutput(task.sessionId, task.taskId)
-      setOutput(text)
-    } catch (err) {
-      setOutputError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setOutputLoading(false)
-    }
+  const handleToggleOutput = () => {
+    setOutputOpen((current) => !current)
   }
 
   return (
@@ -148,18 +166,12 @@ function TaskCard({ task }: { task: TaskEntry }) {
 export function TasksPanel({ open, onClose }: TasksPanelProps) {
   const tasks = useTaskStore((s) => s.tasks)
   const panelRef = useRef<HTMLDivElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
 
   useEffect(() => {
-    if (!open) return
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    document.addEventListener('keydown', handleKeyDown)
-    return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [open, onClose])
-
-  useEffect(() => {
-    if (open && panelRef.current) panelRef.current.focus()
+    if (!open || !panelRef.current) return
+    return activateModalPanel(panelRef.current, { onClose: () => onCloseRef.current() })
   }, [open])
 
   const activeTasks = tasks.filter((t) => t.status === 'running' || t.status === 'awaiting_approval')
@@ -173,6 +185,9 @@ export function TasksPanel({ open, onClose }: TasksPanelProps) {
     <div
       ref={panelRef}
       tabIndex={-1}
+      role="dialog"
+      aria-modal="true"
+      aria-label="后台任务"
       className="fixed bottom-[calc(var(--lm-global-usage-height)+1rem)] left-1/2 z-30 max-h-[60vh] w-full max-w-xl -translate-x-1/2 overflow-hidden rounded-2xl border border-[var(--lm-border)] bg-[var(--lm-bg-elevated)] shadow-[var(--lm-shadow-pop)]"
     >
       <div className="flex items-center justify-between border-b border-[var(--lm-border)] px-4 py-3">
@@ -206,7 +221,9 @@ export function TasksPanel({ open, onClose }: TasksPanelProps) {
           <div className="mb-3">
             <h4 className="mb-2 text-[11px] font-medium uppercase tracking-wider text-[var(--lm-text-muted)]">运行中</h4>
             <div className="space-y-2">
-              {activeTasks.map((task) => <TaskCard key={task.taskId} task={task} />)}
+              {activeTasks.map((task) => (
+                <TaskCard key={`${task.sessionId}:${task.taskId}`} task={task} />
+              ))}
             </div>
           </div>
         )}
@@ -215,7 +232,9 @@ export function TasksPanel({ open, onClose }: TasksPanelProps) {
           <div>
             <h4 className="mb-2 text-[11px] font-medium uppercase tracking-wider text-[var(--lm-text-muted)]">已完成</h4>
             <div className="space-y-2">
-              {completedTasks.map((task) => <TaskCard key={task.taskId} task={task} />)}
+              {completedTasks.map((task) => (
+                <TaskCard key={`${task.sessionId}:${task.taskId}`} task={task} />
+              ))}
             </div>
           </div>
         )}

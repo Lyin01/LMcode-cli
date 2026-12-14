@@ -153,7 +153,12 @@ export function UsageFooter() {
     const unsubscribe = api.onUpdateStateChanged((next) => {
       if (!active) return
       setUpdateState(next)
-      if (next.phase === 'available' || next.phase === 'ready' || next.phase === 'downloading') {
+      if (
+        next.phase === 'available' ||
+        next.phase === 'ready' ||
+        next.phase === 'downloading' ||
+        (next.phase === 'error' && next.manual === true)
+      ) {
         setUpdateDismissed(false)
       }
     })

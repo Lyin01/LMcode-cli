@@ -110,6 +110,9 @@ struct StreamState {
     utf8: crate::sse::Utf8StreamDecoder,
     parser: SseParser,
     pending: VecDeque<Result<StreamedMessagePart, LlmError>>,
+    /// Output indices for which function_call arguments have already been emitted
+    /// via `.added` or `.delta`, so `.done` only backfills missing arguments.
+    tool_args_emitted: std::collections::HashSet<u64>,
     finished: bool,
     summary: Arc<Mutex<StreamSummary>>,
 }
@@ -123,6 +126,7 @@ fn build_parts_stream(
         utf8: crate::sse::Utf8StreamDecoder::new(),
         parser: SseParser::new(),
         pending: VecDeque::new(),
+        tool_args_emitted: std::collections::HashSet::new(),
         finished: false,
         summary,
     };
@@ -202,34 +206,64 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
                     .push_back(Ok(StreamedMessagePart::Content(ContentPart::Think {
                         think: delta.to_string(),
                         encrypted: None,
+                        redacted: false,
+                        provider: Some("openai-responses".to_string()),
                     })));
             }
         }
         "response.output_item.added" => {
             let item = &value["item"];
             if item["type"] == "function_call" {
+                let output_index = value["output_index"].as_u64();
+                let initial_args = item["arguments"]
+                    .as_str()
+                    .filter(|arguments| !arguments.is_empty())
+                    .map(str::to_string);
+                if initial_args.is_some()
+                    && let Some(idx) = output_index
+                {
+                    state.tool_args_emitted.insert(idx);
+                }
                 state
                     .pending
                     .push_back(Ok(StreamedMessagePart::ToolCall(ToolCall {
                         id: item["call_id"].as_str().unwrap_or_default().to_string(),
                         name: item["name"].as_str().unwrap_or_default().to_string(),
-                        arguments: item["arguments"]
-                            .as_str()
-                            .filter(|arguments| !arguments.is_empty())
-                            .map(str::to_string),
+                        arguments: initial_args,
                         // Parallel calls get distinct output indices; deltas
                         // route by the same key.
-                        stream_index: value["output_index"].as_u64(),
+                        stream_index: output_index,
                     })));
             }
         }
         "response.function_call_arguments.delta" => {
             if let Some(delta) = value["delta"].as_str().filter(|delta| !delta.is_empty()) {
+                let output_index = value["output_index"].as_u64();
+                if let Some(idx) = output_index {
+                    state.tool_args_emitted.insert(idx);
+                }
                 state
                     .pending
                     .push_back(Ok(StreamedMessagePart::ToolCallDelta {
                         arguments_part: Some(delta.to_string()),
-                        index: value["output_index"].as_u64(),
+                        index: output_index,
+                    }));
+            }
+        }
+        "response.function_call_arguments.done" => {
+            let output_index = value["output_index"].as_u64();
+            let already = output_index.is_some_and(|idx| state.tool_args_emitted.contains(&idx));
+            if !already
+                && let Some(args) = value["arguments"].as_str().filter(|args| !args.is_empty())
+            {
+                if let Some(idx) = output_index {
+                    state.tool_args_emitted.insert(idx);
+                }
+                state
+                    .pending
+                    .push_back(Ok(StreamedMessagePart::ToolCallDelta {
+                        arguments_part: Some(args.to_string()),
+                        index: output_index,
                     }));
             }
         }
@@ -246,7 +280,26 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
                     .push_back(Ok(StreamedMessagePart::Content(ContentPart::Think {
                         think: String::new(),
                         encrypted: Some(encrypted.to_string()),
+                        redacted: false,
+                        provider: Some("openai-responses".to_string()),
                     })));
+            } else if item["type"] == "function_call" {
+                let output_index = value["output_index"].as_u64();
+                let already =
+                    output_index.is_some_and(|idx| state.tool_args_emitted.contains(&idx));
+                if !already
+                    && let Some(args) = item["arguments"].as_str().filter(|args| !args.is_empty())
+                {
+                    if let Some(idx) = output_index {
+                        state.tool_args_emitted.insert(idx);
+                    }
+                    state
+                        .pending
+                        .push_back(Ok(StreamedMessagePart::ToolCallDelta {
+                            arguments_part: Some(args.to_string()),
+                            index: output_index,
+                        }));
+                }
             }
         }
         "response.completed" | "response.incomplete" => {
@@ -258,6 +311,7 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
                     output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
                     cache_read_tokens: usage["input_tokens_details"]["cached_tokens"].as_u64(),
                     cache_creation_tokens: None,
+                    input_excludes_cache: false,
                 });
             }
             let mut summary = state.summary.lock().unwrap();
@@ -275,20 +329,32 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
             state.finished = true;
         }
         "response.failed" => {
+            let code = value["response"]["error"]["code"]
+                .as_str()
+                .unwrap_or_default();
             let message = value["response"]["error"]["message"]
                 .as_str()
                 .unwrap_or("response failed")
                 .to_string();
-            state.pending.push_back(Err(LlmError::Stream(message)));
+            state
+                .pending
+                .push_back(Err(responses_sse_error(code, message)));
             state.finished = true;
         }
         "error" => {
+            let code = value["code"]
+                .as_str()
+                .or_else(|| value["error"]["code"].as_str())
+                .or_else(|| value["error"]["type"].as_str())
+                .unwrap_or_default();
             let message = value["message"]
                 .as_str()
                 .or_else(|| value["error"]["message"].as_str())
                 .unwrap_or("stream error")
                 .to_string();
-            state.pending.push_back(Err(LlmError::Stream(message)));
+            state
+                .pending
+                .push_back(Err(responses_sse_error(code, message)));
             state.finished = true;
         }
         _ => {}
@@ -387,15 +453,63 @@ fn build_input(history: &[Message]) -> Vec<Value> {
                 // encrypted_content, which is intentionally not persisted.
             }
             Role::Tool => {
+                let has_images = message
+                    .content
+                    .iter()
+                    .any(|part| matches!(part, ContentPart::ImageUrl { .. }));
+                let output = if has_images {
+                    let parts: Vec<Value> = message
+                        .content
+                        .iter()
+                        .filter_map(|part| match part {
+                            ContentPart::Text { text } if !text.is_empty() => {
+                                Some(json!({ "type": "input_text", "text": text }))
+                            }
+                            ContentPart::ImageUrl { image_url } => {
+                                Some(json!({ "type": "input_image", "image_url": image_url.url }))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    Value::Array(parts)
+                } else {
+                    json!(message.text())
+                };
                 items.push(json!({
                     "type": "function_call_output",
                     "call_id": message.tool_call_id.clone().unwrap_or_default(),
-                    "output": message.text(),
+                    "output": output,
                 }));
             }
         }
     }
     items
+}
+
+fn responses_sse_error(code: &str, message: String) -> LlmError {
+    match code {
+        "rate_limit_exceeded" | "rate_limit_error" => LlmError::Api {
+            status: 429,
+            message,
+            retry_after_ms: None,
+        },
+        "overloaded" | "overloaded_error" => LlmError::Api {
+            status: 529,
+            message,
+            retry_after_ms: None,
+        },
+        "server_error" | "service_unavailable" | "internal_error" => LlmError::Api {
+            status: 503,
+            message,
+            retry_after_ms: None,
+        },
+        "context_length_exceeded" => LlmError::Api {
+            status: 400,
+            message,
+            retry_after_ms: None,
+        },
+        _ => LlmError::Stream(message),
+    }
 }
 
 fn extract_error_message(body: &str) -> String {

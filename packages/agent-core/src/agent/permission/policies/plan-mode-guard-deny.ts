@@ -1,7 +1,7 @@
 import { normalize } from 'pathe';
 import type { Agent } from '../..';
 import type { PermissionPolicy, PermissionPolicyContext, PermissionPolicyResult } from '../types';
-import { writeFileAccesses } from './file-access-ask';
+import { hasUnrestrictedAccess, writeFileAccesses } from './file-access-ask';
 
 export function isSamePlanFilePath(
   candidatePath: string,
@@ -43,6 +43,14 @@ export class PlanModeGuardDenyPermissionPolicy implements PermissionPolicy {
       return {
         kind: 'deny',
         message: planModeWriteDeniedMessage(planFilePath),
+      };
+    }
+
+    if (toolName === 'WolfPack' && hasUnrestrictedAccess(context)) {
+      return {
+        kind: 'deny',
+        message:
+          'Write-capable WolfPack subagents are not available in plan mode. Use read-only subagent types (explore/plan) or call ExitPlanMode first.',
       };
     }
 

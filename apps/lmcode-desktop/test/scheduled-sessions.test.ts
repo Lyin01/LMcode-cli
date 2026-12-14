@@ -90,4 +90,24 @@ describe('desktop scheduled-session activation', () => {
     expect(attempts).toBe(2)
     expect(resumed).toEqual(['cron-a'])
   })
+
+  it('retries only failed session resumes across backoff attempts', async () => {
+    const calls: string[] = []
+    let failOnce = true
+    await resumeScheduledSessions({
+      listIds: async () => ['cron-ok', 'cron-flaky'],
+      resume: async (id) => {
+        calls.push(id)
+        if (id === 'cron-flaky' && failOnce) {
+          failOnce = false
+          throw new Error('transient open error')
+        }
+      },
+      isClosing: () => false,
+      retryDelaysMs: [0, 0],
+      sleep: async () => undefined,
+    })
+
+    expect(calls).toEqual(['cron-ok', 'cron-flaky', 'cron-flaky'])
+  })
 })

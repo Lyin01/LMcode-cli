@@ -6,15 +6,19 @@
  * next terminal commands are shown.
  */
 
-import { execSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
+import { promisify } from "node:util";
 
 import { ChoicePickerComponent, type ChoiceOption } from "../components/dialogs/choice-picker";
+import { formatErrorMessage } from "../utils/event-payload";
 import type { SlashCommandHost } from "./dispatch";
 import { getDaemonInstructions } from "../../cli/cc-connect-daemon";
 import { resolveLmOnPath } from "../../cli/lm-path";
+
+const execFileAsync = promisify(execFile);
 
 // ─── Platform definitions ──────────────────────────────────────────────────
 
@@ -40,9 +44,14 @@ const CONFIG_PATH = join(homedir(), ".cc-connect", "config.toml");
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
 
-function checkCcConnect(): { installed: boolean; version?: string } {
+async function checkCcConnect(): Promise<{ installed: boolean; version?: string }> {
   try {
-    const out = execSync("cc-connect --version 2>&1", { encoding: "utf-8", timeout: 5000 });
+    const { stdout, stderr } = await execFileAsync("cc-connect", ["--version"], {
+      encoding: "utf-8",
+      timeout: 5000,
+      shell: process.platform === "win32",
+    });
+    const out = `${stdout ?? ""}\n${stderr ?? ""}`;
     const match = out.match(/v(\d+\.\d+\.\d+)/);
     return { installed: true, version: match?.[1] ?? "" };
   } catch {
@@ -81,13 +90,13 @@ function readConfiguredType(): string | undefined {
   }
 }
 
-function escapeSingleQuotes(str: string): string {
-  return str.replace(/'/g, "\\'");
+function serializeTomlString(str: string): string {
+  return JSON.stringify(str);
 }
 
 function generateConfig(platform: PlatformDef): void {
   const dir = dirname(CONFIG_PATH);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
 
   const platformBlock = `\n[[projects.platforms]]\ntype = "${platform.type}"\n`;
 
@@ -98,7 +107,7 @@ function generateConfig(platform: PlatformDef): void {
       // Same platform already configured — nothing to do.
       return;
     }
-    writeFileSync(CONFIG_PATH, existing + platformBlock, "utf-8");
+    writeFileSync(CONFIG_PATH, existing + platformBlock, { encoding: "utf-8", mode: 0o600 });
     return;
   }
 
@@ -114,8 +123,8 @@ function generateConfig(platform: PlatformDef): void {
     'type = "claudecode"',
     '',
     '[projects.agent.options]',
-    `cli_path = '${escapeSingleQuotes(detectLmcodePath())}'`,
-    `work_dir = '${escapeSingleQuotes(process.cwd())}'`,
+    `cli_path = ${serializeTomlString(detectLmcodePath())}`,
+    `work_dir = ${serializeTomlString(process.cwd())}`,
     'mode = "default"',
     '',
     '[[projects.platforms]]',
@@ -123,7 +132,7 @@ function generateConfig(platform: PlatformDef): void {
     '',
   ].join("\n");
 
-  writeFileSync(CONFIG_PATH, content, "utf-8");
+  writeFileSync(CONFIG_PATH, content, { encoding: "utf-8", mode: 0o600 });
 }
 
 // ─── Notice builders ────────────────────────────────────────────────────────
@@ -223,7 +232,7 @@ function buildNoticeText(
 // ─── Handler ───────────────────────────────────────────────────────────────
 
 export async function handleChannelCommand(host: SlashCommandHost, _args: string): Promise<void> {
-  const cc = checkCcConnect();
+  const cc = await checkCcConnect();
   if (!cc.installed) {
     host.showNotice(
       "cc-connect 未安装",
@@ -263,8 +272,12 @@ export async function handleChannelCommand(host: SlashCommandHost, _args: string
         return;
       }
 
-      generateConfig(platform);
-      host.showNotice(`✔ ${platform.name} 通道配置完成`, buildNoticeText(platform, false));
+      try {
+        generateConfig(platform);
+        host.showNotice(`✔ ${platform.name} 通道配置完成`, buildNoticeText(platform, false));
+      } catch (error) {
+        host.showError(`写入 cc-connect 配置失败：${formatErrorMessage(error)}`);
+      }
     },
     onCancel: () => {
       host.restoreEditor();

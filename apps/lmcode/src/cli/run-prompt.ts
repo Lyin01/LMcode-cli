@@ -12,6 +12,7 @@ import {
 
 import type { CLIOptions, PromptOutputFormat } from './options';
 import { createLmcodeHostIdentity } from './version';
+import { sanitizeTerminalText } from '#/tui/utils/render-text';
 
 interface PromptOutput {
   readonly columns?: number | undefined;
@@ -58,21 +59,27 @@ export async function runPrompt(
     platform: `${process.platform}/${process.arch}`,
     workDir,
   });
+  let activeSession: Session | undefined;
   let restorePromptSessionPermission = async (): Promise<void> => {};
   let removeTerminationCleanup: (() => void) | undefined;
   let cleanupPromise: Promise<void> | undefined;
-  const cleanupPromptRun = async (): Promise<void> => {
+  const cleanupPromptRun = async (fromSignal = false): Promise<void> => {
     cleanupPromise ??= (async () => {
       removeTerminationCleanup?.();
       try {
+        if (fromSignal && typeof activeSession?.cancel === 'function') {
+          await activeSession.cancel().catch(() => {});
+        }
         await restorePromptSessionPermission();
       } finally {
-        await harness.close();
+        await (fromSignal ? harness.close({ extractMemories: false }) : harness.close());
       }
     })();
     await cleanupPromise;
   };
-  removeTerminationCleanup = installPromptTerminationCleanup(promptProcess, cleanupPromptRun);
+  removeTerminationCleanup = installPromptTerminationCleanup(promptProcess, () =>
+    cleanupPromptRun(true),
+  );
 
   try {
     await harness.ensureConfigFile();
@@ -87,6 +94,7 @@ export async function runPrompt(
         restorePromptSessionPermission = restorePermission;
       },
     );
+    activeSession = session;
     restorePromptSessionPermission = restorePermission;
 
     const outputFormat = opts.outputFormat ?? 'text';
@@ -282,7 +290,10 @@ function runPromptTurn(
     resolve();
   };
 
-  const NON_FATAL_BACKGROUND_ERROR_CODES = new Set<string>(['mcp.startup_failed']);
+  const NON_FATAL_BACKGROUND_ERROR_CODES = new Set<string>([
+    'mcp.startup_failed',
+    'compaction.failed',
+  ]);
 
   unsubscribe = session.onEvent((event) => {
     if (event.type === 'error') {
@@ -339,10 +350,13 @@ function runPromptTurn(
         outputWriter.writeToolResult(event.toolCallId, event.output);
         return;
       case 'tool.progress':
-        if (event.update.text !== undefined && event.update.text.length > 0) {
-          stderr.write(
-            event.update.text.endsWith('\n') ? event.update.text : `${event.update.text}\n`,
-          );
+        if (
+          outputFormat !== 'stream-json' &&
+          event.update.text !== undefined &&
+          event.update.text.length > 0
+        ) {
+          const safeProgress = sanitizeTerminalText(event.update.text);
+          stderr.write(safeProgress.endsWith('\n') ? safeProgress : `${safeProgress}\n`);
         }
         return;
       case 'turn.ended':

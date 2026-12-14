@@ -9,7 +9,7 @@ import { blockExcerpt, splitMarkdownBlocks } from '@/lib/markdown-blocks'
 import { formatArtifactComments } from '@/lib/artifact-comments'
 import { formatSessionActivity } from '@/lib/session-list'
 import { markdownUrlTransform } from '@/lib/open-target'
-import { MarkdownLink } from './MessageItem'
+import { MarkdownImage, MarkdownLink } from './MessageItem'
 import {
   activeCommentCount,
   useArtifactsStore,
@@ -23,6 +23,7 @@ const REMARK_PLUGINS = [remarkGfm]
 const REHYPE_PLUGINS = [rehypeHighlight]
 const ARTIFACT_MARKDOWN_COMPONENTS: Components = {
   a: MarkdownLink,
+  img: MarkdownImage,
 }
 
 const ArtifactMarkdownBlock = memo(function ArtifactMarkdownBlock({ block }: { block: string }) {

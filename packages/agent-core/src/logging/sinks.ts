@@ -1,5 +1,5 @@
 import { mkdir, open, rename, stat, unlink } from 'node:fs/promises';
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { closeSync, constants as fsConstants, mkdirSync, openSync, writeSync } from 'node:fs';
 import { dirname } from 'pathe';
 
 import { syncDir } from '#/utils/fs';
@@ -39,6 +39,7 @@ export class RotatingFileSink implements Sink {
   private lastStderrNotice = 0;
   private currentBytes = -1;
   private directorySynced = false;
+  private drainScheduled = false;
 
   constructor(private readonly options: RotatingFileSinkOptions) {}
 
@@ -72,15 +73,24 @@ export class RotatingFileSink implements Sink {
       mkdirSync(dirname(this.options.path), { recursive: true });
       const body = this.pending.join('') + this.takeDroppedNotice();
       this.pending = [];
-      appendFileSync(this.options.path, body);
+      const noFollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+      const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | noFollow;
+      const fd = openSync(this.options.path, flags, 0o600);
+      try {
+        writeSync(fd, body, null, 'utf-8');
+      } finally {
+        closeSync(fd);
+      }
     } catch (error) {
       this.noteFailure(error);
     }
   }
 
   private scheduleDrain(): void {
-    if (this.closed) return;
+    if (this.closed || this.drainScheduled) return;
+    this.drainScheduled = true;
     queueMicrotask(() => {
+      this.drainScheduled = false;
       if (this.closed || this.pending.length === 0) return;
       this.queue.run(() => this.drain()).catch(() => {});
     });
@@ -91,12 +101,13 @@ export class RotatingFileSink implements Sink {
     const droppedLine = this.takeDroppedNotice();
     const lines = droppedLine === '' ? [...this.pending] : [...this.pending, droppedLine];
     this.pending = [];
+    let committedLines = 0;
     try {
       await mkdir(dirname(this.options.path), { recursive: true });
       if (this.currentBytes < 0) {
         this.currentBytes = await this.statSize(this.options.path);
       }
-      await this.appendLines(lines);
+      committedLines = await this.appendLines(lines);
 
       if (!this.directorySynced) {
         await syncDir(dirname(this.options.path));
@@ -107,7 +118,10 @@ export class RotatingFileSink implements Sink {
       return true;
     } catch (error) {
       this.noteFailure(error);
-      this.restorePending(lines);
+      const remaining = lines.slice(committedLines);
+      if (remaining.length > 0) {
+        this.restorePending(remaining);
+      }
       return false;
     }
   }
@@ -123,9 +137,11 @@ export class RotatingFileSink implements Sink {
     this.pending = restored.slice(overflow);
   }
 
-  private async appendLines(lines: readonly string[]): Promise<void> {
+  private async appendLines(lines: readonly string[]): Promise<number> {
     let chunk = '';
     let chunkBytes = 0;
+    let chunkLineCount = 0;
+    let committed = 0;
     for (const line of lines) {
       const lineBytes = Buffer.byteLength(line, 'utf-8');
       if (
@@ -134,8 +150,13 @@ export class RotatingFileSink implements Sink {
           this.currentBytes + chunkBytes + lineBytes > this.options.maxBytes)
       ) {
         await this.appendChunk(chunk);
+        committed += chunkLineCount;
         chunk = '';
         chunkBytes = 0;
+        chunkLineCount = 0;
+        if (this.currentBytes >= this.options.maxBytes) {
+          await this.tryRotate();
+        }
       }
 
       if (
@@ -143,19 +164,27 @@ export class RotatingFileSink implements Sink {
         this.currentBytes > 0 &&
         this.currentBytes + lineBytes > this.options.maxBytes
       ) {
-        await this.rotate();
+        await this.tryRotate();
       }
 
       chunk += line;
       chunkBytes += lineBytes;
+      chunkLineCount += 1;
     }
     if (chunkBytes > 0) {
       await this.appendChunk(chunk);
+      committed += chunkLineCount;
+      if (this.currentBytes >= this.options.maxBytes) {
+        await this.tryRotate();
+      }
     }
+    return committed;
   }
 
   private async appendChunk(chunk: string): Promise<void> {
-    const fh = await open(this.options.path, 'a');
+    const noFollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | noFollow;
+    const fh = await open(this.options.path, flags, 0o600);
     try {
       await fh.appendFile(chunk, 'utf-8');
       await fh.sync();
@@ -163,8 +192,15 @@ export class RotatingFileSink implements Sink {
       await fh.close();
     }
     this.currentBytes += Buffer.byteLength(chunk, 'utf-8');
-    if (this.currentBytes >= this.options.maxBytes) {
+  }
+
+  private async tryRotate(): Promise<void> {
+    try {
       await this.rotate();
+    } catch (error) {
+      // Never re-queue already-written lines on a transient rotation lock
+      // (e.g. Windows EPERM/EBUSY when another process reads lmcode.log.1).
+      this.noteFailure(error);
     }
   }
 

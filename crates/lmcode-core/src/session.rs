@@ -212,13 +212,6 @@ impl Session {
             }
         }
 
-        let state_json = serde_json::to_string_pretty(&self.state).map_err(|error| {
-            CoreError::Session(format!("failed to serialize session state: {error}"))
-        })?;
-        std::fs::write(self.dir.join(STATE_FILE), format!("{state_json}\n")).map_err(|error| {
-            CoreError::Session(format!("failed to write session state: {error}"))
-        })?;
-
         let mut buffer = String::new();
         for message in messages {
             let line = serde_json::to_string(message).map_err(|error| {
@@ -227,9 +220,20 @@ impl Session {
             buffer.push_str(&line);
             buffer.push('\n');
         }
-        std::fs::write(self.dir.join(MESSAGES_FILE), buffer).map_err(|error| {
+        // Write messages before state so `state.json` never points to truncated
+        // or unsaved history after a crash.
+        write_atomic(&self.dir.join(MESSAGES_FILE), buffer.as_bytes()).map_err(|error| {
             CoreError::Session(format!("failed to write session messages: {error}"))
         })?;
+
+        let state_json = serde_json::to_string_pretty(&self.state).map_err(|error| {
+            CoreError::Session(format!("failed to serialize session state: {error}"))
+        })?;
+        write_atomic(
+            &self.dir.join(STATE_FILE),
+            format!("{state_json}\n").as_bytes(),
+        )
+        .map_err(|error| CoreError::Session(format!("failed to write session state: {error}")))?;
         Ok(())
     }
 }
@@ -324,6 +328,13 @@ impl SessionStore {
         let state: SessionState = serde_json::from_str(&state_text).map_err(|error| {
             CoreError::Session(format!("session `{id}` state is invalid: {error}"))
         })?;
+        validate_session_id(&state.id)?;
+        if state.id != id {
+            return Err(CoreError::Session(format!(
+                "session `{id}` state id mismatch (found `{}`)",
+                state.id
+            )));
+        }
         let messages = read_messages(&dir)?;
         Ok(Session {
             state,
@@ -434,15 +445,25 @@ impl SessionStore {
         validate_session_id(target_id)?;
         let source = self.load(source_work_dir, source_id)?;
         let dir = self.bucket_dir(target_work_dir).join(target_id);
-        if dir.exists() {
-            return Err(CoreError::Session(format!(
-                "Session \"{target_id}\" already exists"
-            )));
-        }
         if let Some(parent) = dir.parent() {
             std::fs::create_dir_all(parent).map_err(|error| {
                 CoreError::Session(format!("failed to create session bucket: {error}"))
             })?;
+        }
+        // Atomically reserve the target directory so concurrent forks on the
+        // same `target_id` cannot clobber each other (no exists() TOCTOU race).
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(CoreError::Session(format!(
+                    "Session \"{target_id}\" already exists"
+                )));
+            }
+            Err(error) => {
+                return Err(CoreError::Session(format!(
+                    "failed to create session directory `{target_id}`: {error}"
+                )));
+            }
         }
         if let Err(error) = copy_dir(&source.dir, &dir) {
             let _ = std::fs::remove_dir_all(&dir);
@@ -479,14 +500,51 @@ impl SessionStore {
     }
 }
 
+fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let tmp = parent.join(format!(
+        ".{name}.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let res = file.write_all(content).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
         let target = dst.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
+        if file_type.is_dir() {
             copy_dir(&entry.path(), &target)?;
-        } else {
+        } else if file_type.is_file() {
             std::fs::copy(entry.path(), target)?;
         }
     }
@@ -500,9 +558,14 @@ fn read_states(bucket: &Path) -> Vec<SessionState> {
     };
     let mut states = Vec::new();
     for entry in entries.flatten() {
+        let Some(dir_name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
         let state_path = entry.path().join(STATE_FILE);
         if let Ok(text) = std::fs::read_to_string(&state_path)
             && let Ok(state) = serde_json::from_str::<SessionState>(&text)
+            && validate_session_id(&state.id).is_ok()
+            && state.id == dir_name
         {
             states.push(state);
         }
@@ -790,5 +853,20 @@ mod tests {
                 "fork target `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn rejects_mismatched_state_id_on_load_and_list() {
+        let root = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::with_root(root.path());
+        let session = store.create(work_dir.path(), "m").unwrap();
+        let state_path = session.dir.join(STATE_FILE);
+        let mut tampered = session.state.clone();
+        tampered.id = "different-id".to_string();
+        std::fs::write(&state_path, serde_json::to_string(&tampered).unwrap()).unwrap();
+
+        assert!(store.load(work_dir.path(), &session.state.id).is_err());
+        assert!(store.list(work_dir.path()).unwrap().is_empty());
     }
 }

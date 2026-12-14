@@ -43,10 +43,12 @@ import {
 
 export const GENERATE_REQUEST_LOG_CONTEXT = '__lmcode_RequestLogContext';
 export const GENERATE_MODEL_ALIAS = '__lmcode_ModelAlias';
+export const GENERATE_TRACK_MEDIA_WATERMARK = '__lmcode_TrackMediaWatermark';
 
 export type GenerateOptionsWithRequestLog = GenerateOptions & {
   readonly [GENERATE_REQUEST_LOG_CONTEXT]?: LLMRequestLogContext;
   readonly [GENERATE_MODEL_ALIAS]?: string;
+  readonly [GENERATE_TRACK_MEDIA_WATERMARK]?: boolean;
 };
 
 export type GenerateFn = typeof liumirGenerate;
@@ -208,6 +210,7 @@ function generateOptions(
     firstChunkTimeoutMs: hooks.firstChunkTimeoutMs,
     streamIdleTimeoutMs: hooks.streamIdleTimeoutMs,
     [GENERATE_REQUEST_LOG_CONTEXT]: params.requestLogContext,
+    [GENERATE_TRACK_MEDIA_WATERMARK]: true,
   };
 }
 

@@ -120,13 +120,15 @@ fn render_entry(entry: &TranscriptEntry, width: usize) -> Vec<Line<'static>> {
             arguments,
             result,
         } => {
-            let budget = width.saturating_sub(name.chars().count() + 6).max(8);
-            let clean_args = crate::markdown::sanitize_terminal_text(arguments).replace('\n', " ");
+            let clean_name = sanitize_single_line(name);
+            let name_width = display_width(&clean_name);
+            let budget = width.saturating_sub(name_width + 6).max(8);
+            let clean_args = sanitize_single_line(arguments);
             let args = truncate_chars(&clean_args, budget);
             lines.push(Line::from(vec![
                 Span::styled("  ⚙ ", Style::default().fg(Color::Yellow)),
                 Span::styled(
-                    name.clone(),
+                    clean_name.clone(),
                     Style::default()
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
@@ -140,7 +142,7 @@ fn render_entry(entry: &TranscriptEntry, width: usize) -> Vec<Line<'static>> {
                     ("✗", Color::Red)
                 };
                 lines.push(Line::from(Span::styled(
-                    format!("    {mark} {name}"),
+                    format!("    {mark} {clean_name}"),
                     Style::default().fg(color),
                 )));
                 lines.extend(crate::diff::render_tool_result(&result.text, width));
@@ -213,7 +215,7 @@ pub fn visible_input_slice(
     let viewport = viewport_width.max(1);
     let chars: Vec<(char, usize)> = text
         .chars()
-        .map(|ch| (ch, UnicodeWidthChar::width(ch).unwrap_or(1).max(1)))
+        .map(|ch| (ch, UnicodeWidthChar::width(ch).unwrap_or(0)))
         .collect();
     let cursor = cursor_chars.min(chars.len());
     let cursor_col: usize = chars[..cursor].iter().map(|(_, w)| *w).sum();
@@ -223,20 +225,32 @@ pub fn visible_input_slice(
     let mut visible = String::new();
     let mut col = 0usize;
     let mut visible_width = 0usize;
+    let mut first_shown_col: Option<usize> = None;
     for (ch, w) in chars {
         let next_col = col + w;
-        if next_col <= scroll_cols {
+        // Skip characters that begin before `scroll_cols` so double-width CJK
+        // characters are never half-clipped (which would shift the cursor left).
+        if col < scroll_cols {
+            col = next_col;
+            continue;
+        }
+        if first_shown_col.is_none() && w == 0 {
+            // Do not orphan a combining mark whose base character was scrolled off.
             col = next_col;
             continue;
         }
         if visible_width + w > viewport {
             break;
         }
+        if first_shown_col.is_none() {
+            first_shown_col = Some(col);
+        }
         visible.push(ch);
         visible_width += w;
         col = next_col;
     }
-    let rel_cursor = cursor_col.saturating_sub(scroll_cols).min(max_cursor_col);
+    let anchor = first_shown_col.unwrap_or(cursor_col);
+    let rel_cursor = cursor_col.saturating_sub(anchor).min(max_cursor_col);
     (visible, rel_cursor as u16)
 }
 
@@ -295,9 +309,10 @@ fn render_mention(frame: &mut Frame, app: &App, input_area: Rect) {
         } else {
             Style::default()
         };
+        let clean_candidate = sanitize_single_line(candidate);
         lines.push(Line::from(vec![
             Span::styled(marker, Style::default().fg(Color::Cyan)),
-            Span::styled(truncate_chars(candidate, width as usize - 4), style),
+            Span::styled(truncate_chars(&clean_candidate, width as usize - 4), style),
         ]));
     }
     let block = Block::bordered().title(" @files ");
@@ -328,10 +343,11 @@ fn render_mcp_panel(frame: &mut Frame, app: &App, area: Rect) {
                 } else {
                     Style::default().fg(Color::Cyan)
                 };
+                let clean_name = sanitize_single_line(&server.name);
                 lines.push(Line::from(vec![
                     Span::styled(pointer, Style::default().fg(Color::Cyan)),
                     Span::styled(format!("{marker} "), Style::default().fg(color)),
-                    Span::styled(server.name.clone(), name_style),
+                    Span::styled(clean_name, name_style),
                     Span::styled(
                         format!(" · {} tool(s)", server.tools.len()),
                         Style::default().fg(Color::DarkGray),
@@ -345,13 +361,13 @@ fn render_mcp_panel(frame: &mut Frame, app: &App, area: Rect) {
                 }
                 if let Some(error) = &server.error {
                     lines.push(Line::from(Span::styled(
-                        format!("    {error}"),
+                        format!("    {}", sanitize_single_line(error)),
                         Style::default().fg(Color::Red),
                     )));
                 }
                 for tool in &server.tools {
                     lines.push(Line::from(Span::styled(
-                        format!("    {tool}"),
+                        format!("    {}", sanitize_single_line(tool)),
                         Style::default().fg(Color::DarkGray),
                     )));
                 }
@@ -422,29 +438,46 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_approval(frame: &mut Frame, approval: &PendingApproval, area: Rect) {
-    let popup = centered_rect(64, 8, area);
+    let popup_width = ((u32::from(area.width) * 76) / 100)
+        .min(u32::from(area.width))
+        .max(20.min(u32::from(area.width))) as u16;
+    let inner_width = popup_width.saturating_sub(2).max(1) as usize;
+    let clean_name = sanitize_single_line(&approval.name);
+    let wrapped_args = wrap_text(&approval.arguments, inner_width);
+    const MAX_ARG_LINES: usize = 6;
+    let mut arg_lines: Vec<Line<'static>> = wrapped_args
+        .iter()
+        .take(MAX_ARG_LINES)
+        .cloned()
+        .map(Line::from)
+        .collect();
+    if wrapped_args.len() > MAX_ARG_LINES {
+        arg_lines.push(Line::from(Span::styled(
+            format!("… ({} more line(s))", wrapped_args.len() - MAX_ARG_LINES),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    let desired_height = (arg_lines.len() as u16 + 6).min(area.height.saturating_sub(2).max(5));
+    let popup = centered_rect(76, desired_height, area);
     frame.render_widget(Clear, popup);
-    let arguments = truncate_chars(
-        &approval.arguments,
-        (popup.width as usize).saturating_sub(4),
-    );
-    let lines = vec![
+
+    let mut lines = vec![
         Line::from(Span::styled(
-            approval.name.clone(),
+            clean_name,
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
-        Line::from(arguments),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("[y]", Style::default().fg(Color::Green)),
-            Span::raw(" approve   "),
-            Span::styled("[n]", Style::default().fg(Color::Red)),
-            Span::raw(" deny"),
-        ]),
     ];
+    lines.extend(arg_lines);
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("[y]", Style::default().fg(Color::Green)),
+        Span::raw(" approve   "),
+        Span::styled("[n]", Style::default().fg(Color::Red)),
+        Span::raw(" deny"),
+    ]));
     let paragraph = Paragraph::new(lines)
         .block(Block::bordered().title(" tool approval "))
         .wrap(Wrap { trim: false });
@@ -452,7 +485,9 @@ fn render_approval(frame: &mut Frame, approval: &PendingApproval, area: Rect) {
 }
 
 fn render_picker(frame: &mut Frame, picker: &crate::picker::Picker, area: Rect) {
-    let popup = centered_rect(70, 60, area);
+    let height =
+        ((u32::from(area.height) * 60) / 100).clamp(5, u32::from(area.height.max(5))) as u16;
+    let popup = centered_rect(70, height, area);
     frame.render_widget(Clear, popup);
     let (start, count) = picker.window(popup.height.saturating_sub(2) as usize);
     let mut lines: Vec<Line> = Vec::new();
@@ -466,25 +501,42 @@ fn render_picker(frame: &mut Frame, picker: &crate::picker::Picker, area: Rect) 
         } else {
             Style::default()
         };
+        let clean_label = sanitize_single_line(&item.label);
+        let clean_detail = sanitize_single_line(&item.detail);
         lines.push(Line::from(vec![
             Span::styled(marker, Style::default().fg(Color::Cyan)),
-            Span::styled(item.label.clone(), label_style),
+            Span::styled(clean_label, label_style),
             Span::styled(
-                format!("  {}", item.detail),
+                format!("  {clean_detail}"),
                 Style::default().fg(Color::DarkGray),
             ),
         ]));
     }
-    let title = format!(" {} (↑/↓ · Enter · Esc) ", picker.title);
+    let title = format!(
+        " {} (↑/↓ · Enter · Esc) ",
+        sanitize_single_line(&picker.title)
+    );
     let paragraph = Paragraph::new(lines).block(Block::bordered().title(title));
     frame.render_widget(paragraph, popup);
 }
 
 fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
-    let width = (area.width * percent_x / 100).min(area.width);
+    let width =
+        ((u32::from(area.width) * u32::from(percent_x)) / 100).min(u32::from(area.width)) as u16;
+    let height = height.min(area.height);
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
-    Rect::new(x, y, width, height.min(area.height))
+    Rect::new(x, y, width, height)
+}
+
+fn sanitize_single_line(text: &str) -> String {
+    crate::markdown::sanitize_terminal_text(text).replace('\n', " ")
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars()
+        .map(|ch| UnicodeWidthChar::width(ch).unwrap_or(0))
+        .sum()
 }
 
 /// Wrap text to `width` display columns, preserving explicit newlines and
@@ -501,7 +553,7 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
         let mut current = String::new();
         let mut current_width = 0usize;
         for character in raw_line.chars() {
-            let char_width = UnicodeWidthChar::width(character).unwrap_or(1).max(1);
+            let char_width = UnicodeWidthChar::width(character).unwrap_or(0);
             if current_width + char_width > width && !current.is_empty() {
                 result.push(std::mem::take(&mut current));
                 current_width = 0;
@@ -514,11 +566,24 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     result
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
+fn truncate_chars(text: &str, max_cols: usize) -> String {
+    if display_width(text) <= max_cols {
         return text.to_string();
     }
-    let mut truncated: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    if max_cols == 0 {
+        return String::new();
+    }
+    let limit = max_cols.saturating_sub(1);
+    let mut truncated = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > limit {
+            break;
+        }
+        truncated.push(ch);
+        used += w;
+    }
     truncated.push('…');
     truncated
 }
@@ -568,5 +633,26 @@ mod tests {
     fn truncation_marks_elision() {
         assert_eq!(truncate_chars("abcdef", 4), "abc…");
         assert_eq!(truncate_chars("abc", 4), "abc");
+        // Display-width aware truncation for CJK double-width glyphs.
+        assert_eq!(truncate_chars("你好世界", 5), "你好…");
+    }
+
+    #[test]
+    fn visible_input_aligns_cjk_cursor_without_half_clipping() {
+        let (slice, cursor_x) = visible_input_slice("你好", 2, 4);
+        assert_eq!(slice, "好");
+        assert_eq!(cursor_x, 2);
+
+        let (slice, cursor_x) = visible_input_slice("a你好世界", 3, 5);
+        assert_eq!(slice, "你好");
+        assert_eq!(cursor_x, 4);
+    }
+
+    #[test]
+    fn centered_rect_does_not_overflow_on_wide_terminals() {
+        let wide = Rect::new(0, 0, 1200, 40);
+        let popup = centered_rect(76, 10, wide);
+        assert_eq!(popup.width, 912);
+        assert_eq!(popup.height, 10);
     }
 }

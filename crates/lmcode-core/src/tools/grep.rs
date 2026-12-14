@@ -19,6 +19,8 @@ use super::resolve_path;
 const DEFAULT_HEAD_LIMIT: u64 = 250;
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LINE_CHARS: usize = 500;
+const MAX_CONTEXT_LINES: usize = 100;
+const MAX_COLLECTED_ENTRIES: usize = 10_000;
 
 pub struct GrepTool;
 
@@ -142,7 +144,7 @@ impl Tool for GrepTool {
             .to_string();
         let root = match arguments["path"].as_str() {
             Some(path) => {
-                if let Some(message) = crate::permission::sensitive_file_block(path) {
+                if let Some(message) = crate::permission::sensitive_file_block_in(path, cwd) {
                     return Err(message);
                 }
                 resolve_path(path, cwd)
@@ -157,13 +159,13 @@ impl Tool for GrepTool {
         )?;
         let case_insensitive = arguments["-i"].as_bool().unwrap_or(false);
         let line_numbers = arguments["-n"].as_bool().unwrap_or(true);
-        let context = arguments["-C"].as_u64().unwrap_or(0) as usize;
+        let context = (arguments["-C"].as_u64().unwrap_or(0) as usize).min(MAX_CONTEXT_LINES);
         let (before, after) = if context > 0 {
             (context, context)
         } else {
             (
-                arguments["-B"].as_u64().unwrap_or(0) as usize,
-                arguments["-A"].as_u64().unwrap_or(0) as usize,
+                (arguments["-B"].as_u64().unwrap_or(0) as usize).min(MAX_CONTEXT_LINES),
+                (arguments["-A"].as_u64().unwrap_or(0) as usize).min(MAX_CONTEXT_LINES),
             )
         };
         let head_limit = arguments["head_limit"]
@@ -219,9 +221,14 @@ fn run_search(options: SearchOptions) -> Result<String, String> {
 
     // (sort key, rendered output line); sorted for stable, testable output.
     let mut collected: Vec<((String, usize), String)> = Vec::new();
+    let mut hit_collection_cap = false;
 
     let walker = build_walker(&options.root);
     for entry in walker {
+        if collected.len() >= MAX_COLLECTED_ENTRIES {
+            hit_collection_cap = true;
+            break;
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(_) => continue,
@@ -240,16 +247,9 @@ fn run_search(options: SearchOptions) -> Result<String, String> {
         {
             continue;
         }
-        if entry
-            .metadata()
-            .map(|metadata| metadata.len() > MAX_FILE_BYTES)
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let content = match std::fs::read_to_string(path) {
-            Ok(content) => content,
-            Err(_) => continue,
+        let content = match read_searchable_text(path) {
+            Some(content) => content,
+            None => continue,
         };
         if content.contains('\0') {
             continue; // skip binary files
@@ -270,6 +270,10 @@ fn run_search(options: SearchOptions) -> Result<String, String> {
             OutputMode::Content => {
                 collect_content_lines(&regex, &content, &relative, &options, &mut collected);
             }
+        }
+        if collected.len() >= MAX_COLLECTED_ENTRIES {
+            hit_collection_cap = true;
+            break;
         }
     }
 
@@ -294,14 +298,35 @@ fn run_search(options: SearchOptions) -> Result<String, String> {
     }
 
     let mut result = page.join("\n");
-    if options.head_limit > 0 && total > options.offset + options.head_limit {
-        let next_offset = options.offset + options.head_limit;
+    let page_end = options.offset.saturating_add(options.head_limit);
+    if options.head_limit > 0 && total > page_end {
         result.push_str(&format!(
-            "\n\nResults truncated to {} lines (total: {}). Use offset={next_offset} to see more.",
+            "\n\nResults truncated to {} lines (total: {}). Use offset={page_end} to see more.",
             options.head_limit, total
+        ));
+    } else if hit_collection_cap {
+        result.push_str(&format!(
+            "\n\nSearch stopped at {MAX_COLLECTED_ENTRIES} collected entries; narrow `path` or `glob` to refine results."
         ));
     }
     Ok(result)
+}
+
+fn read_searchable_text(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 fn collect_content_lines(
@@ -326,15 +351,23 @@ fn collect_content_lines(
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for &index in &match_indices {
         let start = index.saturating_sub(options.before);
-        let end = (index + options.after).min(lines.len() - 1);
+        let end = index.saturating_add(options.after).min(lines.len() - 1);
         match ranges.last_mut() {
-            Some(last) if start <= last.1 + 1 => last.1 = last.1.max(end),
+            Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
             _ => ranges.push((start, end)),
         }
     }
 
     for (start, end) in ranges {
-        for (index, line) in lines.iter().enumerate().take(end + 1).skip(start) {
+        for (index, line) in lines
+            .iter()
+            .enumerate()
+            .take(end.saturating_add(1))
+            .skip(start)
+        {
+            if collected.len() >= MAX_COLLECTED_ENTRIES {
+                return;
+            }
             let line: String = line.chars().take(MAX_LINE_CHARS).collect();
             let rendered = if options.line_numbers {
                 format!("{relative}:{}:{line}", index + 1)
@@ -365,7 +398,8 @@ fn build_walker(root: &Path) -> ignore::Walk {
                 )
             } else {
                 !crate::permission::is_sensitive_path(&name)
-                    && !crate::permission::is_sensitive_file(&entry.path().to_string_lossy())
+                    && crate::permission::sensitive_file_block(&entry.path().to_string_lossy())
+                        .is_none()
             }
         });
     builder.build()

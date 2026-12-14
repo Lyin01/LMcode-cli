@@ -155,8 +155,12 @@ export class InputController {
       return;
     }
     if (this.host.state.appState.streamingPhase === 'idle') {
-      for (const part of input) {
-        this.sendMessageInternal(session, part);
+      const combined = input
+        .map((part) => part.trim())
+        .filter((part) => part.length > 0)
+        .join('\n\n');
+      if (combined.length > 0) {
+        this.sendMessageInternal(session, combined);
       }
       return;
     }

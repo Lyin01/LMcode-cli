@@ -154,6 +154,12 @@ impl LspClient {
         } else {
             *version += 1;
             let next = *version;
+            // Clear stale cached diagnostics before sending `didChange` so the
+            // next `diagnostics()` call waits for fresh post-edit results.
+            self.diagnostics
+                .lock()
+                .await
+                .remove(&canonical_uri_key(&uri));
             self.notify(
                 "textDocument/didChange",
                 json!({

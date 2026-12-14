@@ -110,6 +110,8 @@ mod tests {
         StreamedMessagePart::Content(ContentPart::Think {
             think: value.to_string(),
             encrypted: None,
+            redacted: false,
+            provider: None,
         })
     }
 
@@ -140,6 +142,8 @@ mod tests {
                 ContentPart::Think {
                     think: "hmm...".to_string(),
                     encrypted: None,
+                    redacted: false,
+                    provider: None,
                 },
                 ContentPart::Text {
                     text: "Hello".to_string(),

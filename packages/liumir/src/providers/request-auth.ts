@@ -20,11 +20,26 @@ export function mergeRequestHeaders(
   requestHeaders: Record<string, string> | undefined,
 ): Record<string, string> | undefined {
   const merged: Record<string, string> = {};
+  const keyByLower = new Map<string, string>();
+  const setHeader = (key: string, value: string): void => {
+    const lower = key.toLowerCase();
+    const existingKey = keyByLower.get(lower);
+    if (existingKey !== undefined && existingKey !== key) {
+      // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
+      delete merged[existingKey];
+    }
+    keyByLower.set(lower, key);
+    merged[key] = value;
+  };
   if (defaultHeaders !== undefined) {
-    Object.assign(merged, defaultHeaders);
+    for (const [key, value] of Object.entries(defaultHeaders)) {
+      setHeader(key, value);
+    }
   }
   if (requestHeaders !== undefined) {
-    Object.assign(merged, requestHeaders);
+    for (const [key, value] of Object.entries(requestHeaders)) {
+      setHeader(key, value);
+    }
   }
   return Object.keys(merged).length > 0 ? merged : undefined;
 }

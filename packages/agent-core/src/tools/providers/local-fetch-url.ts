@@ -131,7 +131,7 @@ function isPrivateIpv6Literal(host: string): boolean {
   return (
     host === '::1' ||
     host === '::' ||
-    host.startsWith('fe80:') ||
+    /^fe[89ab][0-9a-f]:/i.test(host) ||
     host.startsWith('fc') ||
     host.startsWith('fd')
   );
@@ -309,15 +309,7 @@ export class LocalFetchURLProvider implements UrlFetcher {
       }
     }
 
-    const body = await response.text();
-
-    // Servers may omit content-length — measure again defensively.
-    const actualBytes = Buffer.byteLength(body, 'utf8');
-    if (actualBytes > this.maxBytes) {
-      throw new Error(
-        `Response body too large: ${String(actualBytes)} bytes exceeds maxBytes (${String(this.maxBytes)}).`,
-      );
-    }
+    const body = await readResponseTextWithLimit(response, this.maxBytes);
 
     const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
     const mimeType = contentType.split(';')[0]?.trim() ?? '';
@@ -383,4 +375,40 @@ export class LocalFetchURLProvider implements UrlFetcher {
 
     return titleText.length > 0 ? `# ${titleText}\n\n${fallbackText}` : fallbackText;
   }
+}
+
+async function readResponseTextWithLimit(response: Response, maxBytes: number): Promise<string> {
+  if (response.body === null) {
+    const body = await response.text();
+    const actualBytes = Buffer.byteLength(body, 'utf8');
+    if (actualBytes > maxBytes) {
+      throw new Error(
+        `Response body too large: ${String(actualBytes)} bytes exceeds maxBytes (${String(maxBytes)}).`,
+      );
+    }
+    return body;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {
+          /* already closed */
+        });
+        throw new Error(
+          `Response body too large: ${String(totalBytes)} bytes exceeds maxBytes (${String(maxBytes)}).`,
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, totalBytes).toString('utf8');
 }

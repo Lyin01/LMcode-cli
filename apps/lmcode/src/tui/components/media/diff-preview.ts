@@ -11,7 +11,7 @@ import { diffArrays, type ArrayChange } from 'diff';
 import { MAX_DIFF_EDIT_DISTANCE } from '#/tui/constant/rendering';
 import type { ColorPalette } from '#/tui/theme/colors';
 import { aliasHome } from '#/tui/utils/path-display';
-import { replaceTabs } from '#/tui/utils/render-text';
+import { sanitizeTerminalLine, sanitizeTerminalText } from '#/tui/utils/render-text';
 
 export type DiffLineKind = 'context' | 'add' | 'delete';
 
@@ -158,7 +158,7 @@ export function renderDiffLines(
   let header = '';
   if (added > 0) header += s.addBold(`+${String(added)} `);
   if (removed > 0) header += s.delBold(`-${String(removed)} `);
-  header += aliasHome(replaceTabs(path)).replace(/\r?\n/g, ' ');
+  header += sanitizeTerminalLine(aliasHome(path));
   output.push(header);
 
   const shown =
@@ -171,7 +171,7 @@ export function renderDiffLines(
     const color = line.kind === 'add' ? s.add : s.del;
     output.push(
       s.gutter(String(line.lineNum).padStart(4) + ' ') +
-        color(marker + ' ' + replaceTabs(line.code)),
+        color(marker + ' ' + sanitizeTerminalText(line.code)),
     );
   }
 
@@ -252,7 +252,7 @@ function buildClusters(
 
 function formatDiffRow(line: DiffLine, s: DiffStyles): string {
   const gutter = s.gutter(String(line.lineNum).padStart(4) + ' ');
-  const code = replaceTabs(line.code);
+  const code = sanitizeTerminalText(line.code);
   if (line.kind === 'add') return gutter + s.add('+ ' + code);
   if (line.kind === 'delete') return gutter + s.del('- ' + code);
   return gutter + '  ' + code;
@@ -287,7 +287,7 @@ export function renderDiffLinesClustered(
   let header = '';
   if (addedCount > 0) header += s.addBold(`+${String(addedCount)} `);
   if (removedCount > 0) header += s.delBold(`-${String(removedCount)} `);
-  header += aliasHome(replaceTabs(path)).replace(/\r?\n/g, ' ');
+  header += sanitizeTerminalLine(aliasHome(path));
   output.push(header);
 
   if (clusters.length === 0) return output;

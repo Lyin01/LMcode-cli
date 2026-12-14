@@ -223,9 +223,14 @@ pub fn load_config(path: Option<&Path>) -> Result<RawConfig, CoreError> {
         path: path.clone(),
         source,
     })?;
-    parse_config_text(&text).map_err(|error| match error {
+    validate_config_text(&path, &text)
+}
+
+/// Parse and validate raw TOML config text without touching the filesystem.
+pub fn validate_config_text(path: &Path, text: &str) -> Result<RawConfig, CoreError> {
+    parse_config_text(text).map_err(|error| match error {
         ConfigTextError::Toml(source) => CoreError::ConfigParse {
-            path,
+            path: path.to_path_buf(),
             source: Box::new(source),
         },
         ConfigTextError::Invalid(message) => {
@@ -234,9 +239,10 @@ pub fn load_config(path: Option<&Path>) -> Result<RawConfig, CoreError> {
     })
 }
 
-/// Write `config` back to `path`, including settings-panel sections and any
-/// top-level keys this schema does not model.
-pub fn save_config(path: &Path, config: &RawConfig) -> Result<(), CoreError> {
+/// Atomically write raw `text` to `path` with `0o600` permissions on Unix
+/// (avoiding any create-before-chmod window for plaintext API keys).
+pub fn write_secret_file_atomic(path: &Path, text: &str) -> Result<(), CoreError> {
+    use std::io::Write;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -245,11 +251,46 @@ pub fn save_config(path: &Path, config: &RawConfig) -> Result<(), CoreError> {
             source,
         })?;
     }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("toml.{}.{nanos}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(source) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CoreError::ConfigWrite {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    if let Err(source) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CoreError::ConfigWrite {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+/// Write `config` back to `path`, including settings-panel sections and any
+/// top-level keys this schema does not model.
+pub fn save_config(path: &Path, config: &RawConfig) -> Result<(), CoreError> {
     let text = render_config(config).map_err(CoreError::Config)?;
-    std::fs::write(path, text).map_err(|source| CoreError::ConfigWrite {
-        path: path.to_path_buf(),
-        source,
-    })
+    write_secret_file_atomic(path, &text)
 }
 
 #[derive(Debug)]

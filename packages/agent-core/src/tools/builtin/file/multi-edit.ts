@@ -22,6 +22,7 @@ import { toInputJsonSchema } from '../../support/input-schema';
 import { literalRulePattern, matchesPathRuleSubject } from '../../support/rule-match';
 import type { WorkspaceConfig } from '../../support/workspace';
 import { resolveFileMutation } from './file-mutation';
+import { checkEditableRegularFile } from './edit';
 import {
   diagnoseOldStringMismatch,
   findOccurrenceLineNumbers,
@@ -107,6 +108,10 @@ export class MultiEditTool implements BuiltinTool<MultiEditInput> {
 
   private async execution(args: MultiEditInput, safePath: string): Promise<ExecutableToolResult> {
     try {
+      const preflightError = await checkEditableRegularFile(this.jian, safePath, args.path);
+      if (preflightError !== undefined) {
+        return { isError: true, output: preflightError };
+      }
       const raw = await this.jian.readText(safePath);
       const modelView = toModelTextView(raw);
       let content = modelView.text;

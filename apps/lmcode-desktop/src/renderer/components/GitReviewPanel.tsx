@@ -203,6 +203,7 @@ export function GitReviewPanel({
   const [diffError, setDiffError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const refreshSequence = useRef(0)
+  const mutatingRef = useRef(false)
 
   const refresh = useCallback(async () => {
     if (!sessionId) return
@@ -233,6 +234,9 @@ export function GitReviewPanel({
   activeSessionIdRef.current = sessionId
 
   useEffect(() => {
+    mutatingRef.current = false
+    setMutating(false)
+    setDiffLoading(false)
     setSelectedPath(null)
     setScope('unstaged')
     setComments([])
@@ -303,7 +307,8 @@ export function GitReviewPanel({
   }, [refresh])
 
   const updateSelectedStage = useCallback(async (staged: boolean) => {
-    if (!sessionId || !selectedPath) return
+    if (!sessionId || !selectedPath || mutatingRef.current) return
+    mutatingRef.current = true
     setMutating(true)
     setError(null)
     setNotice(null)
@@ -314,12 +319,14 @@ export function GitReviewPanel({
     } catch (reason) {
       if (activeSessionIdRef.current === sessionId) setError(errorMessage(reason))
     } finally {
+      mutatingRef.current = false
       if (activeSessionIdRef.current === sessionId) setMutating(false)
     }
   }, [finishMutation, selectedPath, sessionId])
 
   const updateAllStage = useCallback(async (staged: boolean) => {
-    if (!sessionId) return
+    if (!sessionId || mutatingRef.current) return
+    mutatingRef.current = true
     setMutating(true)
     setError(null)
     setNotice(null)
@@ -330,16 +337,18 @@ export function GitReviewPanel({
     } catch (reason) {
       if (activeSessionIdRef.current === sessionId) setError(errorMessage(reason))
     } finally {
+      mutatingRef.current = false
       if (activeSessionIdRef.current === sessionId) setMutating(false)
     }
   }, [finishMutation, sessionId])
 
   const applyHunkAction = useCallback(async (input: GitHunkActionInput) => {
-    if (!sessionId) return
+    if (!sessionId || mutatingRef.current) return
     if (input.action === 'revert') {
       setPendingDestructive({ kind: 'hunk', input })
       return
     }
+    mutatingRef.current = true
     setMutating(true)
     setError(null)
     setNotice(null)
@@ -350,14 +359,16 @@ export function GitReviewPanel({
     } catch (reason) {
       if (activeSessionIdRef.current === sessionId) setError(errorMessage(reason))
     } finally {
+      mutatingRef.current = false
       if (activeSessionIdRef.current === sessionId) setMutating(false)
     }
   }, [finishMutation, sessionId])
 
   const confirmDestructiveAction = useCallback(async () => {
-    if (!sessionId || !pendingDestructive) return
+    if (!sessionId || !pendingDestructive || mutatingRef.current) return
     const action = pendingDestructive
     setPendingDestructive(null)
+    mutatingRef.current = true
     setMutating(true)
     setError(null)
     setNotice(null)
@@ -387,13 +398,15 @@ export function GitReviewPanel({
     } catch (reason) {
       if (activeSessionIdRef.current === sessionId) setError(errorMessage(reason))
     } finally {
+      mutatingRef.current = false
       if (activeSessionIdRef.current === sessionId) setMutating(false)
     }
   }, [finishMutation, pendingDestructive, sessionId])
 
   const commitStagedChanges = useCallback(async () => {
     const message = commitMessage.trim()
-    if (!sessionId || !message) return
+    if (!sessionId || !message || mutatingRef.current) return
+    mutatingRef.current = true
     setMutating(true)
     setError(null)
     setNotice(null)
@@ -407,6 +420,7 @@ export function GitReviewPanel({
     } catch (reason) {
       if (activeSessionIdRef.current === sessionId) setError(errorMessage(reason))
     } finally {
+      mutatingRef.current = false
       if (activeSessionIdRef.current === sessionId) setMutating(false)
     }
   }, [commitMessage, finishMutation, sessionId])
@@ -775,8 +789,9 @@ export function GitReviewPanel({
                 </button>
                 <button
                   type="button"
+                  disabled={mutating}
                   onClick={() => void confirmDestructiveAction()}
-                  className="rounded-md bg-[var(--lm-error)] px-3 py-1.5 text-[11px] font-medium text-white hover:opacity-90"
+                  className="rounded-md bg-[var(--lm-error)] px-3 py-1.5 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
                 >
                   {pendingCopy.confirmation}
                 </button>

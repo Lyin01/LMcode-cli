@@ -129,11 +129,18 @@ export class GlobTool implements BuiltinTool<GlobInput> {
       display: { kind: 'file_io', operation: 'glob', path: searchRoots[0]! },
       approvalRule: literalRulePattern(this.name, args.pattern),
       matchesRule: (ruleArgs) => matchesGlobRuleSubject(ruleArgs, args.pattern),
-      execute: () => this.execution(args, searchRoots),
+      execute: ({ signal }) => this.execution(args, searchRoots, signal),
     };
   }
 
-  private async execution(args: GlobInput, searchRoots: string[]): Promise<ExecutableToolResult> {
+  private async execution(
+    args: GlobInput,
+    searchRoots: string[],
+    signal?: AbortSignal,
+  ): Promise<ExecutableToolResult> {
+    if (signal?.aborted) {
+      return { isError: true, output: 'Glob aborted' };
+    }
     // Expand `{a,b,c}` brace alternatives so a single call can match multiple
     // extensions/subtrees (e.g. `*.{ts,tsx}`) instead of forcing the model
     // into a separate call per alternative. The safety rails below are then
@@ -232,10 +239,19 @@ export class GlobTool implements BuiltinTool<GlobInput> {
       // includeDirs=false doesn't cut short below MAX_MATCHES.
       const candidateCap = includeDirs ? MAX_MATCHES : MAX_MATCHES * 2;
       outer: for (const root of searchRoots) {
+        if (signal?.aborted) {
+          return { isError: true, output: 'Glob aborted' };
+        }
         for (const pattern of patterns) {
+          if (signal?.aborted) {
+            return { isError: true, output: 'Glob aborted' };
+          }
           for await (const filePath of this.jian.glob(root, pattern, {
             caseSensitive: this.jian.pathClass() !== 'win32',
           })) {
+            if (signal?.aborted) {
+              return { isError: true, output: 'Glob aborted' };
+            }
             yielded++;
             if (yielded >= YIELD_SAFETY_CAP) {
               truncated = 'yield';
@@ -261,6 +277,7 @@ export class GlobTool implements BuiltinTool<GlobInput> {
       let cursor = 0;
       const runStatWorker = async (): Promise<void> => {
         while (cursor < rawCandidates.length) {
+          if (signal?.aborted) return;
           const idx = cursor;
           cursor += 1;
           const filePath = rawCandidates[idx]!;
@@ -279,8 +296,12 @@ export class GlobTool implements BuiltinTool<GlobInput> {
       await Promise.all(
         Array.from({ length: Math.min(STAT_CONCURRENCY, rawCandidates.length) }, runStatWorker),
       );
+      if (signal?.aborted) {
+        return { isError: true, output: 'Glob aborted' };
+      }
 
       for (const item of statResults) {
+        if (item === undefined) continue;
         if (!includeDirs && item.isDir) continue;
         if (entries.length >= MAX_MATCHES) {
           truncated = 'matches';
@@ -394,11 +415,19 @@ function isPureWildcard(pattern: string): boolean {
  * untouched. Returns `[pattern]` when there is nothing to expand. Results are
  * de-duplicated while preserving first-seen order.
  */
+const MAX_BRACE_VISITS = 1_000;
+
 export function expandBraces(pattern: string, maxPatterns?: number): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
+  const visitedStates = new Set<string>();
+  let visits = 0;
   const collect = (current: string): void => {
     if (maxPatterns !== undefined && out.length >= maxPatterns) return;
+    if (visits >= MAX_BRACE_VISITS) return;
+    if (visitedStates.has(current)) return;
+    visitedStates.add(current);
+    visits += 1;
     const group = findFirstBraceGroup(current);
     if (group === undefined) {
       if (!seen.has(current)) {
@@ -409,8 +438,10 @@ export function expandBraces(pattern: string, maxPatterns?: number): string[] {
     }
     const prefix = current.slice(0, group.start);
     const suffix = current.slice(group.end + 1);
-    for (const alt of group.alternatives) {
+    const uniqueAlts = new Set(group.alternatives);
+    for (const alt of uniqueAlts) {
       if (maxPatterns !== undefined && out.length >= maxPatterns) return;
+      if (visits >= MAX_BRACE_VISITS) return;
       collect(prefix + alt + suffix);
     }
   };

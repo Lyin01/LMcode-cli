@@ -27,6 +27,10 @@ import {
 import { materializeModelText, toModelTextView, computeAnchor } from './line-endings';
 import EDIT_DESCRIPTION from './edit.md';
 
+const S_IFMT = 0o170000;
+const S_IFREG = 0o100000;
+const MAX_EDITABLE_FILE_BYTES = 50 * 1024 * 1024;
+
 // `old_string` must be non-empty: the non-replace_all branch walks
 // occurrences with `content.indexOf("", pos)`, which would loop forever
 // on an empty search string.
@@ -103,6 +107,10 @@ export class EditTool implements BuiltinTool<EditInput> {
     }
 
     try {
+      const preflightError = await checkEditableRegularFile(this.jian, safePath, args.path);
+      if (preflightError !== undefined) {
+        return { isError: true, output: preflightError };
+      }
       const raw = await this.jian.readText(safePath);
       const modelView = toModelTextView(raw);
       const content = modelView.text;
@@ -178,4 +186,27 @@ export class EditTool implements BuiltinTool<EditInput> {
       };
     }
   }
+}
+
+export async function checkEditableRegularFile(
+  jian: Pick<Jian, 'stat'>,
+  safePath: string,
+  displayPath: string,
+): Promise<string | undefined> {
+  try {
+    const st = await jian.stat(safePath);
+    if (st.stMode > 0 && (st.stMode & S_IFMT) !== S_IFREG) {
+      return `${displayPath} is not a regular file.`;
+    }
+    if (typeof st.stSize === 'number' && st.stSize > MAX_EDITABLE_FILE_BYTES) {
+      return `${displayPath} is too large to edit (${String(st.stSize)} bytes; max ${String(MAX_EDITABLE_FILE_BYTES)} bytes).`;
+    }
+  } catch (error: unknown) {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === 'ENOENT' || code === 'EISDIR' || code === 'EACCES' || code === 'EPERM') {
+      throw error;
+    }
+    // Ignore unmocked stat in unit test fakes.
+  }
+  return undefined;
 }

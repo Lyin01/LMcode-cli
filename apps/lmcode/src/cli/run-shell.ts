@@ -36,6 +36,7 @@ export async function runShell(
   const harness = new LmcodeHarness({
     homeDir,
     identity: createLmcodeHostIdentity(version),
+    skillDirs: opts.skillsDirs,
   });
   log.info('lmcode starting', {
     version,

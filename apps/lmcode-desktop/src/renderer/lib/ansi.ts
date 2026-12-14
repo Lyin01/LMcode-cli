@@ -27,7 +27,10 @@ const BASE16: readonly string[] = [
 ]
 
 const DANGEROUS_CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001A\u001C-\u001F\u007F]/g
-const CSI = /^\u001B\[[0-?]*[ -/]*[@-~]/
+const CSI_STICKY = /\u001B\[([0-?]*[ -/]*)([@-~])/y
+const OSC_STICKY = /\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/y
+const INCOMPLETE_ESCAPE_TAIL =
+  /^(?:\u001B|\u001B\[[0-?]*[ -/]*|\u001B\][^\u0007\u001B]*|\u001B\][^\u0007\u001B]*\u001B)$/
 
 function clampByte(value: number): number {
   return Math.max(0, Math.min(255, value))
@@ -142,13 +145,13 @@ export class AnsiStateParser {
     const full = this.pendingEscape + cleaned
     this.pendingEscape = ''
 
-    // 找出末尾可能不完整的 CSI 序列：最后一个 ESC 之后的尾巴形如
-    // `\x1B[...`（含参数/中间字节但未到终止字节）时暂存到下一 chunk。
+    // 找出末尾可能不完整的 ESC / CSI / OSC 序列暂存到下一 chunk。
     let parseEnd = full.length
     const lastEsc = full.lastIndexOf('\u001B')
     if (lastEsc !== -1) {
       const tail = full.slice(lastEsc)
-      if (tail.length > 1 && /^\u001B\[[0-?]*[ -/]*$/.test(tail)) {
+      // Cap pending tail to prevent an unterminated OSC from buffering unbounded memory.
+      if (tail.length <= 2048 && INCOMPLETE_ESCAPE_TAIL.test(tail)) {
         this.pendingEscape = tail
         parseEnd = lastEsc
       }
@@ -156,11 +159,12 @@ export class AnsiStateParser {
 
     const source = full.slice(0, parseEnd)
     const segments: AnsiSegment[] = []
-    let buffer = ''
+    let textStart = 0
     let i = 0
 
-    const flush = (): void => {
-      const safe = buffer.replace(DANGEROUS_CONTROL, '')
+    const flushSlice = (end: number): void => {
+      if (end <= textStart) return
+      const safe = source.slice(textStart, end).replace(DANGEROUS_CONTROL, '')
       if (safe.length > 0) {
         segments.push({
           text: safe,
@@ -169,33 +173,42 @@ export class AnsiStateParser {
           ...(this.bold ? { bold: true } : {}),
         })
       }
-      buffer = ''
     }
 
     while (i < source.length) {
-      if (source[i] === '\u001B') {
-        const rest = source.slice(i)
-        const match = rest.match(CSI)
-        if (match) {
-          const sequence = match[0]
-          const sgrMatch = /^\u001B\[([0-?]*[ -/]*)(m)$/.exec(sequence)
-          if (sgrMatch) {
-            flush()
-            const params = sgrMatch[1]!.split(';')
-            this.applySgr(params)
-          }
-          i += sequence.length
-          continue
+      const escIndex = source.indexOf('\u001B', i)
+      if (escIndex === -1) {
+        flushSlice(source.length)
+        textStart = source.length
+        break
+      }
+
+      CSI_STICKY.lastIndex = escIndex
+      const csiMatch = CSI_STICKY.exec(source)
+      if (csiMatch !== null) {
+        flushSlice(escIndex)
+        if (csiMatch[2] === 'm') {
+          this.applySgr(csiMatch[1]!.split(';'))
         }
-        // 裸 ESC：丢弃，避免残留转义字符。
-        flush()
-        i += 1
+        i = escIndex + csiMatch[0].length
+        textStart = i
         continue
       }
-      buffer += source[i]!
-      i += 1
+
+      OSC_STICKY.lastIndex = escIndex
+      const oscMatch = OSC_STICKY.exec(source)
+      if (oscMatch !== null) {
+        flushSlice(escIndex)
+        i = escIndex + oscMatch[0].length
+        textStart = i
+        continue
+      }
+
+      // 裸 ESC：丢弃，避免残留转义字符。
+      flushSlice(escIndex)
+      i = escIndex + 1
+      textStart = i
     }
-    flush()
     return segments
   }
 

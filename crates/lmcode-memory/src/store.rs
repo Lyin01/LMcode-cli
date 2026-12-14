@@ -156,6 +156,80 @@ impl MemoStore {
         }
         // 3. Indexes last.
         connection.execute_batch(SCHEMA_INDEXES)?;
+        // 4. Verify & backfill the contentless FTS5 index so rows written by
+        //    pre-Wave-4 builds never trigger SQLITE_CORRUPT_VTAB on delete/update.
+        drop(connection);
+        self.repair_and_backfill_fts()?;
+        Ok(())
+    }
+
+    fn repair_and_backfill_fts(&self) -> Result<(), MemoryError> {
+        let mut connection = self.conn.lock().unwrap();
+        let corrupt = connection
+            .execute_batch("INSERT INTO memos_fts(memos_fts) VALUES ('integrity-check');")
+            .is_err();
+        if corrupt {
+            let tx =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS memos_fts;
+                 CREATE VIRTUAL TABLE memos_fts USING fts5(
+                   user_need,
+                   approach,
+                   what_failed,
+                   what_worked,
+                   source_session_title,
+                   content='',
+                   tokenize='unicode61'
+                 );",
+            )?;
+            let rows: Vec<(i64, MemoryMemo)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, source_session_id, source_session_title, user_need, approach,
+                            outcome, what_failed, what_worked, extraction_source, recorded_at,
+                            project_dir, tags, kind, rowid
+                     FROM memos",
+                )?;
+                let mapped =
+                    stmt.query_map([], |row| Ok((row.get::<_, i64>(13)?, row_to_memo(row)?)))?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            };
+            for (rowid, memo) in rows {
+                insert_fts_in_tx(&tx, rowid, &memo)?;
+            }
+            tx.commit()?;
+            return Ok(());
+        }
+
+        let missing: Vec<(i64, MemoryMemo)> = {
+            let mut stmt = connection.prepare(
+                "SELECT m.id, m.source_session_id, m.source_session_title, m.user_need,
+                        m.approach, m.outcome, m.what_failed, m.what_worked, m.extraction_source,
+                        m.recorded_at, m.project_dir, m.tags, m.kind, m.rowid
+                 FROM memos m
+                 WHERE NOT EXISTS (SELECT 1 FROM memos_fts_docsize d WHERE d.id = m.rowid)",
+            )?;
+            let mapped =
+                stmt.query_map([], |row| Ok((row.get::<_, i64>(13)?, row_to_memo(row)?)))?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for (rowid, memo) in missing {
+            let present: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM memos_fts_docsize WHERE id = ?1)",
+                    [rowid],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)?;
+            if !present {
+                insert_fts_in_tx(&tx, rowid, &memo)?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -553,6 +627,16 @@ fn delete_fts_in_tx(
     rowid: i64,
     memo: &MemoryMemo,
 ) -> Result<(), MemoryError> {
+    let present: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM memos_fts_docsize WHERE id = ?1)",
+            [rowid],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)?;
+    if !present {
+        return Ok(());
+    }
     tx.execute(
         "INSERT INTO memos_fts(memos_fts, rowid, user_need, approach, what_failed, what_worked, source_session_title)
          VALUES ('delete', ?1, ?2, ?3, ?4, ?5, ?6)",

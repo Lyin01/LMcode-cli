@@ -188,7 +188,6 @@ export function InboxPanel({ open, onClose }: InboxPanelProps) {
               type="button"
               aria-label="全部标为已读"
               title="全部标为已读"
-              data-lm-autofocus="true"
               disabled={unreadCount === 0}
               onClick={markAllRead}
               className="rounded-md p-1.5 text-[var(--lm-text-muted)] transition-colors hover:bg-[var(--lm-bg-hover)] hover:text-[var(--lm-text-primary)] disabled:cursor-not-allowed disabled:opacity-35"
@@ -207,6 +206,7 @@ export function InboxPanel({ open, onClose }: InboxPanelProps) {
             </button>
             <button
               type="button"
+              data-lm-autofocus="true"
               aria-label="关闭通知中心"
               title="关闭通知中心"
               onClick={onClose}

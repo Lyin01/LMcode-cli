@@ -101,12 +101,14 @@ export async function handleConnectCommand(host: SlashCommandHost, args: string)
   if (wire === undefined) return;
   const baseUrl = catalogBaseUrl(entry, wire);
 
-  const existingConfig = await host.harness.getConfig();
-  if (existingConfig.providers[providerId] !== undefined) {
-    await host.harness.removeProvider(providerId);
+  const config = structuredClone(await host.harness.getConfig());
+  if (config.models !== undefined) {
+    for (const [alias, modelCfg] of Object.entries(config.models)) {
+      if (modelCfg.provider === providerId) {
+        delete config.models[alias];
+      }
+    }
   }
-
-  const config = await host.harness.getConfig();
   applyCatalogProvider(config, {
     providerId,
     wire,
@@ -176,10 +178,15 @@ async function handleDiyConfig(host: SlashCommandHost): Promise<void> {
   if (wire === undefined) return;
 
   // Step 2 — base URL
-  const baseUrl = await promptTextInput(host, '输入服务商 API 地址', {
+  const rawBaseUrl = await promptTextInput(host, '输入服务商 API 地址', {
     subtitle: '例如 https://api.deepseek.com（可粘贴）',
   });
-  if (baseUrl === undefined) return;
+  if (rawBaseUrl === undefined) return;
+  const baseUrl = rawBaseUrl.trim();
+  if (!isValidHttpBaseUrl(baseUrl)) {
+    host.showError('API 地址无效：请输入以 http:// 或 https:// 开头的完整 URL。');
+    return;
+  }
 
   // Step 3 — API key (plain-text so users can paste)
   const apiKey = await promptTextInput(host, '输入 API Key', {
@@ -188,10 +195,15 @@ async function handleDiyConfig(host: SlashCommandHost): Promise<void> {
   if (apiKey === undefined) return;
 
   // Step 4 — model ID
-  const modelId = await promptTextInput(host, '输入模型型号', {
+  const rawModelId = await promptTextInput(host, '输入模型型号', {
     subtitle: '例如 deepseek-v4-flash',
   });
-  if (modelId === undefined) return;
+  if (rawModelId === undefined) return;
+  const modelId = rawModelId.trim();
+  if (modelId.length === 0) {
+    host.showError('模型型号不能为空。');
+    return;
+  }
 
   // Step 5 — max context tokens
   const maxContextStr = await promptTextInput(host, '输入模型最大上下文长度 (tokens)', {
@@ -199,7 +211,20 @@ async function handleDiyConfig(host: SlashCommandHost): Promise<void> {
     placeholder: '131072',
   });
   if (maxContextStr === undefined) return;
-  const maxContextTokens = parseInt(maxContextStr, 10) || 131_072;
+  const trimmedContext = maxContextStr.trim();
+  let maxContextTokens = 131_072;
+  if (trimmedContext.length > 0) {
+    if (!/^\d+$/.test(trimmedContext)) {
+      host.showError('最大上下文长度必须是正整数。');
+      return;
+    }
+    const parsed = Number(trimmedContext);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      host.showError('最大上下文长度必须是正整数。');
+      return;
+    }
+    maxContextTokens = parsed;
+  }
 
   // Step 6 — thinking mode
   const thinking = await promptThinkingMode(host);
@@ -224,13 +249,8 @@ async function handleDiyConfig(host: SlashCommandHost): Promise<void> {
     maxOutputSize: wire === 'anthropic' ? 32_000 : undefined,
   };
 
-  // Apply to config — same codepath as the regular catalog flow
-  const existingConfig = await host.harness.getConfig();
-  if (existingConfig.providers[providerId] !== undefined) {
-    await host.harness.removeProvider(providerId);
-  }
-
-  const config = await host.harness.getConfig();
+  // Apply to cloned config atomically — never delete an existing provider before setConfig succeeds.
+  const config = structuredClone(await host.harness.getConfig());
   config.providers[providerId] = {
     type: wire as 'openai' | 'anthropic',
     baseUrl,
@@ -238,6 +258,11 @@ async function handleDiyConfig(host: SlashCommandHost): Promise<void> {
   };
 
   const models = config.models ?? {};
+  for (const [alias, modelCfg] of Object.entries(models)) {
+    if (modelCfg.provider === providerId) {
+      delete models[alias];
+    }
+  }
   models[`${providerId}/${modelId}`] = catalogModelToAlias(providerId, catalogModel);
   config.models = models;
   config.defaultModel = `${providerId}/${modelId}`;
@@ -252,4 +277,13 @@ async function handleDiyConfig(host: SlashCommandHost): Promise<void> {
 
   await host.authFlow.refreshConfigAfterLogin();
   host.showStatus(`已连接: ${providerId} · ${modelId} (${wire})`);
+}
+
+function isValidHttpBaseUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }

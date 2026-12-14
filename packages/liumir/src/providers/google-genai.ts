@@ -596,37 +596,49 @@ export class GoogleGenAIStreamedMessage implements StreamedMessage {
   /** Extract usage metadata from a response chunk. */
   private _extractUsage(response: Record<string, unknown>): void {
     const usageMetadata = response['usageMetadata'] as Record<string, unknown> | undefined;
-    if (usageMetadata) {
-      const promptTokenCount =
-        typeof usageMetadata['promptTokenCount'] === 'number'
-          ? usageMetadata['promptTokenCount']
-          : 0;
-      const cachedContentTokenCount =
-        typeof usageMetadata['cachedContentTokenCount'] === 'number'
-          ? usageMetadata['cachedContentTokenCount']
-          : 0;
-      const toolUsePromptTokenCount =
-        typeof usageMetadata['toolUsePromptTokenCount'] === 'number'
-          ? usageMetadata['toolUsePromptTokenCount']
-          : 0;
-      const responseTokenCount =
-        typeof usageMetadata['responseTokenCount'] === 'number'
-          ? usageMetadata['responseTokenCount']
-          : typeof usageMetadata['candidatesTokenCount'] === 'number'
-            ? usageMetadata['candidatesTokenCount']
-            : 0;
-      const thoughtsTokenCount =
-        typeof usageMetadata['thoughtsTokenCount'] === 'number'
-          ? usageMetadata['thoughtsTokenCount']
-          : 0;
-      this._usage = {
-        inputOther:
-          Math.max(promptTokenCount - cachedContentTokenCount, 0) + toolUsePromptTokenCount,
-        output: responseTokenCount + thoughtsTokenCount,
-        inputCacheRead: cachedContentTokenCount,
-        inputCacheCreation: 0,
-      };
+    if (!usageMetadata) return;
+    const hasPrompt = typeof usageMetadata['promptTokenCount'] === 'number';
+    const hasCached = typeof usageMetadata['cachedContentTokenCount'] === 'number';
+    const hasToolPrompt = typeof usageMetadata['toolUsePromptTokenCount'] === 'number';
+    const hasResponse =
+      typeof usageMetadata['responseTokenCount'] === 'number' ||
+      typeof usageMetadata['candidatesTokenCount'] === 'number';
+    const hasThoughts = typeof usageMetadata['thoughtsTokenCount'] === 'number';
+    if (!hasPrompt && !hasCached && !hasToolPrompt && !hasResponse && !hasThoughts) {
+      return;
     }
+
+    const prev = this._usage;
+    const promptTokenCount = hasPrompt ? (usageMetadata['promptTokenCount'] as number) : 0;
+    const cachedContentTokenCount = hasCached
+      ? (usageMetadata['cachedContentTokenCount'] as number)
+      : (prev?.inputCacheRead ?? 0);
+    const toolUsePromptTokenCount = hasToolPrompt
+      ? (usageMetadata['toolUsePromptTokenCount'] as number)
+      : 0;
+    const responseTokenCount =
+      typeof usageMetadata['responseTokenCount'] === 'number'
+        ? usageMetadata['responseTokenCount']
+        : typeof usageMetadata['candidatesTokenCount'] === 'number'
+          ? usageMetadata['candidatesTokenCount']
+          : 0;
+    const thoughtsTokenCount = hasThoughts ? (usageMetadata['thoughtsTokenCount'] as number) : 0;
+
+    const inputOther =
+      hasPrompt || hasToolPrompt
+        ? Math.max(promptTokenCount - cachedContentTokenCount, 0) + toolUsePromptTokenCount
+        : (prev?.inputOther ?? 0);
+    const output =
+      hasResponse || hasThoughts
+        ? responseTokenCount + thoughtsTokenCount
+        : (prev?.output ?? 0);
+
+    this._usage = {
+      inputOther,
+      output,
+      inputCacheRead: cachedContentTokenCount,
+      inputCacheCreation: 0,
+    };
   }
 
   /** Extract response ID from a response chunk. */
@@ -763,9 +775,15 @@ export class GoogleGenAIChatProvider implements ChatProvider {
       this._vertexai || this._apiKey !== undefined ? this._buildClient(this._apiKey) : undefined;
   }
 
-  private _buildClient(apiKey: string | undefined): GenAIClient {
+  private _buildClient(
+    apiKey: string | undefined,
+    headers?: Record<string, string>,
+  ): GenAIClient {
     return new GenAIClient({
       apiKey,
+      ...(headers !== undefined && Object.keys(headers).length > 0
+        ? { httpOptions: { headers } }
+        : {}),
       ...(this._vertexai
         ? {
             vertexai: true,
@@ -899,7 +917,10 @@ export class GoogleGenAIChatProvider implements ChatProvider {
         // request-scoped credentials should instead point their service
         // account at the right principal.
         if (this._vertexai) return this._buildClient(this._apiKey);
-        return this._buildClient(requireProviderApiKey('GoogleGenAIChatProvider', a, this._apiKey));
+        return this._buildClient(
+          requireProviderApiKey('GoogleGenAIChatProvider', a, this._apiKey),
+          a?.headers,
+        );
       },
     );
   }
@@ -956,9 +977,13 @@ export class GoogleGenAIChatProvider implements ChatProvider {
 
   withMaxCompletionTokens(maxCompletionTokens: number): GoogleGenAIChatProvider {
     const currentMax = this._generationKwargs.maxOutputTokens;
-    const clamped = currentMax !== undefined
-      ? Math.min(maxCompletionTokens, currentMax)
-      : Math.min(maxCompletionTokens, 8192);
+    const isHighOutputModel = /gemini-(?:2\.5|3)/i.test(this._model);
+    const defaultCeiling = isHighOutputModel ? 65_536 : 8_192;
+    const thinkingBudget = this._generationKwargs.thinkingConfig?.thinkingBudget;
+    const thinkingFloor =
+      typeof thinkingBudget === 'number' && thinkingBudget > 0 ? thinkingBudget + 1024 : 0;
+    const ceiling = Math.max(currentMax ?? defaultCeiling, thinkingFloor);
+    const clamped = Math.min(maxCompletionTokens, ceiling);
     return this.withGenerationKwargs({ maxOutputTokens: clamped });
   }
 

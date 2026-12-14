@@ -38,7 +38,7 @@ export async function editInExternalEditor(
 ): Promise<string | undefined> {
   const dir = await mkdtemp(join(tmpdir(), 'lmcode-edit-'));
   const file = join(dir, 'prompt.md');
-  await writeFile(file, initialText, 'utf-8');
+  await writeFile(file, initialText, { encoding: 'utf-8', mode: 0o600 });
   try {
     const code = await new Promise<number>((resolve, reject) => {
       const target = editorShellTarget(command, file, platform);
@@ -86,5 +86,8 @@ function shellQuote(path: string): string {
 }
 
 function cmdQuote(path: string): string {
-  return `"${path}"`;
+  if (/["\r\n]/.test(path)) {
+    throw new Error('Temporary editor file path contains unsupported Windows shell characters.');
+  }
+  return `"${path.replaceAll('%', '%%')}"`;
 }

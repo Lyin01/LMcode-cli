@@ -73,6 +73,10 @@ export class DialogManager {
   // Editor replacement primitives
   // =========================================================================
   private mountEditorReplacement(panel: Component & Focusable): void {
+    const outgoing = this.host.state.editorContainer.children[0] as
+      | (Component & { cleanup?: () => void })
+      | undefined;
+    if (outgoing !== undefined && outgoing !== panel) outgoing.cleanup?.();
     this.host.state.editorContainer.clear();
     this.host.state.editorContainer.addChild(panel);
     this.host.state.ui.setFocus(panel);
@@ -80,6 +84,10 @@ export class DialogManager {
   }
 
   private restoreEditor(): void {
+    const outgoing = this.host.state.editorContainer.children[0] as
+      | (Component & { cleanup?: () => void })
+      | undefined;
+    if (outgoing !== undefined && outgoing !== this.host.state.editor) outgoing.cleanup?.();
     this.host.state.editorContainer.clear();
     this.host.state.editorContainer.addChild(this.host.state.editor);
     this.host.state.ui.setFocus(this.host.state.editor);
@@ -193,6 +201,9 @@ export class DialogManager {
                 this.host.showError(`创建会话失败`);
               }
             }
+          }).catch((error: unknown) => {
+            const detail = error instanceof Error ? error.message : String(error);
+            this.host.showError(`恢复会话失败：${detail}`);
           });
         },
         onCancel,
@@ -209,6 +220,9 @@ export class DialogManager {
             } else if (this.host.state.activeDialog === 'session-picker') {
               this.mountSessionPicker(onCancel);
             }
+          }).catch((error: unknown) => {
+            const detail = error instanceof Error ? error.message : String(error);
+            this.host.showError(`删除会话失败：${detail}`);
           });
         },
       }),

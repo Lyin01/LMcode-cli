@@ -107,7 +107,20 @@ export class TaskOutputViewer extends Container implements Focusable {
   }
 
   private splitOutput(output: string): string[] {
-    return (output.length > 0 ? output : '[no output captured]').split('\n');
+    const raw = output.length > 0 ? output : '[no output captured]';
+    // Strip OSC/CSI/ESC sequences and control bytes so untrusted subprocess
+    // output cannot corrupt the viewer frame or spoof terminal escapes.
+    const sanitized = raw
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\r', '\n')
+      .replaceAll('\t', '  ')
+      // oxlint-disable-next-line no-control-regex -- strips ANSI OSC escape sequences before terminal rendering
+      .replace(/\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g, '')
+      // oxlint-disable-next-line no-control-regex -- strips ANSI CSI escape sequences before terminal rendering
+      .replace(/\u001B\[[0-?]*[ -/]*[@-~]/g, '')
+      // oxlint-disable-next-line no-control-regex -- strips remaining C0/C1 control characters
+      .replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g, '');
+    return sanitized.split('\n');
   }
 
   // ── input ──────────────────────────────────────────────────────────

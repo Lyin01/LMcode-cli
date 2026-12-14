@@ -30,31 +30,13 @@ fn yellow() -> Style {
 pub struct TerminalUi {
     /// Whether a dim reasoning run is currently open (needs a style reset).
     thinking_open: bool,
-    /// Skip approval prompts (non-interactive / automation mode).
-    auto_approve: bool,
-    /// Auto permission mode: non-sensitive calls are approved without
-    /// prompting; calls touching sensitive paths still ask.
-    auto_mode: bool,
 }
 
 impl TerminalUi {
     pub fn new() -> Self {
         Self {
             thinking_open: false,
-            auto_approve: false,
-            auto_mode: false,
         }
-    }
-
-    /// When enabled, every tool call is approved without prompting.
-    pub fn set_auto_approve(&mut self, auto_approve: bool) {
-        self.auto_approve = auto_approve;
-    }
-
-    /// Auto permission mode: approve anything that does not touch a
-    /// sensitive path; sensitive calls still require an explicit answer.
-    pub fn set_auto_mode(&mut self, auto_mode: bool) {
-        self.auto_mode = auto_mode;
     }
 
     pub fn banner(&self, model: &str) {
@@ -133,49 +115,42 @@ impl TurnUi for TerminalUi {
         }
         let yellow = yellow();
         let dim = dim();
+        let clean_name = sanitize_tty_single_line(name);
+        let clean_args = sanitize_tty_single_line(arguments);
         println!(
-            "\n{yellow}⚙ {name}{yellow:#} {dim}{}{dim:#}",
-            truncate(arguments, 200)
+            "\n{yellow}⚙ {clean_name}{yellow:#} {dim}{}{dim:#}",
+            truncate(&clean_args, 200)
         );
     }
 
     async fn tool_end(&mut self, name: &str, ok: bool, result: &str) {
         let (marker, style) = if ok { ("✓", green()) } else { ("✗", red()) };
-        println!("  {style}{marker} {name}{style:#}");
+        let clean_name = sanitize_tty_single_line(name);
+        println!("  {style}{marker} {clean_name}{style:#}");
         // Show a short preview of the tool output (dim), capped at 8 lines.
         let dim = dim();
-        for line in result.lines().take(8) {
+        let clean_result = sanitize_tty_text(result);
+        for line in clean_result.lines().take(8) {
             println!("{dim}    {line}{dim:#}");
         }
-        let total = result.lines().count();
+        let total = clean_result.lines().count();
         if total > 8 {
             println!("{dim}    … ({total} lines total){dim:#}");
         }
     }
 
     async fn approve(&mut self, name: &str, arguments: &str) -> bool {
-        if self.auto_approve {
-            let dim = dim();
-            println!("{dim}  auto-approved {name}{dim:#}");
-            return true;
-        }
-        if self.auto_mode {
-            // Approve unless the call touches a sensitive path; arguments
-            // that fail to parse are treated as sensitive (still asked).
-            let sensitive = serde_json::from_str::<serde_json::Value>(arguments)
-                .map(|parsed| lmcode_core::permission::call_touches_sensitive_path(&parsed))
-                .unwrap_or(true);
-            if !sensitive {
-                let dim = dim();
-                println!("{dim}  auto-approved {name}{dim:#}");
-                return true;
-            }
-        }
+        // Every call reaching `TurnUi::approve` has already been evaluated by
+        // `lmcode_core::permission_chain::decide` and explicitly requires user
+        // confirmation (even in Auto/Yolo modes for ask-rules, outside-cwd
+        // writes, sensitive paths, or ExitPlanMode).
         let yellow = yellow();
         let dim = dim();
+        let clean_name = sanitize_tty_single_line(name);
+        let clean_args = sanitize_tty_single_line(arguments);
         println!(
-            "{yellow}  approve {name}?{yellow:#} {dim}{}{dim:#}",
-            truncate(arguments, 300)
+            "{yellow}  approve {clean_name}?{yellow:#} {dim}{}{dim:#}",
+            truncate(&clean_args, 300)
         );
         print!("  [y/N] ");
         flush_stdout();
@@ -195,14 +170,28 @@ impl TurnUi for TerminalUi {
             let accent = accent();
             let dim = dim();
             println!();
-            println!("{accent}Q{}{accent:#} {}", index + 1, question.question);
+            println!(
+                "{accent}Q{}{accent:#} {}",
+                index + 1,
+                sanitize_tty_text(&question.question)
+            );
             if !question.header.is_empty() {
-                println!("{dim}  {}{dim:#}", question.header);
+                println!(
+                    "{dim}  {}{dim:#}",
+                    sanitize_tty_single_line(&question.header)
+                );
             }
             for (option_index, option) in question.options.iter().enumerate() {
-                println!("  {accent}{}{accent:#} {}", option_index + 1, option.label);
+                println!(
+                    "  {accent}{}{accent:#} {}",
+                    option_index + 1,
+                    sanitize_tty_single_line(&option.label)
+                );
                 if !option.description.is_empty() {
-                    println!("{dim}     {}{dim:#}", option.description);
+                    println!(
+                        "{dim}     {}{dim:#}",
+                        sanitize_tty_text(&option.description)
+                    );
                 }
             }
             let hint = if question.multi_select {
@@ -238,7 +227,8 @@ impl TurnUi for TerminalUi {
 
     async fn notice(&mut self, message: &str) {
         let dim = dim();
-        eprintln!("{dim}{message}{dim:#}");
+        let clean = sanitize_tty_text(message);
+        eprintln!("{dim}{clean}{dim:#}");
     }
 }
 
@@ -274,15 +264,103 @@ fn answer_value(
     serde_json::Value::String(line.to_string())
 }
 
-/// Read one line from stdin on a blocking thread (async-safe).
-pub async fn read_line_async() -> std::io::Result<Option<String>> {
-    tokio::task::spawn_blocking(|| {
-        let mut line = String::new();
-        let read = std::io::stdin().read_line(&mut line)?;
-        if read == 0 { Ok(None) } else { Ok(Some(line)) }
+type StdinRx =
+    tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<std::io::Result<Option<String>>>>;
+
+/// Single dedicated OS thread reading stdin lines.
+///
+/// Avoids spawning competing `spawn_blocking` readers when an approval or
+/// prompt future is cancelled (e.g. Ctrl+C), and prevents Tokio runtime
+/// shutdown from hanging indefinitely on a blocked blocking-pool stdin read.
+fn stdin_line_receiver() -> &'static StdinRx {
+    static STDIN_RX: std::sync::OnceLock<StdinRx> = std::sync::OnceLock::new();
+    STDIN_RX.get_or_init(|| {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = std::thread::Builder::new()
+            .name("lm-stdin-reader".to_string())
+            .spawn(move || {
+                let stdin = std::io::stdin();
+                loop {
+                    let mut line = String::new();
+                    match stdin.read_line(&mut line) {
+                        Ok(0) => {
+                            let _ = tx.send(Ok(None));
+                            break;
+                        }
+                        Ok(_) => {
+                            if tx.send(Ok(Some(line))).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = tx.send(Err(error));
+                            break;
+                        }
+                    }
+                }
+            });
+        tokio::sync::Mutex::new(rx)
     })
-    .await
-    .unwrap_or_else(|join_error| Err(std::io::Error::other(join_error)))
+}
+
+/// Read one line from stdin asynchronously without spawning competing readers.
+pub async fn read_line_async() -> std::io::Result<Option<String>> {
+    let mut rx = stdin_line_receiver().lock().await;
+    match rx.recv().await {
+        Some(result) => result,
+        None => Ok(None),
+    }
+}
+
+/// Strip ANSI CSI/OSC escape sequences and dangerous control characters while
+/// preserving newlines and expanding tabs.
+fn sanitize_tty_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        match ch {
+            '\t' => out.push_str("    "),
+            '\r' => {}
+            '\n' => out.push('\n'),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Sanitize and flatten to a single display line (used for tool names and approval prompts).
+fn sanitize_tty_single_line(text: &str) -> String {
+    sanitize_tty_text(text).replace('\n', " ")
 }
 
 fn flush_stdout() {
@@ -344,6 +422,15 @@ mod tests {
         assert_eq!(
             answer_value("both, please", &multi),
             serde_json::json!("both, please")
+        );
+    }
+
+    #[test]
+    fn sanitize_tty_strips_ansi_osc_and_cr_spoofing() {
+        let spoof = "\x1b[31mBash\x1b[0m\r\x1b]0;title\x07\t{\"cmd\":\"echo hi\nrm -rf /\"}";
+        assert_eq!(
+            super::sanitize_tty_single_line(spoof),
+            "Bash    {\"cmd\":\"echo hi rm -rf /\"}"
         );
     }
 }

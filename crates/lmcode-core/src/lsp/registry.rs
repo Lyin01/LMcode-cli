@@ -74,16 +74,34 @@ impl LspRegistry {
             workspace_root.display(),
             language.command.join(" ")
         );
-        let mut clients = self.clients.lock().await;
-        if let Some(client) = clients.get(&key) {
+        let existing = {
+            let clients = self.clients.lock().await;
+            clients.get(&key).cloned()
+        };
+        if let Some(client) = existing {
             if client.lock().await.is_alive() {
-                return Ok(Some(Arc::clone(client)));
+                return Ok(Some(client));
             }
-            clients.remove(&key);
+            let mut clients = self.clients.lock().await;
+            if clients
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &client))
+            {
+                clients.remove(&key);
+            }
         }
-        let client =
+        // Spawn outside the registry lock so starting one slow language server
+        // never blocks unrelated languages from answering requests.
+        let started =
             LspClient::start(language.command, workspace_root, language.language_id).await?;
-        let handle = Arc::new(Mutex::new(client));
+        let mut clients = self.clients.lock().await;
+        if let Some(winner) = clients.get(&key).cloned() {
+            drop(clients);
+            let mut duplicate = started;
+            duplicate.stop().await;
+            return Ok(Some(winner));
+        }
+        let handle = Arc::new(Mutex::new(started));
         clients.insert(key, Arc::clone(&handle));
         Ok(Some(handle))
     }

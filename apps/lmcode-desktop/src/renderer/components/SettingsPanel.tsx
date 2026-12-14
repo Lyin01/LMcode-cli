@@ -20,6 +20,7 @@ import {
   ArrowLeft,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { activateModalPanel } from '@/lib/modal-panel-controller'
 import {
   countMemoriesByKind,
   filterMemories,
@@ -157,8 +158,31 @@ export function SettingsPanel({
   const [compacting, setCompacting] = useState(false)
   const [compactResult, setCompactResult] = useState<CompactSessionOutcome['outcome'] | null>(null)
   const [exportSuccess, setExportSuccess] = useState(false)
+  const activeSessionIdRef = useRef(currentSessionId)
+  activeSessionIdRef.current = currentSessionId
+  const compactTimerRef = useRef<number | null>(null)
+  const compactingRef = useRef(false)
 
   const panelRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    setCompacting(false)
+    compactingRef.current = false
+    setCompactResult(null)
+    if (compactTimerRef.current !== null) {
+      window.clearTimeout(compactTimerRef.current)
+      compactTimerRef.current = null
+    }
+  }, [currentSessionId])
+
+  useEffect(() => {
+    return () => {
+      if (compactTimerRef.current !== null) {
+        window.clearTimeout(compactTimerRef.current)
+        compactTimerRef.current = null
+      }
+    }
+  }, [])
 
   useEffect(() => {
     if (initialSection) setActiveTab(initialSection)
@@ -194,9 +218,15 @@ export function SettingsPanel({
         .finally(() => {
           if (memoryLoadSeq.current === sequence) setLoadingMemories(false)
         })
-    } else if (activeTab === 'plugins' && currentSessionId) {
+    } else if (activeTab === 'plugins') {
       const sequence = pluginsLoadSeq.current + 1
       pluginsLoadSeq.current = sequence
+      if (!currentSessionId) {
+        setMcpServers([])
+        setSkills([])
+        setPluginsError(null)
+        return
+      }
       setPluginsError(null)
       void Promise.all([
         window.lmcodeAPI?.listMcpServers?.(currentSessionId),
@@ -216,14 +246,13 @@ export function SettingsPanel({
     }
   }, [open, activeTab, currentSessionId])
 
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
   useEffect(() => {
-    if (!open) return
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    document.addEventListener('keydown', handleKeyDown)
-    return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [open, onClose])
+    if (!open || !panelRef.current) return
+    return activateModalPanel(panelRef.current, { onClose: () => onCloseRef.current() })
+  }, [open])
 
   useEffect(() => {
     setActionError(null)
@@ -284,25 +313,36 @@ export function SettingsPanel({
   }
 
   const handleCompact = async () => {
-    if (!currentSessionId || compacting || useSessionStore.getState().isStreaming) return
+    if (!currentSessionId || compacting || compactingRef.current || useSessionStore.getState().isStreaming) return
+    const targetSessionId = currentSessionId
+    compactingRef.current = true
     setCompacting(true)
     setCompactResult(null)
     setActionError(null)
+    if (compactTimerRef.current !== null) {
+      window.clearTimeout(compactTimerRef.current)
+      compactTimerRef.current = null
+    }
     try {
       // Resolves with the compaction's real outcome, not the begin-ack.
-      const result = await window.lmcodeAPI?.compactSession(currentSessionId)
-      if (result === undefined) return
+      const result = await window.lmcodeAPI?.compactSession(targetSessionId)
+      if (result === undefined || activeSessionIdRef.current !== targetSessionId) return
       const outcome = result.outcome
       setCompactResult(outcome)
-      setTimeout(() => {
+      compactTimerRef.current = window.setTimeout(() => {
+        compactTimerRef.current = null
+        if (activeSessionIdRef.current !== targetSessionId) return
         setCompactResult((previous) => (previous === outcome ? null : previous))
       }, 3000)
     } catch (err) {
       console.error('Failed to compact session:', err)
-      setCompactResult('failed')
-      setActionError(formatActionError('压缩会话上下文失败', err))
+      if (activeSessionIdRef.current === targetSessionId) {
+        setCompactResult('failed')
+        setActionError(formatActionError('压缩会话上下文失败', err))
+      }
     } finally {
-      setCompacting(false)
+      compactingRef.current = false
+      if (activeSessionIdRef.current === targetSessionId) setCompacting(false)
     }
   }
 

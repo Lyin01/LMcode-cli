@@ -128,4 +128,35 @@ describe('UpdateCheckCoordinator', () => {
       vi.useRealTimers()
     }
   })
+
+  it('notifies onTimeout when abandoned and recovers from synchronous startCheck throws', async () => {
+    vi.useFakeTimers()
+    try {
+      const stuck = Promise.withResolvers<void>()
+      const onTimeout = vi.fn()
+      const start = vi
+        .fn<() => Promise<unknown>>()
+        .mockReturnValueOnce(stuck.promise)
+        .mockImplementationOnce(() => {
+          throw new Error('sync boom')
+        })
+        .mockResolvedValue(undefined)
+      const coordinator = new UpdateCheckCoordinator(start, onTimeout)
+
+      coordinator.check(true)
+      await vi.advanceTimersByTimeAsync(UPDATE_CHECK_ROUND_TIMEOUT_MS)
+      expect(onTimeout).toHaveBeenCalledWith(true)
+      expect(coordinator.isManual).toBe(false)
+
+      // Synchronous throw must not wedge active state.
+      expect(() => coordinator.check(true)).not.toThrow()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(coordinator.isManual).toBe(false)
+
+      coordinator.check(false)
+      expect(start).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

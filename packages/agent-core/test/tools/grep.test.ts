@@ -53,7 +53,11 @@ const SENSITIVE_KEY_RG_ARGS = SENSITIVE_KEY_BASENAMES.flatMap((basename) => [
 const SENSITIVE_RG_ARGS = [
   '--glob',
   '!**/.env',
+  '--glob',
+  '!**/.env.*',
   ...SENSITIVE_KEY_RG_ARGS,
+  '--glob',
+  '!**/credentials',
   '--glob',
   '!**/.aws/credentials',
   '--glob',
@@ -62,6 +66,12 @@ const SENSITIVE_RG_ARGS = [
   '!**/.gcp/credentials',
   '--glob',
   '!**/.gcp/credentials/**',
+  '--glob',
+  '**/.env.example',
+  '--glob',
+  '**/.env.sample',
+  '--glob',
+  '**/.env.template',
 ] as const;
 
 function processWithOutput(stdout: string, stderr = '', exitCode = 0): JianProcess {

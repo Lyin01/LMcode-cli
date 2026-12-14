@@ -6,6 +6,7 @@
 import type { PluginSummary } from '@lmcode-cli/lmcode-sdk';
 
 import { ChoicePickerComponent, type ChoiceOption } from '../components/dialogs/choice-picker';
+import { sanitizeTerminalLine } from '../utils/render-text';
 import type { SlashCommandHost } from './dispatch';
 
 // ─── Built-in marketplace ────────────────────────────────────────────────────
@@ -182,11 +183,14 @@ async function installAndReport(host: SlashCommandHost, source: string): Promise
 
   try {
     const summary = await session.installPlugin(source);
-    spinner.stop({ ok: true, label: `插件 "${summary.displayName}" 安装成功。` });
+    const safeName = sanitizeTerminalLine(summary.displayName);
+    const safeId = sanitizeTerminalLine(summary.id);
+    const safeVersion = sanitizeTerminalLine(summary.version ?? '—');
+    spinner.stop({ ok: true, label: `插件 "${safeName}" 安装成功。` });
     host.showNotice(
       '插件已安装',
       [
-        `${summary.displayName} (${summary.id}) v${summary.version ?? '—'}`,
+        `${safeName} (${safeId}) v${safeVersion}`,
         `Skills: ${summary.skillCount} 个`,
         '',
         '⚠ 新插件在下次创建或恢复会话时生效。',
@@ -195,7 +199,7 @@ async function installAndReport(host: SlashCommandHost, source: string): Promise
   } catch (error) {
     spinner.stop({ ok: false, label: '插件安装失败。' });
     host.showError(
-      `安装失败: ${error instanceof Error ? error.message : String(error)}`,
+      `安装失败: ${sanitizeTerminalLine(error instanceof Error ? error.message : String(error))}`,
     );
   } finally {
     for (const timer of stageTimers) clearTimeout(timer);
@@ -209,10 +213,11 @@ async function uninstallAndReport(host: SlashCommandHost, id: string): Promise<v
     return;
   }
 
-  const spinner = host.showProgressSpinner(`正在卸载插件 "${id}"...`);
+  const safeId = sanitizeTerminalLine(id);
+  const spinner = host.showProgressSpinner(`正在卸载插件 "${safeId}"...`);
   try {
     await session.removePlugin(id);
-    spinner.stop({ ok: true, label: `插件 "${id}" 已卸载。` });
+    spinner.stop({ ok: true, label: `插件 "${safeId}" 已卸载。` });
     host.showNotice(
       '插件已卸载',
       '⚠ 变更在新会话中生效，当前会话不受影响。',
@@ -220,7 +225,7 @@ async function uninstallAndReport(host: SlashCommandHost, id: string): Promise<v
   } catch (error) {
     spinner.stop({ ok: false, label: '插件卸载失败。' });
     host.showError(
-      `卸载失败: ${error instanceof Error ? error.message : String(error)}`,
+      `卸载失败: ${sanitizeTerminalLine(error instanceof Error ? error.message : String(error))}`,
     );
   }
 }
@@ -249,10 +254,21 @@ async function openPluginPanel(host: SlashCommandHost): Promise<void> {
     pageSize: 10,
     onSelect: (value: string) => {
       if (value.startsWith('__section')) return;
+      const sessionAtStart = host.session;
       host.restoreEditor();
-      void handlePanelAction(host, value, marketplace, installed).finally(() => {
-        openPluginPanel(host).catch(() => { /* panel refresh failure is non-fatal */ });
-      });
+      void handlePanelAction(host, value, marketplace, installed)
+        .catch((error: unknown) => {
+          const detail = error instanceof Error ? error.message : String(error);
+          host.showError(`插件操作失败：${detail}`);
+        })
+        .finally(() => {
+          const editorActive =
+            host.session === sessionAtStart &&
+            host.state.activeDialog === null &&
+            host.state.editorContainer.children[0] === host.state.editor;
+          if (!editorActive) return;
+          openPluginPanel(host).catch(() => { /* panel refresh failure is non-fatal */ });
+        });
     },
     onCancel: () => {
       host.restoreEditor();
@@ -345,7 +361,7 @@ function buildOptions(
     for (const p of installed) {
       options.push({
         value: `uninstall:${p.id}`,
-        label: p.displayName,
+        label: sanitizeTerminalLine(p.displayName),
         description: formatInstalledPluginDescription(p),
       });
     }
@@ -385,7 +401,7 @@ async function handlePanelAction(
 async function confirmUninstall(host: SlashCommandHost, label: string): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     const picker = new ChoicePickerComponent({
-      title: `确认卸载 "${label}"？`,
+      title: `确认卸载 "${sanitizeTerminalLine(label)}"？`,
       hint: '卸载后可在插件市场中重新安装',
       options: [
         { value: 'no', label: '取消' },
@@ -410,11 +426,14 @@ const SKILLS_PREVIEW_COUNT = 3;
 
 function formatInstalledPluginDescription(p: PluginSummary): string {
   const enabledTag = p.enabled ? '✓ 已启用' : '✗ 已禁用';
-  const versionTag = p.version ? `v${p.version}` : '';
+  const versionTag = p.version ? `v${sanitizeTerminalLine(p.version)}` : '';
   const meta = [versionTag, enabledTag].filter(Boolean).join('  ');
   const skillDescriptions = p.skills
     .slice(0, SKILLS_PREVIEW_COUNT)
-    .map((s) => `${s.name}: ${truncate(s.description, SKILL_DESC_MAX)}`);
+    .map(
+      (s) =>
+        `${sanitizeTerminalLine(s.name)}: ${truncate(sanitizeTerminalLine(s.description), SKILL_DESC_MAX)}`,
+    );
   const remaining = p.skillCount - SKILLS_PREVIEW_COUNT;
   const descriptionParts = [`${meta}  [${p.skillCount} skills]`, ...skillDescriptions];
   if (remaining > 0) {

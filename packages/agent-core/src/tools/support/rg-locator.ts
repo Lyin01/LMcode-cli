@@ -244,7 +244,6 @@ async function downloadAndInstallRg(shareDir: string): Promise<string> {
       await extractTar({
         file: archivePath,
         cwd: extractDir,
-        gzip: true,
         filter: (entryPath: string) => entryPath.endsWith(`/${rgBinaryName()}`),
       });
       const extracted = join(extractDir, `ripgrep-${RG_VERSION}-${target}`, rgBinaryName());

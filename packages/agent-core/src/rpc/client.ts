@@ -35,11 +35,29 @@ export function createRPC<Left extends Record<string, any>, Right extends Record
   const left = createControlledPromise<PromisableMethods<Left>>();
   const right = createControlledPromise<PromisableMethods<Right>>();
 
-  function simulateNetwork<T>(data: T): Promise<T> {
-    return new Promise((resolve) => {
-      setTimeout(() => {
-        const serialized = JSON.stringify(data);
-        resolve(serialized === undefined ? (undefined as T) : JSON.parse(serialized));
+  function simulateNetwork<T>(data: T, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason ?? new Error('Aborted'));
+    }
+    return new Promise((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = (): void => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        reject(signal?.reason ?? new Error('Aborted'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      timer = setTimeout(() => {
+        timer = undefined;
+        signal?.removeEventListener('abort', onAbort);
+        try {
+          const serialized = JSON.stringify(data);
+          resolve(serialized === undefined ? (undefined as T) : JSON.parse(serialized));
+        } catch (error) {
+          reject(error);
+        }
       }, 0);
     });
   }
@@ -51,7 +69,7 @@ export function createRPC<Left extends Record<string, any>, Right extends Record
   function mapRpcFunction(fn: Function): Function {
     return async (payload: any, options?: RPCCallOptions) => {
       const signal = options?.signal;
-      const rpcPayload = await simulateNetwork(payload);
+      const rpcPayload = await simulateNetwork(payload, signal);
       signal?.throwIfAborted();
       let response: RpcResponse;
       try {

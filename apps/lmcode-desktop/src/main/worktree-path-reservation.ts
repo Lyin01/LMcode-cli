@@ -3,6 +3,8 @@ import * as path from 'node:path'
 
 const RESERVATION_DIRECTORY = '.lmcode-worktree-reservations'
 const MAX_CANDIDATES = 1_000
+const STALE_LOCK_TTL_MS = 5 * 60_000
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i
 
 export interface WorktreePathReservation {
   readonly path: string
@@ -10,12 +12,71 @@ export interface WorktreePathReservation {
 }
 
 export function worktreeSlug(branchName: string): string {
-  return (
-    branchName
-      .replace(/[^a-zA-Z0-9._-]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 80) || 'worktree'
-  )
+  const sanitized = branchName
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^[-.]+|[-.\s]+$/g, '')
+    .slice(0, 80)
+    .replace(/[-.\s]+$/g, '')
+  if (!sanitized || sanitized === '.' || sanitized === '..') return 'worktree'
+  if (WINDOWS_RESERVED_DEVICE_RE.test(sanitized)) {
+    return `wt-${sanitized}`.slice(0, 80).replace(/[-.\s]+$/g, '') || 'worktree'
+  }
+  return sanitized
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return errorCode(error) !== 'ESRCH'
+  }
+}
+
+async function tryReclaimStaleLock(lockPath: string): Promise<boolean> {
+  let stale = false
+  try {
+    const [raw, stat] = await Promise.all([
+      fs.readFile(lockPath, 'utf8').catch(() => ''),
+      fs.stat(lockPath),
+    ])
+    const ageMs = Date.now() - stat.mtimeMs
+    if (ageMs > STALE_LOCK_TTL_MS) {
+      stale = true
+    } else if (raw.trim().length > 0) {
+      try {
+        const parsed: unknown = JSON.parse(raw)
+        if (typeof parsed === 'object' && parsed !== null) {
+          const record = parsed as { pid?: unknown; createdAt?: unknown }
+          if (
+            typeof record.createdAt === 'number' &&
+            Number.isFinite(record.createdAt) &&
+            Date.now() - record.createdAt > STALE_LOCK_TTL_MS
+          ) {
+            stale = true
+          } else if (
+            typeof record.pid === 'number' &&
+            record.pid !== process.pid &&
+            !isProcessAlive(record.pid)
+          ) {
+            stale = true
+          }
+        }
+      } catch {
+        // Ignore unparseable metadata while the lock is still fresh.
+      }
+    }
+  } catch {
+    return false
+  }
+  if (!stale) return false
+  try {
+    await fs.unlink(lockPath)
+    return true
+  } catch {
+    return false
+  }
 }
 
 function errorCode(error: unknown): string | undefined {
@@ -44,13 +105,24 @@ export async function reserveWorktreePath(
     const candidateName = suffix === 1 ? slug : `${slug}-${suffix}`
     const candidatePath = path.join(baseDir, candidateName)
     const lockPath = path.join(reservationDir, `${candidateName}.lock`)
-    let lockHandle: fs.FileHandle
-    try {
-      lockHandle = await fs.open(lockPath, 'wx')
-    } catch (error) {
-      if (errorCode(error) === 'EEXIST') continue
-      throw error
+    let lockHandle: fs.FileHandle | undefined
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        lockHandle = await fs.open(lockPath, 'wx')
+        break
+      } catch (error) {
+        if (errorCode(error) === 'EEXIST') {
+          if (attempt === 0 && (await tryReclaimStaleLock(lockPath))) continue
+          break
+        }
+        throw error
+      }
     }
+    if (lockHandle === undefined) continue
+
+    await lockHandle
+      .writeFile(JSON.stringify({ pid: process.pid, createdAt: Date.now() }), 'utf8')
+      .catch(() => undefined)
 
     let released = false
     const release = async (): Promise<void> => {

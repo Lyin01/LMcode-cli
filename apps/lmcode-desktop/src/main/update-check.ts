@@ -26,7 +26,10 @@ export const UPDATE_CHECK_ROUND_TIMEOUT_MS = 180_000
 export class UpdateCheckCoordinator {
   private active: { manual: boolean } | null = null
 
-  constructor(private readonly startCheck: () => Promise<unknown>) {}
+  constructor(
+    private readonly startCheck: () => Promise<unknown>,
+    private readonly onTimeout?: (wasManual: boolean) => void,
+  ) {}
 
   /** Whether the in-flight check round was requested (or upgraded) manually. */
   get isManual(): boolean {
@@ -48,13 +51,22 @@ export class UpdateCheckCoordinator {
     // current — acceptable, since they still describe the newest version the
     // updater knows about.
     const watchdog: NodeJS.Timeout = setTimeout(() => {
-      if (this.active === round) this.active = null
+      if (this.active === round) {
+        this.active = null
+        this.onTimeout?.(round.manual)
+      }
     }, UPDATE_CHECK_ROUND_TIMEOUT_MS)
     watchdog.unref()
     // Result events fire before this promise settles, so event handlers still
-    // read the round's attribute. Failures surface via the updater's 'error'
-    // event; swallow the rejection here to avoid an unhandled promise.
-    void this.startCheck()
+    // read the round's attribute. Guard synchronous throws as well as rejected
+    // promises so `this.active` and `watchdog` can never leak.
+    let pending: Promise<unknown>
+    try {
+      pending = Promise.resolve(this.startCheck())
+    } catch (error) {
+      pending = Promise.reject(error)
+    }
+    void pending
       .catch(() => {})
       .finally(() => {
         // The timer belongs to this round, so clearing it can never disarm a

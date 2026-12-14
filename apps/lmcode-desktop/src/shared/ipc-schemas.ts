@@ -112,22 +112,86 @@ export const questionResponsePayloadSchema = z.object({
   result: z.unknown().nullable().default(null),
 })
 
-export const mcpServerConfigSchema = z.record(z.string(), z.unknown())
-
 const mcpToolPolicyModeSchema = z.enum(['allow', 'ask', 'blocked'])
+
+const mcpToolPolicyObjectSchema = z
+  .object({
+    default: mcpToolPolicyModeSchema.optional(),
+    tools: z.record(z.string(), mcpToolPolicyModeSchema).optional(),
+  })
+  .strict()
+
+const mcpNonEmptyValueSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .refine((value) => !value.includes('\0'), {
+    message: 'Value must not contain NUL bytes',
+  })
+
+const mcpHttpUrlSchema = z
+  .string()
+  .trim()
+  .refine(
+    (value) => {
+      try {
+        const parsed = new URL(value)
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+      } catch {
+        return false
+      }
+    },
+    { message: 'MCP server URL must use http:// or https://' },
+  )
+
+const mcpServerCommonFields = {
+  enabled: z.boolean().optional(),
+  startupTimeoutMs: z.number().int().min(1).max(600_000).optional(),
+  toolTimeoutMs: z.number().int().min(1).max(600_000).optional(),
+  enabledTools: z.array(z.string().min(1)).optional(),
+  disabledTools: z.array(z.string().min(1)).optional(),
+  toolPolicy: mcpToolPolicyObjectSchema.optional(),
+} as const
+
+const mcpStdioServerConfigSchema = z
+  .object({
+    transport: z.literal('stdio').optional(),
+    command: mcpNonEmptyValueSchema,
+    args: z
+      .array(
+        z.string().refine((value) => !value.includes('\0'), {
+          message: 'Argument must not contain NUL bytes',
+        }),
+      )
+      .optional(),
+    env: z.record(z.string(), z.string()).optional(),
+    cwd: mcpNonEmptyValueSchema.optional(),
+    executor: z.enum(['local', 'jian']).optional(),
+    ...mcpServerCommonFields,
+  })
+  .strict()
+
+const mcpHttpServerConfigSchema = z
+  .object({
+    transport: z.literal('http').optional(),
+    url: mcpHttpUrlSchema,
+    headers: z.record(z.string(), z.string()).optional(),
+    bearerTokenEnvVar: mcpNonEmptyValueSchema.optional(),
+    ...mcpServerCommonFields,
+  })
+  .strict()
+
+export const mcpServerConfigSchema = z.union([
+  mcpStdioServerConfigSchema,
+  mcpHttpServerConfigSchema,
+])
 
 /**
  * MCP server tool approval policy. `null` is accepted so the renderer can
  * clear a policy without inventing a sentinel value; it maps to `undefined`
  * ("no policy configured") in the main process.
  */
-export const mcpToolPolicySchema = z.union([
-  z.object({
-    default: mcpToolPolicyModeSchema.optional(),
-    tools: z.record(z.string(), mcpToolPolicyModeSchema).optional(),
-  }),
-  z.null(),
-])
+export const mcpToolPolicySchema = z.union([mcpToolPolicyObjectSchema, z.null()])
 
 // ── Argument tuples (one per validated channel) ───────────────────
 

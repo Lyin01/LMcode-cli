@@ -12,6 +12,7 @@ import type {
 
 const DEFAULT_CACHE_TTL_MS = 30_000
 const DEFAULT_REQUEST_TIMEOUT_MS = 8_000
+const MAX_USAGE_RESPONSE_BYTES = 1024 * 1024
 /** How many rounds `get()` may start before it settles for the freshest one it has. */
 const MAX_SNAPSHOT_ATTEMPTS = 3
 const KIMI_CODE_HOST = 'api.kimi.com'
@@ -273,14 +274,22 @@ function usageEndpoint(baseUrl: string):
   } catch {
     return null
   }
-  if (url.protocol !== 'https:') return null
+  if (
+    url.protocol !== 'https:' ||
+    url.username !== '' ||
+    url.password !== '' ||
+    (url.port !== '' && url.port !== '443')
+  ) {
+    return null
+  }
 
   const hostname = url.hostname.toLowerCase()
+  const origin = `https://${hostname}`
   if (hostname === DEEPSEEK_HOST) {
     return {
       kind: 'api-balance',
       service: 'deepseek',
-      url: `${url.origin}/user/balance`,
+      url: `${origin}/user/balance`,
       currencyHint: undefined,
     }
   }
@@ -288,7 +297,7 @@ function usageEndpoint(baseUrl: string):
     return {
       kind: 'api-balance',
       service: 'moonshot',
-      url: `${url.origin}/v1/users/me/balance`,
+      url: `${origin}/v1/users/me/balance`,
       currencyHint: hostname.endsWith('.cn') ? 'CNY' : 'USD',
     }
   }
@@ -296,20 +305,20 @@ function usageEndpoint(baseUrl: string):
   if (hostname === KIMI_CODE_HOST && (path === '/coding' || path === '/coding/v1')) {
     return {
       kind: 'subscription-quota',
-      url: `${url.origin}/coding/v1/usages`,
+      url: `${origin}/coding/v1/usages`,
     }
   }
   if (hostname === OPENCODE_GO_HOST && (path === '/zen/go' || path === '/zen/go/v1')) {
     return {
       kind: 'opencode-go',
-      url: `${url.origin}${OPENCODE_GO_USAGE_PATH}`,
+      url: `${origin}${OPENCODE_GO_USAGE_PATH}`,
     }
   }
   if (hostname === COMMANDCODE_HOST && (path === '/provider' || path === '/provider/v1')) {
     return {
       kind: 'command-code',
-      url: `${url.origin}${COMMANDCODE_CREDITS_PATH}`,
-      subscriptionsUrl: `${url.origin}${COMMANDCODE_SUBSCRIPTIONS_PATH}`,
+      url: `${origin}${COMMANDCODE_CREDITS_PATH}`,
+      subscriptionsUrl: `${origin}${COMMANDCODE_SUBSCRIPTIONS_PATH}`,
     }
   }
   return null
@@ -394,6 +403,57 @@ type JsonFetchOutcome =
   | { readonly ok: true; readonly payload: unknown }
   | { readonly ok: false; readonly message: string }
 
+async function readBoundedJson(response: Response): Promise<JsonFetchOutcome> {
+  const declaredLength = response.headers.get('content-length')
+  if (declaredLength !== null) {
+    const bytes = Number(declaredLength)
+    if (Number.isFinite(bytes) && bytes > MAX_USAGE_RESPONSE_BYTES) {
+      await response.body?.cancel().catch(() => {})
+      return { ok: false, message: '响应体过大' }
+    }
+  }
+
+  let textBody: string
+  if (response.body !== null) {
+    const reader = response.body.getReader()
+    const chunks: Uint8Array[] = []
+    let totalBytes = 0
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value === undefined) continue
+        totalBytes += value.byteLength
+        if (totalBytes > MAX_USAGE_RESPONSE_BYTES) {
+          await reader.cancel().catch(() => {})
+          return { ok: false, message: '响应体过大' }
+        }
+        chunks.push(value)
+      }
+    } finally {
+      reader.releaseLock()
+    }
+    const merged = new Uint8Array(totalBytes)
+    let offset = 0
+    for (const chunk of chunks) {
+      merged.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    textBody = new TextDecoder('utf-8').decode(merged)
+  } else {
+    textBody = await response.text()
+    if (Buffer.byteLength(textBody, 'utf8') > MAX_USAGE_RESPONSE_BYTES) {
+      return { ok: false, message: '响应体过大' }
+    }
+  }
+
+  try {
+    return { ok: true, payload: JSON.parse(textBody) as unknown }
+  } catch {
+    return { ok: false, message: '服务返回了无效的 JSON 数据' }
+  }
+}
+
 async function fetchJson(
   fetchImpl: typeof fetch,
   url: string,
@@ -421,7 +481,7 @@ async function fetchJson(
       await response.body?.cancel().catch(() => {})
       return { ok: false, message: `HTTP ${String(response.status)}` }
     }
-    return { ok: true, payload: await response.json() }
+    return await readBoundedJson(response)
   } catch (error) {
     const message = error instanceof Error && error.name === 'AbortError'
       ? '请求超时'

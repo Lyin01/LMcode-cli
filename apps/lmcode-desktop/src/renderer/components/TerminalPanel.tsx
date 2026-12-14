@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { activateModalPanel } from '@/lib/modal-panel-controller'
 import { createLatestRequestGate } from '@/lib/latest-request'
 import { launchTerminal } from '@/lib/terminal-session'
 import { AnsiStateParser, type AnsiSegment } from '@/lib/ansi'
@@ -143,6 +144,7 @@ export function TerminalPanel({ open, onClose }: TerminalPanelProps) {
   // Latest-wins guard: a start() that resolves after the session switched
   // must not land its stale state (the launch helper also reclaims the shell).
   const startGateRef = useRef(createLatestRequestGate())
+  const restartingRef = useRef(false)
   const outputRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   // ANSI 状态跨 chunk 延续；会话切换时 reset。
@@ -204,25 +206,30 @@ export function TerminalPanel({ open, onClose }: TerminalPanelProps) {
     }
   }, [sessionId])
 
+  const panelRef = useRef<HTMLElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
   useEffect(() => {
     return window.lmcodeAPI.onTerminalOutput((payload: TerminalOutputPayload) => {
       if (payload.sessionId !== activeSession.current) return
       pushOutput(payload.stream, payload.data)
-      if (payload.stream === 'system' && payload.data.includes('[终端已退出')) {
+      if (
+        payload.stream === 'system' &&
+        (payload.data.includes('[终端已退出') || payload.data.includes('[终端启动失败'))
+      ) {
         setRunning(false)
       }
     })
   }, [pushOutput])
 
   useEffect(() => {
-    const prior = activeSession.current
-    if (prior && prior !== sessionId) {
-      void window.lmcodeAPI.stopTerminal(prior).catch(() => {})
-    }
     activeSession.current = sessionId
     autoStartSession.current = null
-    // Invalidate any in-flight start for the previous session: its resolve
-    // would otherwise overwrite this session's state and leak its shell.
+    restartingRef.current = false
+    // Keep any live background session terminal alive across tab switches so
+    // switching chats does not kill running dev servers or watchers; only
+    // invalidate an in-flight start() for the previous session.
     startGateRef.current.begin()
     setInfo(null)
     setChunks([])
@@ -230,6 +237,7 @@ export function TerminalPanel({ open, onClose }: TerminalPanelProps) {
     setCommand('')
     setHistory([])
     setHistoryIndex(0)
+    setStarting(false)
     setRunning(false)
     setFollowOutput(true)
     ansiParserRef.current.reset()
@@ -247,13 +255,9 @@ export function TerminalPanel({ open, onClose }: TerminalPanelProps) {
   }, [open, sessionId, start])
 
   useEffect(() => {
-    if (!open) return
-    const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') onClose()
-    }
-    document.addEventListener('keydown', handleKeyDown)
-    return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [open, onClose])
+    if (!open || !panelRef.current) return
+    return activateModalPanel(panelRef.current, { onClose: () => onCloseRef.current() })
+  }, [open])
 
   useEffect(() => {
     if (!open) return
@@ -283,26 +287,45 @@ export function TerminalPanel({ open, onClose }: TerminalPanelProps) {
 
   const stop = async (): Promise<void> => {
     if (!sessionId) return
+    const targetSessionId = sessionId
+    // Invalidate any in-flight start() before stopping so a slow launch cannot
+    // resolve afterwards and resurrect a terminal the user explicitly stopped.
+    startGateRef.current.begin()
+    setStarting(false)
     setError(null)
     try {
-      await window.lmcodeAPI.stopTerminal(sessionId)
+      await window.lmcodeAPI.stopTerminal(targetSessionId)
     } catch (reason) {
-      setError(errorMessage(reason))
+      if (activeSession.current === targetSessionId) setError(errorMessage(reason))
     } finally {
-      setRunning(false)
+      if (activeSession.current === targetSessionId) setRunning(false)
     }
   }
 
   const restart = async (): Promise<void> => {
-    if (!sessionId) return
-    await stop()
-    await start()
+    if (!sessionId || restartingRef.current) return
+    const targetSessionId = sessionId
+    restartingRef.current = true
+    try {
+      await stop()
+      if (activeSession.current !== targetSessionId) return
+      await start()
+    } finally {
+      restartingRef.current = false
+    }
   }
 
   if (!open) return null
 
   return (
-    <section className="fixed bottom-[var(--lm-global-usage-height)] right-0 z-40 flex h-[45vh] w-[min(1000px,calc(100vw-48px))] flex-col overflow-hidden rounded-tl-2xl border-l border-t border-[var(--lm-border)] bg-[var(--lm-bg-code)] shadow-[var(--lm-shadow-pop)]">
+    <section
+      ref={panelRef}
+      tabIndex={-1}
+      role="dialog"
+      aria-modal="true"
+      aria-label="项目终端"
+      className="fixed bottom-[var(--lm-global-usage-height)] right-0 z-40 flex h-[45vh] w-[min(1000px,calc(100vw-48px))] flex-col overflow-hidden rounded-tl-2xl border-l border-t border-[var(--lm-border)] bg-[var(--lm-bg-code)] shadow-[var(--lm-shadow-pop)]"
+    >
       <header className="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--lm-border)] bg-[var(--lm-bg-elevated)] px-3">
         <SquareTerminal size={15} className="text-[var(--lm-accent-text)]" />
         <span className="text-[12px] font-semibold text-[var(--lm-text-primary)]">项目终端</span>

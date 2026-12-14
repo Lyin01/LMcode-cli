@@ -32,6 +32,7 @@ import { renderDiffLines } from '#/tui/components/media/diff-preview';
 import type { DiffDisplayBlock, FileContentDisplayBlock } from '#/tui/reverse-rpc/types';
 import type { ColorPalette } from '#/tui/theme/colors';
 import { printableChar } from '#/tui/utils/printable-key';
+import { sanitizeTerminalLine } from '#/tui/utils/render-text';
 
 const ELLIPSIS = '…';
 
@@ -241,7 +242,7 @@ function buildFileContentBody(block: FileContentDisplayBlock, colors: ColorPalet
   const lines = highlighted.map(
     (line, i) => gutter(String(i + 1).padStart(4) + '  ') + line,
   );
-  const title = chalk.hex(colors.textStrong)(block.path);
+  const title = chalk.hex(colors.textStrong)(sanitizeTerminalLine(block.path));
   return { lines, title };
 }
 

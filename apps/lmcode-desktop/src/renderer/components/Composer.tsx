@@ -592,11 +592,16 @@ export function Composer({
         })
       return
     }
-    void executeSlashCommand(pending.text)
+    void executeSlashCommand(pending.text).then((handled) => {
+      if (!handled) {
+        void sendMessage(pending.text, [])
+      }
+    })
   }, [
     currentSessionId,
     executeSlashCommand,
     pendingCommand,
+    sendMessage,
     showNotice,
     takeComposerCommand,
   ])
@@ -608,7 +613,9 @@ export function Composer({
     const text = ta.value
     const pendingAttachments = attachmentsRef.current
     if ((!text.trim() && pendingAttachments.length === 0) || attachmentLoadCount > 0) return
-    if (/^\/[^\s/]+(?:\s|$)/.test(text.trim()) && pendingAttachments.length > 0) {
+    const isSlashCommand =
+      parseSkillSlashCommand(text, skills) !== null || parseDesktopSlashCommand(text) !== null
+    if (isSlashCommand && pendingAttachments.length > 0) {
       setAttachmentError('斜杠命令不能携带附件，请先移除附件或发送普通消息')
       return
     }
@@ -621,7 +628,7 @@ export function Composer({
     attachmentsRef.current = []
     setAttachments([])
     if (currentSessionId) clearComposerDraft(currentSessionId)
-    if (text.trim().startsWith('/')) {
+    if (isSlashCommand) {
       void executeSlashCommand(text)
     } else if (isStreaming && delivery === 'steer') {
       void steerMessage(text, pendingAttachments)
@@ -637,6 +644,7 @@ export function Composer({
     isStreaming,
     queueMessage,
     sendMessage,
+    skills,
     steerMessage,
   ])
 
@@ -677,7 +685,27 @@ export function Composer({
       slashDismissedRef.current = null
       slashTokenRef.current = ''
 
+      if (action.kind === 'complete') {
+        writeDraftText(action.text)
+        setHasDraft(Boolean(action.text.trim()))
+        ta?.setSelectionRange(action.text.length, action.text.length)
+        autoGrow()
+        ta?.focus()
+        return
+      }
+
+      if (attachmentsRef.current.length > 0) {
+        setAttachmentError('斜杠命令不能携带附件，请先移除附件或发送普通消息')
+        ta?.focus()
+        return
+      }
+
       if (action.kind === 'skill') {
+        if (isStreaming) {
+          showNotice('请先停止当前生成再运行技能。', 'error')
+          ta?.focus()
+          return
+        }
         writeDraftText('')
         setHasDraft(false)
         if (ta) ta.style.height = 'auto'
@@ -693,15 +721,6 @@ export function Composer({
         return
       }
 
-      if (action.kind === 'complete') {
-        writeDraftText(action.text)
-        setHasDraft(Boolean(action.text.trim()))
-        ta?.setSelectionRange(action.text.length, action.text.length)
-        autoGrow()
-        ta?.focus()
-        return
-      }
-
       writeDraftText('')
       setHasDraft(false)
       if (ta) ta.style.height = 'auto'
@@ -709,7 +728,7 @@ export function Composer({
       ta?.focus()
       void executeSlashCommand(action.command)
     },
-    [autoGrow, currentSessionId, executeSlashCommand, showNotice, writeDraftText],
+    [autoGrow, currentSessionId, executeSlashCommand, isStreaming, showNotice, writeDraftText],
   )
 
   const handleKeyDown = useCallback(

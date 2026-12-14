@@ -12,10 +12,17 @@ import { LMCODE_CDN_LATEST_URL } from '#/constant/app';
  *
  * `fetchImpl` is injectable for tests; defaults to the global `fetch`.
  */
+const CDN_FETCH_TIMEOUT_MS = 10_000;
+
 export async function fetchLatestVersionFromCdn(
   fetchImpl: typeof fetch = fetch,
 ): Promise<string> {
-  const response = await fetchImpl(LMCODE_CDN_LATEST_URL);
+  const response =
+    fetchImpl === fetch
+      ? await fetchImpl(LMCODE_CDN_LATEST_URL, {
+          signal: AbortSignal.timeout(CDN_FETCH_TIMEOUT_MS),
+        })
+      : await fetchImpl(LMCODE_CDN_LATEST_URL);
   if (!response.ok) {
     throw new Error(`GitHub Releases API returned HTTP ${response.status}`);
   }

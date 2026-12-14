@@ -9,7 +9,9 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::edit::{is_pure_crlf, write_back};
+use super::edit::{
+    MAX_EDIT_READ_BYTES, apply_mapped_replace, build_lf_view_with_map, is_pure_crlf,
+};
 use super::{Tool, resolve_path};
 
 pub struct MultiEditTool;
@@ -66,7 +68,8 @@ fn parse_edits(arguments: &Value) -> Result<Vec<EditSpec>, String> {
 }
 
 fn apply_edits(
-    mut content: String,
+    mut raw: String,
+    uses_crlf: bool,
     edits: &[EditSpec],
     path: &str,
 ) -> Result<(String, usize), String> {
@@ -78,9 +81,10 @@ fn apply_edits(
                 "{label}: old_string and new_string are identical; nothing to change. No edits were applied."
             ));
         }
-        let count = content.matches(&edit.old_string).count();
+        let (view, view_to_raw) = build_lf_view_with_map(&raw);
+        let count = view.matches(&edit.old_string).count();
         if count == 0 {
-            let diag = super::edit::diagnose_old_string_mismatch(&content, &edit.old_string);
+            let diag = super::edit::diagnose_old_string_mismatch(&view, &edit.old_string);
             return Err(format!(
                 "{label}: old_string not found in {path}. No edits were applied (the batch is atomic). \
                  Re-read the file and verify the exact text and whitespace; remember each edit operates on the result of the previous one.{diag}"
@@ -92,14 +96,22 @@ fn apply_edits(
                  Add more surrounding context to target one occurrence, or set replace_all=true. No edits were applied (the batch is atomic)."
             ));
         }
-        content = if edit.replace_all {
-            content.replace(&edit.old_string, &edit.new_string)
+        let replacement = if uses_crlf {
+            edit.new_string.replace('\n', "\r\n")
         } else {
-            content.replacen(&edit.old_string, &edit.new_string, 1)
+            edit.new_string.clone()
         };
+        raw = apply_mapped_replace(
+            &raw,
+            &view,
+            &view_to_raw,
+            &edit.old_string,
+            &replacement,
+            edit.replace_all,
+        );
         total += if edit.replace_all { count } else { 1 };
     }
-    Ok((content, total))
+    Ok((raw, total))
 }
 
 #[async_trait]
@@ -158,22 +170,24 @@ impl Tool for MultiEditTool {
             .as_str()
             .filter(|path| !path.is_empty())
             .ok_or("missing `path` argument")?;
-        if let Some(message) = crate::permission::sensitive_file_block(path) {
+        if let Some(message) = crate::permission::sensitive_file_block_in(path, cwd) {
             return Err(message);
         }
         let edits = parse_edits(arguments)?;
         let resolved = resolve_path(path, cwd);
-        let raw = match tokio::fs::read_to_string(&resolved).await {
-            Ok(raw) => raw,
+        match tokio::fs::metadata(&resolved).await {
+            Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(format!(
                     "{path} does not exist. MultiEdit only edits existing files; use Write to create a new file."
                 ));
             }
             Err(error) => return Err(format!("failed to read {path}: {error}")),
-        };
+        }
+        let raw_bytes = super::read_regular_file_bounded(&resolved, MAX_EDIT_READ_BYTES).await?;
+        let raw = String::from_utf8(raw_bytes)
+            .map_err(|error| format!("failed to read {path} as UTF-8: {error}"))?;
         let uses_crlf = is_pure_crlf(&raw);
-        let view = raw.replace("\r\n", "\n");
         let edits: Vec<EditSpec> = edits
             .into_iter()
             .map(|e| EditSpec {
@@ -183,6 +197,7 @@ impl Tool for MultiEditTool {
             })
             .collect();
         if let Some(anchor) = arguments.get("anchor").and_then(Value::as_str) {
+            let view = raw.replace("\r\n", "\n");
             let current = compute_anchor(&view);
             if current != anchor {
                 return Err(format!(
@@ -190,8 +205,8 @@ impl Tool for MultiEditTool {
                 ));
             }
         }
-        let (updated, replacements) = apply_edits(view, &edits, path)?;
-        write_back(&resolved, &updated, uses_crlf).await?;
+        let (updated, replacements) = apply_edits(raw, uses_crlf, &edits, path)?;
+        super::write_file_atomic(&resolved, updated.as_bytes()).await?;
         let edit_count = edits.len();
         let edit_word = if edit_count == 1 { "edit" } else { "edits" };
         let replacement_word = if replacements == 1 {

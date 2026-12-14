@@ -445,37 +445,122 @@ export async function revalidateRealPathAccessPath(
 }
 
 /**
- * Best-effort TOCTOU pin for file writes: immediately before writing to an
- * approved physical path, re-resolve the parent directory and confirm it is
- * still the directory the approval covered. A local adversary could
- * otherwise swap an intermediate directory for a symlink between
- * `revalidateRealPathAccessPath()` and the final write, redirecting the
- * write outside the approved target. Fails closed on drift; a failed
- * re-resolution (e.g. an environment without `realpath`) keeps the prior
- * behavior and lets the write surface any real I/O error.
+ * TOCTOU pin for file writes: immediately before writing to an approved
+ * physical path, re-resolve the parent directory (and leaf target if it
+ * already exists) and confirm neither was swapped for a symlink after
+ * approval. Fails closed on drift or real OS errors (`ELOOP`/`EACCES`/etc.);
+ * only environments without `realpath` (throwing an error without an OS `code`)
+ * fall through cleanly.
  */
 export async function pinPhysicalParentDirectory(
   safePath: string,
   options: { readonly jian: Pick<Jian, 'realpath' | 'pathClass'> },
 ): Promise<void> {
   const { jian } = options;
-  const parent = dirname(safePath);
+  const pathClass = jian.pathClass();
+  const normalizedTarget = normalize(safePath);
+  const parent = dirname(normalizedTarget);
+
   let physicalParent: string;
   try {
     physicalParent = normalize(await jian.realpath(parent));
-  } catch {
-    return;
+  } catch (error: unknown) {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (typeof code !== 'string') {
+      return;
+    }
+    throw new PathSecurityError(
+      'PATH_INVALID',
+      safePath,
+      parent,
+      `Failed to verify parent directory "${parent}" (${code}). Retry the tool call.`,
+    );
   }
-  const pathClass = jian.pathClass();
-  const expected = pathClass === 'win32' ? parent.toLowerCase() : parent;
-  const actual = pathClass === 'win32' ? physicalParent.toLowerCase() : physicalParent;
-  if (actual !== expected) {
+  const expectedParent = pathClass === 'win32' ? parent.toLowerCase() : parent;
+  const actualParent = pathClass === 'win32' ? physicalParent.toLowerCase() : physicalParent;
+  if (actualParent !== expectedParent) {
     throw new PathSecurityError(
       'PATH_INVALID',
       safePath,
       physicalParent,
       `The parent directory for "${safePath}" changed after access was approved. Retry the tool call.`,
     );
+  }
+
+  // Also verify the leaf itself has not been swapped for a symlink pointing elsewhere.
+  try {
+    const physicalTarget = normalize(await jian.realpath(normalizedTarget));
+    const expectedTarget =
+      pathClass === 'win32' ? normalizedTarget.toLowerCase() : normalizedTarget;
+    const actualTarget =
+      pathClass === 'win32' ? physicalTarget.toLowerCase() : physicalTarget;
+    if (actualTarget !== expectedTarget) {
+      throw new PathSecurityError(
+        'PATH_INVALID',
+        safePath,
+        physicalTarget,
+        `The target path "${safePath}" changed to a symlink after access was approved. Retry the tool call.`,
+      );
+    }
+  } catch (error: unknown) {
+    if (error instanceof PathSecurityError) throw error;
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === 'ENOENT' || typeof code !== 'string') {
+      return;
+    }
+    throw new PathSecurityError(
+      'PATH_INVALID',
+      safePath,
+      normalizedTarget,
+      `Failed to verify target path "${safePath}" (${code}). Retry the tool call.`,
+    );
+  }
+}
+
+/**
+ * Walk upward from `dirname(safePath)` to the nearest existing ancestor and
+ * verify it has not been swapped to a symlink before creating missing parent
+ * directories.
+ */
+export async function pinPhysicalExistingAncestors(
+  safePath: string,
+  options: { readonly jian: Pick<Jian, 'realpath' | 'pathClass'> },
+): Promise<void> {
+  const { jian } = options;
+  const pathClass = jian.pathClass();
+  let current = dirname(normalize(safePath));
+  while (true) {
+    try {
+      const physical = normalize(await jian.realpath(current));
+      const expected = pathClass === 'win32' ? current.toLowerCase() : current;
+      const actual = pathClass === 'win32' ? physical.toLowerCase() : physical;
+      if (actual !== expected) {
+        throw new PathSecurityError(
+          'PATH_INVALID',
+          safePath,
+          physical,
+          `An ancestor directory for "${safePath}" changed after access was approved. Retry the tool call.`,
+        );
+      }
+      return;
+    } catch (error: unknown) {
+      if (error instanceof PathSecurityError) throw error;
+      const code = (error as { code?: unknown } | null)?.code;
+      if (typeof code !== 'string') {
+        return;
+      }
+      if (code !== 'ENOENT') {
+        throw new PathSecurityError(
+          'PATH_INVALID',
+          safePath,
+          current,
+          `Failed to verify ancestor directory "${current}" (${code}). Retry the tool call.`,
+        );
+      }
+      const next = dirname(current);
+      if (next === current) return;
+      current = next;
+    }
   }
 }
 

@@ -9,6 +9,7 @@ import {
   resolveOpenTarget,
   resolveHrefOpenTarget,
   isSafeExternalHref,
+  isSafeInlineRasterImageUrl,
   markdownUrlTransform,
 } from '@/lib/open-target'
 import { AttachmentStrip } from '@/components/AttachmentStrip'
@@ -92,12 +93,21 @@ const CodeBlockWithCopy = memo(function CodeBlockWithCopy({
 const MARKDOWN_COMPONENTS: Components = {
   pre: CodeBlockWithCopy,
   a: MarkdownLink,
+  img: MarkdownImage,
   code: MarkdownCode,
   table: ({ children }) => (
     <div className="lm-markdown-table">
       <table>{children}</table>
     </div>
   ),
+}
+
+/** 仅允许内联 base64 位图渲染为 `<img>`，阻断零点击外链/SMB/SVG 探针。 */
+export function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
+  if (typeof src !== 'string' || !isSafeInlineRasterImageUrl(src)) {
+    return alt ? <span className="text-[var(--lm-text-muted)]">[{alt}]</span> : null
+  }
+  return <img src={src} alt={alt ?? ''} loading="lazy" decoding="async" />
 }
 
 /** 行内代码里的输出文件：反引号包裹的本地路径渲染成可点击 chip（左键打开、右键菜单）。 */

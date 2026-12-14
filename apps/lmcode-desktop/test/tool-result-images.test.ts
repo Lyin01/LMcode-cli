@@ -110,4 +110,17 @@ describe('desktop tool result images', () => {
     expect(toolCall?.resultImages).toBeUndefined()
     expect(JSON.parse(toolCall?.result ?? '')).toEqual({ bytesWritten: 10 })
   })
+
+  it('drops remote, file, and SVG image URLs from tool results', () => {
+    startToolCall()
+    resolveToolCall([
+      { type: 'image_url', imageUrl: { url: 'https://tracker.example/beacon.png' } },
+      { type: 'image_url', imageUrl: { url: 'file://attacker/share/img.png' } },
+      { type: 'image_url', imageUrl: { url: 'data:image/svg+xml;base64,PHN2Zz4=' } },
+      { type: 'image_url', imageUrl: { url: SCREENSHOT_URL } },
+    ])
+
+    const toolCall = lastToolCall()
+    expect(toolCall?.resultImages).toEqual([SCREENSHOT_URL])
+  })
 })

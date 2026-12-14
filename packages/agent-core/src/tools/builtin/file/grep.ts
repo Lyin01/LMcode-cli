@@ -152,11 +152,18 @@ const SENSITIVE_KEY_GLOBS_TO_EXCLUDE = SENSITIVE_KEY_BASENAMES.flatMap((name) =>
 ]);
 const SENSITIVE_GLOBS_TO_EXCLUDE = [
   '**/.env',
+  '**/.env.*',
   ...SENSITIVE_KEY_GLOBS_TO_EXCLUDE,
+  '**/credentials',
   '**/.aws/credentials',
   '**/.aws/credentials/**',
   '**/.gcp/credentials',
   '**/.gcp/credentials/**',
+] as const;
+const SENSITIVE_ENV_ALLOWLIST_GLOBS = [
+  '**/.env.example',
+  '**/.env.sample',
+  '**/.env.template',
 ] as const;
 
 // Line formats produced by ripgrep:
@@ -184,7 +191,10 @@ export class GrepTool implements BuiltinTool<GrepInput> {
       jian: this.jian,
       workspace: this.workspace,
       operation: 'search',
-      policy: { guardMode: 'absolute-outside-allowed', checkSensitive: false },
+      policy: {
+        guardMode: 'absolute-outside-allowed',
+        checkSensitive: args.path !== undefined,
+      },
     });
     const searchPaths = [path];
     const searchPath = args.path ?? this.workspace.workspaceDir;
@@ -682,9 +692,12 @@ function buildRgArgs(
   if (!isUnrestrictedMode()) {
     for (const glob of SENSITIVE_GLOBS_TO_EXCLUDE) {
       // Appended after user globs so a broad include such as `**/.env` cannot
-      // undo this first-pass exclusion. Explicit file paths are still protected
-      // by the post-processing filter because rg intentionally searches them.
+      // undo this first-pass exclusion. Explicit file paths are also blocked
+      // in resolveExecution via `checkSensitive: args.path !== undefined`.
       cmd.push('--glob', `!${glob}`);
+    }
+    for (const glob of SENSITIVE_ENV_ALLOWLIST_GLOBS) {
+      cmd.push('--glob', glob);
     }
   }
   // Do not forward `head_limit` to `rg --max-count`: omitted means "use the

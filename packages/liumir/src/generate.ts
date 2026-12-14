@@ -269,9 +269,11 @@ export async function generate(
       part.provider = provider.name;
     }
   }
-  const hasMeaningfulContent = message.content.some(
-    (part) => part.type !== 'text' || part.text.length > 0,
-  );
+  const hasMeaningfulContent = message.content.some((part) => {
+    if (part.type === 'text') return part.text.length > 0;
+    if (part.type === 'think') return part.think.length > 0 || part.encrypted !== undefined;
+    return true;
+  });
   if (!hasMeaningfulContent && message.toolCalls.length === 0) {
     throw new APIEmptyResponseError(
       `The API returned an empty response (no content, no tool calls). Provider: ${provider.name}, model: ${provider.modelName}`,

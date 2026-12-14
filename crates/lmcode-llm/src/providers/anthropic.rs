@@ -206,6 +206,7 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
             tokens.input_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
             tokens.cache_read_tokens = usage["cache_read_input_tokens"].as_u64();
             tokens.cache_creation_tokens = usage["cache_creation_input_tokens"].as_u64();
+            tokens.input_excludes_cache = true;
             summary.usage = Some(tokens);
         }
         "content_block_start" => {
@@ -218,6 +219,17 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
                         name: block["name"].as_str().unwrap_or_default().to_string(),
                         arguments: None,
                         stream_index: value["index"].as_u64(),
+                    })));
+            } else if block["type"] == "redacted_thinking"
+                && let Some(data) = block["data"].as_str().filter(|d| !d.is_empty())
+            {
+                state
+                    .pending
+                    .push_back(Ok(StreamedMessagePart::Content(ContentPart::Think {
+                        think: String::new(),
+                        encrypted: Some(data.to_string()),
+                        redacted: true,
+                        provider: Some("anthropic".to_string()),
                     })));
             }
         }
@@ -242,6 +254,8 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
                             ContentPart::Think {
                                 think: think.to_string(),
                                 encrypted: None,
+                                redacted: false,
+                                provider: Some("anthropic".to_string()),
                             },
                         )));
                     }
@@ -257,6 +271,8 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
                             ContentPart::Think {
                                 think: String::new(),
                                 encrypted: Some(signature.to_string()),
+                                redacted: false,
+                                provider: Some("anthropic".to_string()),
                             },
                         )));
                     }
@@ -281,10 +297,23 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
                 summary.finish_reason = Some(map_finish_reason(raw));
                 summary.raw_finish_reason = Some(raw.to_string());
             }
-            if let Some(output_tokens) = value["usage"]["output_tokens"].as_u64() {
+            let usage = &value["usage"];
+            if !usage.is_null() {
                 let mut summary = state.summary.lock().unwrap();
                 let mut tokens = summary.usage.unwrap_or_default();
-                tokens.output_tokens = output_tokens;
+                tokens.input_excludes_cache = true;
+                if let Some(input_tokens) = usage["input_tokens"].as_u64() {
+                    tokens.input_tokens = input_tokens;
+                }
+                if let Some(output_tokens) = usage["output_tokens"].as_u64() {
+                    tokens.output_tokens = output_tokens;
+                }
+                if let Some(cache_read) = usage["cache_read_input_tokens"].as_u64() {
+                    tokens.cache_read_tokens = Some(cache_read);
+                }
+                if let Some(cache_creation) = usage["cache_creation_input_tokens"].as_u64() {
+                    tokens.cache_creation_tokens = Some(cache_creation);
+                }
                 summary.usage = Some(tokens);
             }
         }
@@ -514,14 +543,34 @@ fn assistant_blocks(message: &Message) -> Vec<Value> {
     let mut blocks = Vec::new();
     for part in &message.content {
         match part {
-            ContentPart::Think { think, encrypted } => {
-                // Thinking blocks are preserved; the signature is included
-                // only when the provider supplied one.
-                let mut block = json!({ "type": "thinking", "thinking": think });
-                if let Some(signature) = encrypted {
-                    block["signature"] = json!(signature);
+            ContentPart::Think {
+                think,
+                encrypted,
+                redacted,
+                provider,
+            } => {
+                // Drop thinking/signature blocks minted by foreign providers
+                // (e.g. OpenAI Responses encrypted_content or Gemini thoughtSignature).
+                if provider.as_deref().is_some_and(|p| p != "anthropic") {
+                    continue;
                 }
-                blocks.push(block);
+                if *redacted {
+                    if let Some(data) = encrypted.as_deref().filter(|d| !d.is_empty()) {
+                        blocks.push(json!({ "type": "redacted_thinking", "data": data }));
+                    }
+                    continue;
+                }
+                if let Some(signature) = encrypted.as_deref().filter(|s| !s.is_empty()) {
+                    blocks.push(json!({
+                        "type": "thinking",
+                        "thinking": think,
+                        "signature": signature,
+                    }));
+                } else if !think.is_empty() {
+                    // Preserved for Anthropic-compatible gateways that stream
+                    // unsigned thinking blocks (api.anthropic.com always signs).
+                    blocks.push(json!({ "type": "thinking", "thinking": think }));
+                }
             }
             ContentPart::Text { text } if !text.is_empty() => {
                 blocks.push(json!({ "type": "text", "text": text }));
@@ -602,10 +651,14 @@ mod tests {
                 ContentPart::Think {
                     think: "signed".to_string(),
                     encrypted: Some("sig-1".to_string()),
+                    redacted: false,
+                    provider: Some("anthropic".to_string()),
                 },
                 ContentPart::Think {
                     think: "unsigned".to_string(),
                     encrypted: None,
+                    redacted: false,
+                    provider: None,
                 },
                 ContentPart::Text {
                     text: String::new(),
@@ -644,6 +697,8 @@ mod tests {
                     ContentPart::Think {
                         think: "trailing think".to_string(),
                         encrypted: Some("sig".to_string()),
+                        redacted: false,
+                        provider: Some("anthropic".to_string()),
                     },
                 ],
                 vec![],

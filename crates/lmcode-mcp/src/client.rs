@@ -196,6 +196,26 @@ impl StdioMcpClient {
             let value: Value = serde_json::from_str(&line).map_err(|error| {
                 McpError::Protocol(format!("invalid JSON from server: {error}"))
             })?;
+            // Server-initiated JSON-RPC request (carries both `id` and `method`,
+            // e.g. `ping` or `roots/list`): respond immediately so the server
+            // does not deadlock waiting for a client reply.
+            if let (Some(req_id), Some(req_method)) =
+                (value.get("id"), value.get("method").and_then(Value::as_str))
+            {
+                let reply = match req_method {
+                    "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
+                    "roots/list" => {
+                        json!({ "jsonrpc": "2.0", "id": req_id, "result": { "roots": [] } })
+                    }
+                    _ => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32601, "message": format!("Method not found: {req_method}") }
+                    }),
+                };
+                self.send_line(&reply).await?;
+                continue;
+            }
             if value.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }

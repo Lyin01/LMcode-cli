@@ -14,6 +14,7 @@ const ANSI_SGR = /\u001B\[[0-9;]*m/g;
 const PASTE_MARKER_RE = /\[paste #(\d+)(?: (?:\+\d+ lines|\d+ chars))?\]/g;
 const BRACKET_PASTE_START = '\u001B[200~';
 const BRACKET_PASTE_END = '\u001B[201~';
+const MAX_CONSUME_PASTE_BUFFER = 64 * 1024;
 
 // Kitty keyboard protocol CSI-u sequence: ESC [ keycode ; modifier[:eventType] u.
 // We intentionally match only the simple two-field form — enough to rewrite
@@ -258,19 +259,39 @@ export class CustomEditor extends Editor {
     // When a paste marker was just expanded, discard the trailing bracketed
     // paste data that the terminal sends alongside the Ctrl-V keystroke.
     if (this.consumingPaste) {
-      this.consumeBuffer += normalized;
-      if (this.consumeBuffer.includes(BRACKET_PASTE_END)) {
+      if (matchesKey(normalized, Key.ctrl('c')) || matchesKey(normalized, Key.escape)) {
         this.consumingPaste = false;
         this.consumeBuffer = '';
+      } else {
+        this.consumeBuffer += normalized;
+        const endIdx = this.consumeBuffer.indexOf(BRACKET_PASTE_END);
+        if (endIdx !== -1) {
+          const trailing = this.consumeBuffer.slice(endIdx + BRACKET_PASTE_END.length);
+          this.consumingPaste = false;
+          this.consumeBuffer = '';
+          if (trailing.length > 0) {
+            this.handleInput(trailing);
+          }
+        } else if (this.consumeBuffer.length > MAX_CONSUME_PASTE_BUFFER) {
+          // Retain only enough tail bytes to match a split BRACKET_PASTE_END marker.
+          this.consumeBuffer = this.consumeBuffer.slice(-BRACKET_PASTE_END.length);
+        }
+        return;
       }
-      return;
     }
 
     // If a bracketed paste arrives while the cursor sits on an existing
     // paste marker, expand that marker instead of pasting new content.
     if (normalized.includes(BRACKET_PASTE_START) && this.expandPasteMarkerAtCursor()) {
-      if (!normalized.includes(BRACKET_PASTE_END)) {
+      const endIdx = normalized.indexOf(BRACKET_PASTE_END);
+      if (endIdx === -1) {
         this.consumingPaste = true;
+        this.consumeBuffer = '';
+      } else {
+        const trailing = normalized.slice(endIdx + BRACKET_PASTE_END.length);
+        if (trailing.length > 0) {
+          this.handleInput(trailing);
+        }
       }
       return;
     }
@@ -288,16 +309,26 @@ export class CustomEditor extends Editor {
       }
       if (this.onPasteImage !== undefined) {
         const handler = this.onPasteImage;
-        void handler().then((handled) => {
-          if (!handled) {
-            super.handleInput.call(this, normalized);
-          }
-        });
+        void handler()
+          .catch(() => false)
+          .then((handled) => {
+            if (!handled) {
+              super.handleInput.call(this, normalized);
+            }
+          });
         return;
       }
     }
 
+    const clearSelectAll = (): void => {
+      if (this.selectAllActive) {
+        this.selectAllActive = false;
+        this.tui.requestRender();
+      }
+    };
+
     if (matchesKey(normalized, Key.ctrl('d'))) {
+      clearSelectAll();
       if (this.getText().length === 0) {
         this.onCtrlD?.();
         return;
@@ -305,37 +336,44 @@ export class CustomEditor extends Editor {
     }
 
     if (matchesKey(normalized, Key.ctrl('c'))) {
+      clearSelectAll();
       this.onCtrlC?.();
       return;
     }
 
     if (matchesKey(normalized, Key.ctrl('g'))) {
+      clearSelectAll();
       this.onOpenExternalEditor?.();
       return;
     }
 
     if (matchesKey(normalized, Key.ctrl('o'))) {
+      clearSelectAll();
       this.onToggleToolExpand?.();
       return;
     }
 
     if (matchesKey(normalized, Key.ctrl('e'))) {
+      clearSelectAll();
       if (this.onTogglePlanExpand?.() === true) return;
       // No plan to toggle — fall through to pi-tui's end-of-line.
     }
 
     if (matchesKey(normalized, Key.ctrl('s'))) {
+      clearSelectAll();
       this.onCtrlS?.();
       return;
     }
 
     if (matchesKey(normalized, 'shift+tab')) {
+      clearSelectAll();
       this.onShiftTab?.();
       return;
     }
 
     const newlineInput = getNewlineInput(normalized);
     if (newlineInput !== undefined) {
+      clearSelectAll();
       super.handleInput(newlineInput);
       return;
     }
@@ -348,6 +386,7 @@ export class CustomEditor extends Editor {
     }
 
     if (matchesKey(normalized, Key.escape)) {
+      clearSelectAll();
       if (this.hasAutocompleteActivity()) {
         this.cancelAutocompleteActivity();
         return;

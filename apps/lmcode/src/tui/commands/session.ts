@@ -1,5 +1,7 @@
-import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import type { Session } from '@lmcode-cli/lmcode-sdk';
@@ -109,7 +111,7 @@ export async function handleExportMdCommand(host: SlashCommandHost, args: string
 
     const trimmedArgs = args.trim();
     const outputPath = trimmedArgs.length > 0
-      ? resolve(trimmedArgs)
+      ? resolve(host.state.appState.workDir, trimmedArgs)
       : resolve(host.state.appState.workDir, defaultName);
 
     const md = buildExportMarkdown({
@@ -120,8 +122,7 @@ export async function handleExportMdCommand(host: SlashCommandHost, args: string
       now,
     });
 
-    await mkdir(dirname(outputPath), { recursive: true });
-    await writeFile(outputPath, md, 'utf-8');
+    await writeFileAtomicNoFollow(outputPath, md);
 
     const linked = toTerminalHyperlink(outputPath, pathToFileURL(outputPath).href);
     host.showNotice(`Exported ${String(context.history.length)} messages`, linked);
@@ -181,5 +182,39 @@ export async function handleInitCommand(host: SlashCommandHost): Promise<void> {
     host.failSessionRequest(`Init failed: ${msg}`);
   } finally {
     host.deferUserMessages = false;
+  }
+}
+
+async function writeFileAtomicNoFollow(outputPath: string, content: string): Promise<void> {
+  const dir = dirname(outputPath);
+  await mkdir(dir, { recursive: true });
+  try {
+    const stat = await lstat(outputPath);
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlink: ${outputPath}`);
+    }
+    if (stat.isDirectory()) {
+      throw new Error(`Target path is a directory: ${outputPath}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  const tmpPath = join(dir, `.lmcode-export-${randomBytes(8).toString('hex')}.tmp`);
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL;
+  const fh = await open(tmpPath, flags, 0o600);
+  try {
+    await fh.writeFile(content, 'utf-8');
+    await fh.sync();
+  } catch (error) {
+    await fh.close().catch(() => {});
+    await unlink(tmpPath).catch(() => {});
+    throw error;
+  }
+  await fh.close();
+  try {
+    await rename(tmpPath, outputPath);
+  } catch (error) {
+    await unlink(tmpPath).catch(() => {});
+    throw error;
   }
 }

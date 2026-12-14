@@ -3,6 +3,7 @@ import { Text } from '@earendil-works/pi-tui';
 import chalk from 'chalk';
 
 import type { ColorPalette } from '#/tui/theme/colors';
+import { sanitizeTerminalText } from '#/tui/utils/render-text';
 
 import type { ResultRenderer } from './types';
 import { PREVIEW_LINES } from './types';
@@ -68,7 +69,7 @@ export class TruncatedOutputComponent implements Component {
     this.hintFormatter = options.hintFormatter;
     this.colors = options.colors;
     const tint = options.isError ? chalk.hex(options.colors.error) : chalk.hex(options.colors.textDim);
-    const cleaned = trimTrailingEmptyLines(output.split('\n')).join('\n');
+    const cleaned = trimTrailingEmptyLines(sanitizeTerminalText(output).split('\n')).join('\n');
     const truncated =
       options.maxBytes === undefined
         ? cleaned

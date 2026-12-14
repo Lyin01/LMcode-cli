@@ -202,6 +202,38 @@ function readResponseOutputItem(
   return { type: 'other' };
 }
 
+function areJsonValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!areJsonValuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.hasOwn(objB, key) || !areJsonValuesEqual(objA[key], objB[key])) return false;
+  }
+  return true;
+}
+
+function isOfficialOpenAIBaseUrl(baseUrl: string | undefined): boolean {
+  if (baseUrl === undefined || baseUrl.trim().length === 0) return true;
+  try {
+    return new URL(baseUrl).hostname.toLowerCase() === 'api.openai.com';
+  } catch {
+    return false;
+  }
+}
+
 function responseStreamIndex(
   itemId: string | undefined,
   outputIndex: number | undefined,
@@ -654,7 +686,31 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
     response: AsyncIterable<RawObject>,
   ): AsyncGenerator<StreamedMessagePart> {
     const functionCallArgumentsByIndex = new Map<number | string, string>();
+    const streamIndexAliases = new Map<number | string, number | string>();
     let unindexedFunctionCallArguments: string | undefined;
+
+    const resolveAlias = (
+      itemId: string | undefined,
+      outputIndex: number | undefined,
+    ): number | string | undefined => {
+      if (itemId !== undefined && streamIndexAliases.has(itemId)) {
+        return streamIndexAliases.get(itemId);
+      }
+      if (outputIndex !== undefined && streamIndexAliases.has(outputIndex)) {
+        return streamIndexAliases.get(outputIndex);
+      }
+      return responseStreamIndex(itemId, outputIndex);
+    };
+
+    const registerStreamAliases = (
+      canonical: number | string | undefined,
+      itemId: string | undefined,
+      outputIndex: number | undefined,
+    ): void => {
+      if (canonical === undefined) return;
+      if (itemId !== undefined) streamIndexAliases.set(itemId, canonical);
+      if (outputIndex !== undefined) streamIndexAliases.set(outputIndex, canonical);
+    };
 
     const hasFunctionCallArguments = (streamIndex: number | string | undefined): boolean =>
       streamIndex === undefined
@@ -712,6 +768,18 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
       }
 
       if (!finalArguments.startsWith(accumulatedArguments)) {
+        // Some OpenAI Responses gateways canonicalize whitespace or key order
+        // when emitting `arguments.done` / `output_item.done`. Accept semantically
+        // equivalent JSON rather than failing a valid tool call.
+        try {
+          const parsedAccum = JSON.parse(accumulatedArguments) as unknown;
+          const parsedFinal = JSON.parse(finalArguments) as unknown;
+          if (areJsonValuesEqual(parsedAccum, parsedFinal)) {
+            return;
+          }
+        } catch {
+          // Not equivalent valid JSON — fall through to mismatch error.
+        }
         throw new ChatProviderError(
           `OpenAI Responses final function-call arguments for stream index ${formatResponseStreamIndex(
             streamIndex,
@@ -766,9 +834,10 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
             if (item.type === 'function_call') {
               // The Responses API routes streaming argument deltas via
               // `item_id`, which matches `item.id` on output_item.added.
-              // Preserve it so the generate loop can dispatch interleaved
-              // deltas across parallel function calls correctly.
+              // Alias both `item.itemId` and `outputIndex` to the canonical
+              // index so gateways that omit one on subsequent events still route.
               const streamIndex = responseStreamIndex(item.itemId, outputIndex);
+              registerStreamAliases(streamIndex, item.itemId, outputIndex);
               setFunctionCallArguments(streamIndex, item.arguments ?? '');
               const tc: ToolCall = {
                 type: 'function',
@@ -794,15 +863,15 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
               }
               yield thinkPart;
             } else if (item.type === 'function_call' && typeof item.arguments === 'string') {
-              const streamIndex = responseStreamIndex(item.itemId, outputIndex);
+              const streamIndex = resolveAlias(item.itemId, outputIndex);
               yield* yieldFinalArgumentsSuffix(streamIndex, item.arguments, type);
             }
             break;
           }
           case 'response.function_call_arguments.delta': {
             // `item_id` uniquely identifies the function_call output item this
-            // delta belongs to; use it as the streaming index.
-            const streamIndex = responseStreamIndex(
+            // delta belongs to; resolve via registered aliases when needed.
+            const streamIndex = resolveAlias(
               readStringField(chunk, 'item_id'),
               readNumberField(chunk, 'output_index'),
             );
@@ -820,7 +889,7 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
           }
           case 'response.function_call_arguments.done': {
             const functionArguments = requireStringField(chunk, 'arguments', type);
-            const streamIndex = responseStreamIndex(
+            const streamIndex = resolveAlias(
               readStringField(chunk, 'item_id'),
               readNumberField(chunk, 'output_index'),
             );
@@ -912,7 +981,11 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
     if (options.maxOutputTokens !== undefined) {
       this._generationKwargs.max_output_tokens = options.maxOutputTokens;
     }
-    if (options.promptCacheKey !== undefined && options.promptCacheKey.length > 0) {
+    if (
+      options.promptCacheKey !== undefined &&
+      options.promptCacheKey.length > 0 &&
+      isOfficialOpenAIBaseUrl(this._baseUrl)
+    ) {
       this._generationKwargs.prompt_cache_key = options.promptCacheKey;
     }
 

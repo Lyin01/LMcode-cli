@@ -57,6 +57,7 @@ export class RemoteManager {
   private starting: Promise<void> | undefined
   private mutationQueue: Promise<void> = Promise.resolve()
   private hostReleaseSession: ((sessionId: string) => Promise<void>) | undefined
+  private hostSessionActive: ((sessionId: string) => boolean) | undefined
 
   private serializeMutation<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.mutationQueue.then(fn, fn)
@@ -204,6 +205,10 @@ export class RemoteManager {
     this.hostReleaseSession = handler
   }
 
+  setHostSessionActive(checker: ((sessionId: string) => boolean) | undefined): void {
+    this.hostSessionActive = checker
+  }
+
   async close(): Promise<void> {
     await this.stopServer()
   }
@@ -240,6 +245,7 @@ export class RemoteManager {
       this.options.memoryStore,
       this.options.onConfigChanged,
       (sessionId) => this.hostReleaseSession?.(sessionId) ?? Promise.resolve(),
+      (sessionId) => this.hostSessionActive?.(sessionId) ?? false,
     )
     const server = new RemoteServer({
       bridge,

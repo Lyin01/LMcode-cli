@@ -149,6 +149,8 @@ impl GoalMode {
     }
 
     fn save(&self) {
+        use std::io::Write;
+
         let Some(path) = &self.path else {
             return;
         };
@@ -159,8 +161,31 @@ impl GoalMode {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(text) = serde_json::to_string_pretty(current) {
-            let _ = std::fs::write(path, text);
+        let Ok(text) = serde_json::to_string_pretty(current) else {
+            return;
+        };
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let tmp = parent.join(format!(
+            ".goal.tmp.{}.{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            let ok = file
+                .write_all(text.as_bytes())
+                .and_then(|()| file.sync_all())
+                .is_ok();
+            drop(file);
+            if !ok || std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
 
@@ -443,17 +468,8 @@ fn format_elapsed(ms: u64) -> String {
 }
 
 fn generate_goal_id() -> String {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mixed =
-        nanos ^ (nanos >> 33) ^ ((std::process::id() as u128) << 17) ^ ((counter as u128) << 41);
-    format!("goal-{:08x}", (mixed & 0xffff_ffff) as u32)
+    let raw = uuid::Uuid::new_v4().simple().to_string();
+    format!("goal-{}", &raw[..8])
 }
 
 fn now_secs() -> u64 {

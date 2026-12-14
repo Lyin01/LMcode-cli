@@ -91,6 +91,7 @@ import { TurnFlow } from './turn';
 import {
   GENERATE_MODEL_ALIAS,
   GENERATE_REQUEST_LOG_CONTEXT,
+  GENERATE_TRACK_MEDIA_WATERMARK,
   LiumirLLM,
   type GenerateOptionsWithRequestLog,
 } from './turn/liumir-llm';
@@ -360,8 +361,11 @@ export class Agent {
       const mediaToolResultImageLimit = this.lmcodeConfig?.loopControl?.mediaToolResultImageLimit;
       const effectiveToolImageLimit =
         mediaToolResultImageLimit ?? DEFAULT_MEDIA_TOOL_RESULT_IMAGE_LIMIT;
+      const trackMediaWatermark =
+        options !== undefined &&
+        (options as Record<string, unknown>)[GENERATE_TRACK_MEDIA_WATERMARK] === true;
       let evictToolImagesBeforeIndex: number | undefined;
-      if (mediaBudgetBytes > 0 && effectiveToolImageLimit >= 2) {
+      if (trackMediaWatermark && mediaBudgetBytes > 0 && effectiveToolImageLimit >= 2) {
         if (history.length < this.mediaToolImageWatermark) {
           this.mediaToolImageWatermark = 0;
         }

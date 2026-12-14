@@ -52,6 +52,7 @@ export interface LifecycleControllerHost {
 export class LifecycleController {
   private signalCleanupHandlers: Array<() => void> = [];
   private ccConnectPollTimer: ReturnType<typeof setInterval> | undefined;
+  private ccConnectRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   private memoryIdleTimer: ReturnType<typeof setTimeout> | undefined;
   private lastMemoryExtractionTime = 0;
   private terminalFocusTrackingDispose: (() => void) | undefined;
@@ -134,10 +135,18 @@ export class LifecycleController {
       clearInterval(this.ccConnectPollTimer);
       this.ccConnectPollTimer = undefined;
     }
+    if (this.ccConnectRefreshTimer !== undefined) {
+      clearTimeout(this.ccConnectRefreshTimer);
+      this.ccConnectRefreshTimer = undefined;
+    }
   }
 
   refreshCcStatus(): void {
-    setTimeout(() => {
+    if (this.ccConnectRefreshTimer !== undefined) {
+      clearTimeout(this.ccConnectRefreshTimer);
+    }
+    this.ccConnectRefreshTimer = setTimeout(() => {
+      this.ccConnectRefreshTimer = undefined;
       void checkCcConnectActive().then((active) => {
         this.host.state.appState.ccConnectActive = active;
       });

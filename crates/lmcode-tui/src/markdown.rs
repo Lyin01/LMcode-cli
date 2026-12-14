@@ -199,7 +199,7 @@ pub fn wrap_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Line<'static>>
     for span in spans {
         let style = span.style;
         for character in span.content.chars() {
-            let character_width = UnicodeWidthChar::width(character).unwrap_or(1).max(1);
+            let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
             if current_width + character_width > width && current_width > 0 {
                 lines.push(Line::from(std::mem::take(&mut current)));
                 current_width = 0;

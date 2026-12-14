@@ -25,6 +25,7 @@ import type {
 import type { Command } from 'commander';
 
 import { createLmcodeHostIdentity } from '#/cli/version';
+import { sanitizeTerminalLine } from '#/tui/utils/render-text';
 import { detectShellEnvironment } from '#/utils/process/shell-env';
 
 interface WritableLike {
@@ -49,6 +50,7 @@ export interface ExportDeps {
   readonly stdout: WritableLike;
   readonly stderr: WritableLike;
   readonly exit: (code: number) => never;
+  readonly close?: () => Promise<void>;
 }
 
 export interface ExportOptions {
@@ -62,42 +64,60 @@ export async function handleExport(
   output: string | undefined,
   opts: ExportOptions,
 ): Promise<void> {
-  const requestedId = normalizeOptionalSessionId(sessionId);
-  const previousSummary = requestedId === undefined ? await findPreviousSession(deps) : undefined;
-
-  let resolvedId: string;
-  if (requestedId !== undefined) {
-    resolvedId = requestedId;
-  } else {
-    if (previousSummary === undefined) {
-      deps.stderr.write('未找到可导出的历史会话。\n');
-      deps.exit(1);
-    }
-    resolvedId = previousSummary.id;
-    if (!opts.yes) {
-      const confirmed = await deps.confirmPreviousSession(toPreviousSessionSummary(previousSummary));
-      if (!confirmed) {
-        deps.stdout.write('导出已取消。\n');
-        return;
+  try {
+    const requestedId = normalizeOptionalSessionId(sessionId);
+    let previousSummary: SessionSummary | undefined;
+    if (requestedId === undefined) {
+      try {
+        previousSummary = await findPreviousSession(deps);
+      } catch (error) {
+        deps.stderr.write(`${sanitizeTerminalLine(errorMessage(error))}\n`);
+        deps.exit(1);
       }
     }
-  }
 
-  try {
-    const installSource = await deps.getInstallSource();
-    const shellEnv = deps.getShellEnv();
-    const result = await deps.exportSession({
-      id: resolvedId,
-      version: deps.version,
-      installSource,
-      shellEnv,
-      ...(output === undefined ? {} : { outputPath: output }),
-      ...(opts.includeGlobalLog ? { includeGlobalLog: true } : {}),
-    });
-    deps.stdout.write(`${result.zipPath}\n`);
-  } catch (error) {
-    deps.stderr.write(`${errorMessage(error)}\n`);
-    deps.exit(1);
+    let resolvedId: string;
+    if (requestedId !== undefined) {
+      resolvedId = requestedId;
+    } else {
+      if (previousSummary === undefined) {
+        deps.stderr.write('未找到可导出的历史会话。\n');
+        deps.exit(1);
+      }
+      resolvedId = previousSummary.id;
+      if (!opts.yes) {
+        let confirmed: boolean;
+        try {
+          confirmed = await deps.confirmPreviousSession(toPreviousSessionSummary(previousSummary));
+        } catch (error) {
+          deps.stderr.write(`${sanitizeTerminalLine(errorMessage(error))}\n`);
+          deps.exit(1);
+        }
+        if (!confirmed) {
+          deps.stdout.write('导出已取消。\n');
+          return;
+        }
+      }
+    }
+
+    try {
+      const installSource = await deps.getInstallSource();
+      const shellEnv = deps.getShellEnv();
+      const result = await deps.exportSession({
+        id: resolvedId,
+        version: deps.version,
+        installSource,
+        shellEnv,
+        ...(output === undefined ? {} : { outputPath: output }),
+        ...(opts.includeGlobalLog ? { includeGlobalLog: true } : {}),
+      });
+      deps.stdout.write(`${sanitizeTerminalLine(result.zipPath)}\n`);
+    } catch (error) {
+      deps.stderr.write(`${sanitizeTerminalLine(errorMessage(error))}\n`);
+      deps.exit(1);
+    }
+  } finally {
+    await deps.close?.().catch(() => {});
   }
 }
 
@@ -160,6 +180,13 @@ function createDefaultExportDeps(overrides: Partial<ExportDeps> = {}): ExportDep
     stdout: overrides.stdout ?? process.stdout,
     stderr: overrides.stderr ?? process.stderr,
     exit: overrides.exit ?? ((code: number) => process.exit(code)),
+    close:
+      overrides.close ??
+      (async () => {
+        if (harnessPromise === undefined) return;
+        const harness = await harnessPromise.catch(() => undefined);
+        await harness?.close({ extractMemories: false });
+      }),
   };
 }
 
@@ -185,9 +212,14 @@ function normalizeOptionalSessionId(sessionId: string | undefined): string | und
 }
 
 async function confirmPreviousSession(summary: PreviousSessionSummary): Promise<boolean> {
+  if (!process.stdin.isTTY) {
+    throw new Error('非交互式终端下导出历史会话需要显式指定 sessionId 或传入 --yes。');
+  }
   const rl = createInterface({ input: process.stdin, output: process.stderr });
   try {
-    const title = summary.title === undefined ? summary.sessionId : `${summary.title} (${summary.sessionId})`;
+    const safeId = sanitizeTerminalLine(summary.sessionId);
+    const title =
+      summary.title === undefined ? safeId : `${sanitizeTerminalLine(summary.title)} (${safeId})`;
     const answer = await rl.question(`导出历史会话 "${title}"？[Y/n] `);
     const trimmed = answer.trim().toLowerCase();
     return trimmed === '' || trimmed === 'y' || trimmed === 'yes';

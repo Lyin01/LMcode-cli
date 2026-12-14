@@ -15,6 +15,7 @@ use super::Tool;
 
 const MAX_FETCH_BYTES: usize = 5 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
+const FETCH_OVERALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How fetched content relates to the original response body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +98,10 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_blocked_ipv4(v4);
     }
+    // Deprecated IPv4-compatible IPv6 addresses (`::a.b.c.d`)
+    if let Some(v4) = ip.to_ipv4() {
+        return is_blocked_ipv4(v4);
+    }
     let segments = ip.segments();
     ip.is_loopback()
         || ip.is_unspecified()
@@ -109,6 +114,23 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         || (segments[0] & 0xffc0) == 0xfec0
         // Documentation (2001:db8::/32)
         || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        // NAT64 well-known prefix (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+        || (segments[0] == 0x0064
+            && segments[1] == 0xff9b
+            && (segments[2] == 0x0001
+                || (segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0)))
+        // IPv4-translated (::ffff:0:0:0/96)
+        || (segments[0] == 0
+            && segments[1] == 0
+            && segments[2] == 0
+            && segments[3] == 0
+            && segments[4] == 0xffff
+            && segments[5] == 0)
+        // 6to4 (2002::/16) and Teredo (2001::/32) can embed arbitrary private IPv4 targets
+        || segments[0] == 0x2002
+        || (segments[0] == 0x2001 && segments[1] == 0x0000)
+        // Discard-only (100::/64)
+        || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0)
 }
 
 pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
@@ -252,20 +274,35 @@ impl Tool for FetchUrlTool {
                 false
             }
         };
+        let deadline = tokio::time::Instant::now() + FETCH_OVERALL_TIMEOUT;
         let response = {
             let mut hops = 0usize;
             loop {
-                let (host, addrs) = resolve_public_target(&current, allow_private).await?;
+                let (host, addrs) = tokio::time::timeout_at(
+                    deadline,
+                    resolve_public_target(&current, allow_private),
+                )
+                .await
+                .map_err(|_| format!("Timed out resolving URL: {current}"))??;
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(format!("Timed out fetching URL: {current}"));
+                }
                 let client = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(30))
+                    .timeout(remaining)
+                    .no_proxy()
                     .user_agent("lmcode-rust/0.1")
                     .redirect(reqwest::redirect::Policy::none())
                     .resolve_to_addrs(&host, &addrs)
                     .build()
                     .map_err(|error| format!("Failed to initialize HTTP client: {error}"))?;
-                let response = client.get(current.clone()).send().await.map_err(|error| {
-                    format!("Failed to fetch URL due to network error: {current}. {error}")
-                })?;
+                let response =
+                    tokio::time::timeout_at(deadline, client.get(current.clone()).send())
+                        .await
+                        .map_err(|_| format!("Timed out fetching URL: {current}"))?
+                        .map_err(|error| {
+                            format!("Failed to fetch URL due to network error: {current}. {error}")
+                        })?;
                 if response.status().is_redirection() {
                     if hops >= MAX_REDIRECT_HOPS {
                         return Err(format!(
@@ -282,9 +319,15 @@ impl Tool for FetchUrlTool {
                             response.status().as_u16()
                         ));
                     };
-                    current = current
+                    let next = current
                         .join(location)
                         .map_err(|error| format!("Invalid redirect URL: {error}"))?;
+                    if current.scheme() == "https" && next.scheme() == "http" {
+                        return Err(
+                            "refusing to follow redirect downgrade from https to http".to_string()
+                        );
+                    }
+                    current = next;
                     hops += 1;
                     continue;
                 }
@@ -315,7 +358,10 @@ impl Tool for FetchUrlTool {
             .to_ascii_lowercase();
         let mut bytes: Vec<u8> = Vec::new();
         let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
+        while let Some(chunk) = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .map_err(|_| format!("Timed out reading response body: {current}"))?
+        {
             let chunk = chunk.map_err(|error| {
                 format!("Failed to fetch URL due to network error: {current}. {error}")
             })?;
@@ -682,5 +728,22 @@ mod tests {
                 "expected SSRF block for {blocked}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn blocks_embedded_ipv4_and_special_ipv6_ssrf_ranges() {
+        for addr in [
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::10.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "2002:7f00:0001::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "100::1",
+        ] {
+            let ip: std::net::Ipv6Addr = addr.parse().unwrap();
+            assert!(is_blocked_ipv6(ip), "expected blocked IPv6: {addr}");
+        }
+        let public_v6: std::net::Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        assert!(!is_blocked_ipv6(public_v6));
     }
 }

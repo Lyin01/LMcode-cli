@@ -12,6 +12,7 @@
 
 import { createInterface } from "node:readline";
 import { rm } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve } from "node:path";
 
 import {
   LmcodeHarness,
@@ -158,7 +159,7 @@ interface TokenUsage {
 
 // ─── Writer ───────────────────────────────────────────────────────────────
 
-class ClaudeStreamJsonWriter {
+export class ClaudeStreamJsonWriter {
   private sessionId = "";
   private msgCounter = 0;
   private pendingText = "";
@@ -300,10 +301,11 @@ class ClaudeStreamJsonWriter {
       result: summary,
       session_id: this.sessionId,
     };
-    if (usage && (usage.input > 0 || usage.output > 0)) {
+    const effectiveUsage = usage ?? this.tokenUsage;
+    if (effectiveUsage.input > 0 || effectiveUsage.output > 0) {
       event.usage = {
-        input_tokens: usage.input,
-        output_tokens: usage.output,
+        input_tokens: effectiveUsage.input,
+        output_tokens: effectiveUsage.output,
       };
     }
     this.writeJson(event);
@@ -370,19 +372,48 @@ async function* readStdinMessages(): AsyncGenerator<StdinMessage> {
     const trimmed = line.trim();
     if (!trimmed) continue;
 
-    let msg: StdinMessage;
+    let parsed: unknown;
     try {
-      msg = JSON.parse(trimmed) as StdinMessage;
+      parsed = JSON.parse(trimmed);
     } catch {
       log.warn("stream-json: failed to parse stdin line", { line: trimmed.slice(0, 200) });
       continue;
     }
 
-    if (msg.type === "user" || msg.type === "control_response") {
-      yield msg;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      log.warn("stream-json: ignoring non-object stdin payload");
+      continue;
+    }
+
+    const record = parsed as Record<string, unknown>;
+    if (record["type"] === "user") {
+      const message = record["message"];
+      if (
+        typeof message === "object" &&
+        message !== null &&
+        (typeof (message as { content?: unknown }).content === "string" ||
+          Array.isArray((message as { content?: unknown }).content))
+      ) {
+        yield parsed as StdinUserMessage;
+      } else {
+        log.warn("stream-json: ignoring malformed user message on stdin");
+      }
+    } else if (record["type"] === "control_response") {
+      const response = record["response"];
+      if (
+        typeof response === "object" &&
+        response !== null &&
+        typeof (response as { request_id?: unknown }).request_id === "string" &&
+        typeof (response as { response?: unknown }).response === "object" &&
+        (response as { response?: unknown }).response !== null
+      ) {
+        yield parsed as StdinControlResponse;
+      } else {
+        log.warn("stream-json: ignoring malformed control_response on stdin");
+      }
     } else {
       log.debug("stream-json: ignoring unknown stdin message type", {
-        type: (msg as { type?: string }).type,
+        type: typeof record["type"] === "string" ? record["type"] : undefined,
       });
     }
   }
@@ -390,12 +421,16 @@ async function* readStdinMessages(): AsyncGenerator<StdinMessage> {
 
 /** Extract plain text from a Claude Code-style user message. */
 function extractUserText(msg: StdinUserMessage): string {
-  const content = msg.message.content;
+  const content = msg.message?.content;
   if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
   // Multimodal: extract text parts only
   return content
-    .filter((b): b is { type: "text"; text: string } => b.type === "text")
-    .map((b) => b.text ?? "")
+    .filter(
+      (b): b is { type: "text"; text: string } =>
+        typeof b === "object" && b !== null && b.type === "text" && typeof b.text === "string",
+    )
+    .map((b) => b.text)
     .join("\n");
 }
 
@@ -462,6 +497,31 @@ export async function runStreamJson(opts: StreamJsonOptions): Promise<void> {
   // Subagent id → name mapping (completed/failed events only carry id).
   const subagentNames = new Map<string, string>();
 
+  const rejectAllPendingApprovals = (feedback: string): void => {
+    for (const [, pending] of pendingApprovals) {
+      pending.resolve({ decision: "rejected", feedback });
+    }
+    pendingApprovals.clear();
+  };
+
+  let cleanedUp = false;
+  const cleanupResources = async (): Promise<void> => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    rejectAllPendingApprovals("会话已结束");
+    try {
+      if (session) {
+        const current = session;
+        session = undefined;
+        await current.close();
+      }
+      await harness.close();
+    } catch {
+      // Best-effort cleanup
+    }
+  };
+  const uninstallTerminationHandlers = installStreamJsonTerminationHandlers(cleanupResources);
+
   try {
     await harness.ensureConfigFile();
     const config = await harness.getConfig();
@@ -491,26 +551,30 @@ export async function runStreamJson(opts: StreamJsonOptions): Promise<void> {
             });
             log.info("stream-json: resumed session", { sessionId: session.id });
           } catch (err) {
-            // The session is in an inconsistent state: either the directory
-            // exists without an index entry, or the index has a stale entry
-            // pointing to a missing directory.  We need to clean up BOTH
-            // before createSession can succeed (it checks index first, then
-            // the directory — either will block creation).
-            log.warn("stream-json: resume failed, repairing session", {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            const isRecoverableCorruptSession =
+              /ENOENT|not found|corrupt|invalid json|unexpected end|index|session.*missing/i.test(
+                errMsg,
+              );
+            if (!isRecoverableCorruptSession) {
+              // Do not wipe persisted user sessions on transient config, I/O, or permission errors.
+              throw err;
+            }
+            log.warn("stream-json: resume failed due to missing/corrupt session, repairing", {
               sessionKey,
-              error: String(err),
+              error: errMsg,
             });
 
-            // Route 1: deleteSession — works when index entry and directory
-            // both exist (the normal path).
             await harness.deleteSession(sessionKey).catch(() => {});
 
-            // Route 2: if the directory exists but the index entry was
-            // already missing, deleteSession won't touch it (it needs the
-            // index entry).  Remove it directly.
             const orphanDir = existing[0]?.sessionDir;
             if (orphanDir) {
-              await rm(orphanDir, { recursive: true, force: true }).catch(() => {});
+              const sessionsRoot = resolve(join(homeDir, "sessions"));
+              const resolvedOrphan = resolve(orphanDir);
+              const rel = relative(sessionsRoot, resolvedOrphan);
+              if (rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel)) {
+                await rm(resolvedOrphan, { recursive: true, force: true }).catch(() => {});
+              }
             }
 
             const model = opts.model ?? config.defaultModel;
@@ -696,7 +760,7 @@ export async function runStreamJson(opts: StreamJsonOptions): Promise<void> {
         // All other event types are silently ignored.
       });
 
-      session!.prompt(userText).catch((error: unknown) => {
+      session!.prompt(userText).catch(async (error: unknown) => {
         const msg = error instanceof Error ? error.message : String(error);
         // Orphaned tool_calls in session history — recreate the session
         // so the next message starts fresh.
@@ -705,10 +769,10 @@ export async function runStreamJson(opts: StreamJsonOptions): Promise<void> {
             sessionId: session?.id,
             error: msg,
           });
-          // Close and delete in the background, fire-and-forget.
-          void session?.close().catch(() => {});
-          void harness.deleteSession(sessionKey).catch(() => {});
+          const staleSession = session;
           session = undefined;
+          await staleSession?.close({ extractMemories: false }).catch(() => {});
+          await harness.deleteSession(sessionKey).catch(() => {});
           finish(new Error("会话已自动重置，请重新发送你的消息。"));
           return;
         }
@@ -753,6 +817,11 @@ export async function runStreamJson(opts: StreamJsonOptions): Promise<void> {
         });
     }
 
+    // Stdin closed: no further `control_response` messages can ever arrive.
+    // Reject any pending approvals BEFORE awaiting `turnQueue` so shutdown
+    // cannot deadlock waiting on an approval that can never be answered.
+    rejectAllPendingApprovals("输入流已关闭");
+
     // Drain any in-flight turns before shutting down after stdin closes.
     await turnQueue;
   } catch (error) {
@@ -760,25 +829,15 @@ export async function runStreamJson(opts: StreamJsonOptions): Promise<void> {
     writer.emitResult("error", error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
   } finally {
-    // Reject any pending approvals so the core doesn't hang on shutdown.
-    for (const [, pending] of pendingApprovals) {
-      pending.resolve({ decision: "rejected", feedback: "会话已结束" });
-    }
-    pendingApprovals.clear();
+    uninstallTerminationHandlers();
+    rejectAllPendingApprovals("会话已结束");
 
     // Emit resume hint so user knows how to continue
     if (currentSessionId) {
       writer.emitResumeHint(sessionKey);
     }
 
-    try {
-      if (session) {
-        await session.close();
-      }
-      await harness.close();
-    } catch {
-      // Best-effort cleanup
-    }
+    await cleanupResources();
   }
 }
 

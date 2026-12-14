@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import * as path from 'node:path'
 
 /**
@@ -57,15 +57,16 @@ export function runTaskkill(
   return new Promise((resolve) => {
     // Resolve taskkill.exe from SystemRoot instead of relying on PATH: some
     // minimal environments (CI shells, service accounts) strip System32.
+    const systemRoot = process.env['SystemRoot']?.trim() || 'C:\\Windows'
     const taskkillPath = path.join(
-      process.env['SystemRoot'] ?? 'C:\\Windows',
+      systemRoot,
       'System32',
       'taskkill.exe',
     )
     const args = ['/PID', String(pid), '/T']
     if (force) args.push('/F')
     let settled = false
-    let killer: ReturnType<typeof spawn> | undefined
+    let killer: ChildProcess | undefined
     const settle = (result: boolean): void => {
       if (settled) return
       settled = true
@@ -122,7 +123,7 @@ async function signalProcessTree(
   // The terminal was spawned detached, so it leads its own process group:
   // signal the negative PID to reach every descendant at once.
   const signal: NodeJS.Signals = force ? 'SIGKILL' : 'SIGTERM'
-  if (typeof child.pid === 'number') {
+  if (typeof child.pid === 'number' && child.pid > 0) {
     try {
       options.killProcess(-child.pid, signal)
       return true
@@ -130,6 +131,7 @@ async function signalProcessTree(
       // Fall back to the direct child when a process group is unavailable.
     }
   }
+  if (hasExited(child)) return false
   return child.kill(signal)
 }
 
@@ -154,16 +156,37 @@ export async function terminateChildProcessTree(
     spawnProcess: options.spawnProcess ?? spawn,
   }
 
+  let exitedSettled = false
+  void exited.then(
+    () => {
+      exitedSettled = true
+    },
+    () => {
+      exitedSettled = true
+    },
+  )
+
   try {
     child.stdin?.end()
   } catch {
     // A closed stdin is equivalent to the graceful shutdown signal already
     // being delivered.
   }
-  if (hasExited(child)) return
+  if (hasExited(child)) {
+    // Allow an already-resolved `exited` promise to settle in the microtask queue.
+    // On POSIX, if the direct shell exited while detached grandchildren still hold
+    // stdio open (`exited` pending), continue to signal the process group (-pid).
+    await Promise.resolve()
+    if (exitedSettled || normalized.platform === 'win32') return
+  }
 
-  await signalProcessTree(child, false, normalized)
-  if (await waitForExit(exited, normalized.gracefulTimeoutMs)) return
+  const gracefulSignaled = await signalProcessTree(child, false, normalized)
+  const gracefulWaitMs =
+    !gracefulSignaled && normalized.platform === 'win32' && !hasExited(child)
+      ? 0
+      : normalized.gracefulTimeoutMs
+  if (gracefulWaitMs > 0 && (await waitForExit(exited, gracefulWaitMs))) return
+  if (gracefulWaitMs === 0 && exitedSettled) return
 
   await signalProcessTree(child, true, normalized)
   if (await waitForExit(exited, normalized.forceTimeoutMs)) return

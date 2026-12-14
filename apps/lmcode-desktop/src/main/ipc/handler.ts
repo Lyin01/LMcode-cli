@@ -151,6 +151,8 @@ import {
 interface SessionEntry {
   session: Session
   unsubscribeEvent: () => void
+  /** Aborted when the session is released or the desktop registration closes. */
+  abortController: AbortController
   /** Last IPC/event activity; drives idle-session reclamation. */
   lastActivityAt: number
   /** True between turn start and end events; a pending turn must not be reclaimed. */
@@ -184,6 +186,7 @@ export interface RemoteController {
   regenerateToken(): Promise<RemoteState>
   dropSession(sessionId: string): void
   setHostReleaseSession(handler: ((sessionId: string) => Promise<void>) | undefined): void
+  setHostSessionActive?(checker: ((sessionId: string) => boolean) | undefined): void
 }
 
 /**
@@ -345,6 +348,7 @@ export function registerAllHandlers(
     const prior = activeSessions.get(session.id)
     if (prior) {
       sessionEventBatcher.flushSession(session.id)
+      prior.abortController.abort()
       prior.unsubscribeEvent()
       activeSessions.delete(session.id)
       hub.settleSession(session.id)
@@ -383,6 +387,7 @@ export function registerAllHandlers(
     activeSessions.set(session.id, {
       session,
       unsubscribeEvent,
+      abortController: new AbortController(),
       lastActivityAt: Date.now(),
       turnActive: false,
       historyRevision: 0,
@@ -460,6 +465,7 @@ export function registerAllHandlers(
       return existing
     }
     if (existing) {
+      existing.abortController.abort()
       existing.unsubscribeEvent()
       activeSessions.delete(sessionId)
     }
@@ -488,6 +494,7 @@ export function registerAllHandlers(
     sessionEventBatcher.flushSession(sessionId)
     const entry = activeSessions.get(sessionId)
     if (entry) {
+      entry.abortController.abort()
       entry.unsubscribeEvent()
       activeSessions.delete(sessionId)
       try {
@@ -865,7 +872,9 @@ export function registerAllHandlers(
       // `session.compact()` only acknowledges the *begin* of an asynchronous
       // summarization worker; wait for the session's own events so the renderer
       // never reports a completion that has not happened.
-      return await compactSessionAndWait(entry.session, instruction)
+      return await compactSessionAndWait(entry.session, instruction, {
+        signal: entry.abortController.signal,
+      })
     },
     compactSessionArgsSchema,
   )
@@ -1004,6 +1013,23 @@ export function registerAllHandlers(
   })
 
   secureInvoke('lmcode:installComputerUseDriver', async (): Promise<ComputerUseInstallResult> => {
+    if (closing || (typeof mainWindow.isDestroyed === 'function' && mainWindow.isDestroyed())) {
+      return { ok: false, output: '窗口已关闭，已取消安装。' }
+    }
+    if (typeof dialog.showMessageBox === 'function') {
+      const choice = await dialog.showMessageBox(mainWindow, {
+        type: 'warning',
+        title: '安装桌面操控驱动',
+        message: '确认下载并安装桌面操控驱动（cua-driver）？',
+        detail: '安装过程将从远程源下载并执行外部安装脚本。仅在你信任此操作时继续。',
+        buttons: ['确认安装', '取消'],
+        defaultId: 1,
+        cancelId: 1,
+      })
+      if (choice.response !== 0) {
+        return { ok: false, output: '已取消安装。' }
+      }
+    }
     const result = await installComputerUseDriver()
     auditLog?.info('desktop critical operation completed', {
       operation: 'computer-use.install-driver',
@@ -1255,6 +1281,8 @@ export function registerAllHandlers(
   secureInvoke(
     'lmcode:writeTerminal',
     (_event, sessionId: string, input: string): void => {
+      const entry = activeSessions.get(sessionId)
+      if (entry !== undefined) entry.lastActivityAt = Date.now()
       terminalManager.write(sessionId, input)
     },
     writeTerminalArgsSchema,
@@ -1359,6 +1387,10 @@ export function registerAllHandlers(
       await teardownSession(sessionId, 'close', async () => {
         // Local desktop resources only; the remote caller owns harness close/delete.
       })
+    })
+    remote.setHostSessionActive?.((sessionId) => {
+      const entry = activeSessions.get(sessionId)
+      return entry !== undefined && !entry.session.isClosed
     })
 
     secureInvoke('lmcode:getRemoteState', async (): Promise<RemoteState> => {
@@ -1597,11 +1629,22 @@ export function registerAllHandlers(
     if (entry.turnActive) return false
     // An approval/question the user still has to answer pins the session.
     if (hub.hasPendingForSession(sessionId)) return false
+    // A live project terminal (e.g. dev server / watcher) pins the session.
+    if (terminalManager.isRunning(sessionId)) return false
     // Cron jobs are timers inside the session process: closing it would
     // silently stop an automation the user configured.
     if ((await entry.session.listCronJobs()).length > 0) return false
     // Any non-terminal background work (including awaiting approval).
     if ((await entry.session.listBackgroundTasks({ activeOnly: true })).length > 0) return false
+    // Re-check mutable state after awaits to eliminate the TOCTOU window where
+    // a new prompt, approval, or terminal started while querying cron/background.
+    if (closing) return false
+    const current = activeSessions.get(sessionId)
+    if (current !== entry || current.session.isClosed) return false
+    if (Date.now() - current.lastActivityAt < sessionReaper.idleTtlMs) return false
+    if (current.turnActive) return false
+    if (hub.hasPendingForSession(sessionId)) return false
+    if (terminalManager.isRunning(sessionId)) return false
     return true
   }
 
@@ -1683,7 +1726,9 @@ export function registerAllHandlers(
     runStep(() => sessionEventBatcher.dispose())
     runStep(() => hub.detachSurface('renderer'))
     runStep(() => remote?.setHostReleaseSession(undefined))
+    runStep(() => remote?.setHostSessionActive?.(undefined))
     for (const entry of activeSessions.values()) {
+      runStep(() => entry.abortController.abort())
       runStep(entry.unsubscribeEvent)
     }
     activeSessions.clear()
@@ -1704,6 +1749,7 @@ export function registerAllHandlers(
     // If scheduledSessionsActivation resumed anything right before `closing`
     // settled, clean up any late-added subscriptions cleanly.
     for (const entry of activeSessions.values()) {
+      runStep(() => entry.abortController.abort())
       runStep(entry.unsubscribeEvent)
     }
     activeSessions.clear()

@@ -1,4 +1,5 @@
-import { execSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
 
 /**
  * The shell command that resolves the `lm` executable on PATH.
@@ -15,19 +16,61 @@ export function lmPathLookupCommand(platform: NodeJS.Platform = process.platform
   return platform === "win32" ? "where lm" : "which lm 2>/dev/null";
 }
 
+function isExecutableFile(candidate: string, platform: NodeJS.Platform): boolean {
+  try {
+    const stat = fs.statSync(candidate);
+    if (!stat.isFile()) return false;
+    if (platform !== "win32") {
+      fs.accessSync(candidate, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function windowsPathExtensions(env: NodeJS.ProcessEnv): string[] {
+  const raw = env["PATHEXT"] ?? ".COM;.EXE;.BAT;.CMD";
+  const exts = raw
+    .split(";")
+    .map((ext) => ext.trim())
+    .filter((ext) => ext.length > 0)
+    .map((ext) => (ext.startsWith(".") ? ext : `.${ext}`));
+  return exts.length > 0 ? exts : [".EXE", ".CMD", ".BAT", ".COM"];
+}
+
 /**
  * Resolve the first `lm` executable found on PATH, or `undefined` if none.
  *
- * Windows `where` can return multiple matches (one per line); the first is
- * taken since the result feeds single-line TOML / display strings. Any lookup
- * failure (not found, command error) resolves to `undefined`.
+ * Scans explicit absolute PATH directories directly instead of invoking
+ * `where lm` (which implicitly searches CWD first on Windows and can be
+ * hijacked by an untrusted `lm.cmd` in the opened repository).
  */
-export function resolveLmOnPath(): string | undefined {
-  try {
-    const out = execSync(lmPathLookupCommand(), { encoding: "utf-8", timeout: 3000 }).trim();
-    const first = out.split(/[\r\n]+/)[0]?.trim() ?? "";
-    return first.length > 0 ? first : undefined;
-  } catch {
-    return undefined;
+export function resolveLmOnPath(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  const rawPath = platform === "win32" ? (env["Path"] ?? env["PATH"] ?? "") : (env["PATH"] ?? "");
+  if (rawPath.length === 0) return undefined;
+
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+  const entries = rawPath
+    .split(pathApi.delimiter)
+    .map((segment) => segment.trim().replace(/^"(.*)"$/, "$1"))
+    .filter((segment) => segment.length > 0 && pathApi.isAbsolute(segment));
+
+  const candidatesPerDir =
+    platform === "win32"
+      ? ["lm", ...windowsPathExtensions(env).map((ext) => `lm${ext.toLowerCase()}`)]
+      : ["lm"];
+
+  for (const dir of entries) {
+    for (const fileName of candidatesPerDir) {
+      const fullPath = pathApi.join(dir, fileName);
+      if (isExecutableFile(fullPath, platform)) {
+        return fullPath;
+      }
+    }
   }
+  return undefined;
 }
