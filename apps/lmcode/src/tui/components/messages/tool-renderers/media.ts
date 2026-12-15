@@ -17,6 +17,9 @@ import type { Component } from '@earendil-works/pi-tui';
 import { Text } from '@earendil-works/pi-tui';
 import chalk from 'chalk';
 
+import { parseMediaUrlHolder } from '#/tui/utils/event-payload';
+import { sanitizeTerminalLine } from '#/tui/utils/render-text';
+
 import type { ChipProvider } from './chip';
 import { renderTruncated } from './truncated';
 import type { ResultRenderer } from './types';
@@ -31,15 +34,7 @@ export interface ReadMediaSummary {
 }
 
 const PATH_TAG_RE = /^<(image|video)\s+path="([^"]+)">$/;
-const ORIGINAL_SIZE_RE = /original size\s+(\d+x\d+px)/;
-const DATA_URL_RE = /^data:([^;]+);base64,(.*)$/s;
-
-function bytesFromBase64(b64: string): number {
-  const len = b64.length;
-  if (len === 0) return 0;
-  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
-  return Math.floor((len * 3) / 4) - padding;
-}
+const ORIGINAL_SIZE_RE = /(?:original size\s+(\d+x\d+px)|Original dimensions:\s*(\d+x\d+)\s*(?:pixels|px))/i;
 
 export function parseReadMediaOutput(output: string): ReadMediaSummary | null {
   let parsed: unknown;
@@ -72,27 +67,19 @@ export function parseReadMediaOutput(output: string): ReadMediaSummary | null {
         continue;
       }
       const size = ORIGINAL_SIZE_RE.exec(text);
-      if (size) originalSize = size[1];
+      if (size) {
+        originalSize = size[1] ?? (size[2] !== undefined ? `${size[2]}px` : undefined);
+      }
       continue;
     }
 
     if (type === 'image_url' || type === 'video_url') {
       foundMedia = true;
       kind = type === 'image_url' ? 'image' : 'video';
-      const holder = part[type === 'image_url' ? 'imageUrl' : 'videoUrl'];
-      if (typeof holder === 'object' && holder !== null) {
-        const h = holder as Record<string, unknown>;
-        const u = h['url'];
-        if (typeof u === 'string') {
-          const data = DATA_URL_RE.exec(u);
-          if (data && data[1] !== undefined && data[2] !== undefined) {
-            mimeType = data[1];
-            bytes = bytesFromBase64(data[2]);
-          } else {
-            url = u;
-          }
-        }
-      }
+      const parsedMedia = parseMediaUrlHolder(part, type);
+      if (parsedMedia.mimeType !== undefined) mimeType = parsedMedia.mimeType;
+      if (parsedMedia.bytes !== undefined) bytes = parsedMedia.bytes;
+      if (parsedMedia.url !== undefined) url = parsedMedia.url;
     }
   }
 
@@ -141,12 +128,12 @@ export const readMediaSummary: ResultRenderer = (toolCall, result, ctx) => {
   const dim = chalk.hex(ctx.colors.textDim);
   const out: Component[] = [];
   if (summary.path !== undefined) {
-    out.push(new Text(`  ${dim(summary.path)}`, 0, 0));
+    out.push(new Text(`  ${dim(sanitizeTerminalLine(summary.path))}`, 0, 0));
   }
   const meta = metaSegments(summary);
   const tail: string[] = [summary.kind];
   if (meta.length > 0) tail.push(meta.join(', '));
-  if (summary.url !== undefined) tail.push(summary.url);
+  if (summary.url !== undefined) tail.push(sanitizeTerminalLine(summary.url));
   out.push(new Text(`  ${dim(tail.join(' · '))}`, 0, 0));
   return out;
 };

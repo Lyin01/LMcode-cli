@@ -2,10 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Download,
   FileText,
   FlaskConical,
   FolderOpen,
   History,
+  Layers,
   ListChecks,
   Loader2,
   Plus,
@@ -19,7 +23,20 @@ import {
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { activateModalPanel } from '@/lib/modal-panel-controller'
-import type { PurgeSkill, PurgeStatus } from '../../shared/purge-types'
+import type {
+  PurgePreset,
+  PurgePresetCategory,
+  PurgePresetMode,
+  PurgeSkill,
+  PurgeStatus,
+} from '../../shared/purge-types'
+
+const PRESET_CATEGORY_LABEL: Readonly<Record<PurgePresetCategory, string>> = {
+  main: '主注入',
+  layer: '1.7.33 分层',
+  skeleton: '骨架',
+  legacy: '旧版回退',
+}
 
 interface PurgePanelProps {
   readonly open: boolean
@@ -42,6 +59,8 @@ export function PurgePanel({ open, onClose }: PurgePanelProps) {
   const [tab, setTab] = useState<Tab>('clean')
   const [status, setStatus] = useState<PurgeStatus | null>(null)
   const [skills, setSkills] = useState<readonly PurgeSkill[]>([])
+  const [presets, setPresets] = useState<readonly PurgePreset[]>([])
+  const [showPresets, setShowPresets] = useState(false)
   const [draft, setDraft] = useState('')
   const [dirty, setDirty] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
@@ -76,9 +95,15 @@ export function PurgePanel({ open, onClose }: PurgePanelProps) {
       setDraft(next.promptText)
       setDirty(false)
     }
-    const nextSkills = await window.lmcodeAPI.purgeListSkills()
+    const [nextSkills, nextPresets] = await Promise.all([
+      window.lmcodeAPI.purgeListSkills(),
+      typeof window.lmcodeAPI.purgeListPresets === 'function'
+        ? window.lmcodeAPI.purgeListPresets()
+        : Promise.resolve([]),
+    ])
     if (!openRef.current || refreshSeqRef.current !== seq) return
     setSkills(nextSkills)
+    setPresets(nextPresets)
   }, [])
 
   useEffect(() => {
@@ -188,6 +213,36 @@ export function PurgePanel({ open, onClose }: PurgePanelProps) {
       setNotice('技能已导入。新会话即可加载。')
     })
 
+  const handleUsePreset = (preset: PurgePreset, mode: PurgePresetMode) =>
+    run(`preset:${preset.id}:${mode}`, async () => {
+      const next = await window.lmcodeAPI.purgeUsePreset(preset.id, mode)
+      setStatus(next)
+      if (mode !== 'rule') {
+        draftEditEpochRef.current += 1
+        setDraft(next.promptText)
+        setDirty(false)
+      }
+      setNotice(
+        mode === 'rule'
+          ? `已将预设「${preset.label}」存为已启用规则。点「应用」写进 AGENTS.md。`
+          : mode === 'append'
+            ? `已将预设「${preset.label}」追加到覆盖段末尾。点「应用」生效。`
+            : `已载入预设「${preset.label}」。点「应用」写进 AGENTS.md。`,
+      )
+    })
+
+  const handleSyncBundledSkills = () =>
+    run('skill-sync', async () => {
+      const result = await window.lmcodeAPI.purgeSyncBundledSkills()
+      setStatus(result.status)
+      setSkills(await window.lmcodeAPI.purgeListSkills())
+      setNotice(
+        result.synced.length > 0
+          ? `已同步内置技能包（${result.synced.join('、')}）。新会话即可加载。`
+          : '未找到可同步的内置技能包。',
+      )
+    })
+
   const handleDeleteSkill = (id: string) =>
     run(`skill-del:${id}`, async () => {
       setStatus(await window.lmcodeAPI.purgeDeleteSkill(id))
@@ -232,7 +287,8 @@ export function PurgePanel({ open, onClose }: PurgePanelProps) {
                 LMD Purge
               </h2>
               <p className="truncate text-[10.5px] text-[var(--lm-text-muted)]">
-                会话覆盖段 · 规则集 · 技能（dsh-purge 适配版）
+                会话覆盖段 · 规则集 · 预设 · 技能
+                {status?.bundledVersion ? `（lmd-purge ${status.bundledVersion}）` : '（dsh-purge 适配版）'}
               </p>
             </div>
             <span
@@ -327,7 +383,7 @@ export function PurgePanel({ open, onClose }: PurgePanelProps) {
                   <span>备份：{status?.backups.length ?? 0} 份</span>
                   <span>最近应用：{status?.appliedAt ? new Date(status.appliedAt).toLocaleString() : '从未'}</span>
                 </div>
-                <div className="mt-2 flex items-center gap-2">
+                <div className="mt-2 flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => void run('reveal', async () => window.lmcodeAPI.purgeReveal())}
@@ -336,8 +392,85 @@ export function PurgePanel({ open, onClose }: PurgePanelProps) {
                     <FolderOpen size={12} />
                     打开所在目录
                   </button>
+                  {presets.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowPresets((value) => !value)}
+                      className="flex items-center gap-1 rounded-md border border-[var(--lm-border)] px-2 py-1 text-[11px] text-[var(--lm-text-secondary)] transition-colors hover:bg-[var(--lm-bg-hover)]"
+                    >
+                      <Layers size={12} />
+                      内置预设（{presets.length}）
+                      {showPresets ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                    </button>
+                  )}
                 </div>
               </div>
+
+              {showPresets && presets.length > 0 && (
+                <div className="rounded-xl border border-[var(--lm-border)] bg-[var(--lm-bg-surface)] p-3">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="text-[11.5px] font-medium text-[var(--lm-text-secondary)]">
+                      dsh-purge 1.7.33 预设库
+                    </span>
+                    <span className="text-[10px] text-[var(--lm-text-muted)]">
+                      主注入直接载入；1.7.33 分层建议存为规则或追加
+                    </span>
+                  </div>
+                  <ul className="space-y-1.5">
+                    {presets.map((preset) => (
+                      <li
+                        key={preset.id}
+                        className="flex items-start justify-between gap-2 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-bg-base)] px-2.5 py-2"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-[12px] font-medium text-[var(--lm-text-primary)]">
+                              {preset.label}
+                            </span>
+                            <span className="shrink-0 rounded bg-[var(--lm-bg-hover)] px-1.5 py-0.5 text-[9.5px] text-[var(--lm-text-muted)]">
+                              {PRESET_CATEGORY_LABEL[preset.category]}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-[10.5px] text-[var(--lm-text-muted)]">
+                            {preset.description} · {(preset.bytes / 1024).toFixed(1)} KB
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {preset.category === 'layer' ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() => void handleUsePreset(preset, 'rule')}
+                                className="rounded border border-[var(--lm-border)] px-2 py-1 text-[10.5px] text-[var(--lm-text-secondary)] transition-colors hover:bg-[var(--lm-bg-hover)] disabled:opacity-50"
+                              >
+                                存为规则
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() => void handleUsePreset(preset, 'append')}
+                                className="rounded border border-[var(--lm-border)] px-2 py-1 text-[10.5px] text-[var(--lm-text-secondary)] transition-colors hover:bg-[var(--lm-bg-hover)] disabled:opacity-50"
+                              >
+                                追加
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busy !== null}
+                              onClick={() => void handleUsePreset(preset, 'replace')}
+                              className="rounded border border-[var(--lm-border)] px-2 py-1 text-[10.5px] text-[var(--lm-text-secondary)] transition-colors hover:bg-[var(--lm-bg-hover)] disabled:opacity-50"
+                            >
+                              载入
+                            </button>
+                          )}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
 
               <div>
                 <div className="mb-1.5 flex items-center justify-between">
@@ -506,23 +639,40 @@ export function PurgePanel({ open, onClose }: PurgePanelProps) {
 
           {tab === 'skills' && (
             <div className="space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <p className="min-w-0 flex-1 truncate text-[11px] text-[var(--lm-text-muted)]" title={status?.skillsRoot ?? ''}>
                   {status?.skillsRoot ?? '~/.agents/skills'}
                 </p>
-                <button
-                  type="button"
-                  disabled={busy !== null}
-                  onClick={() => void handleImportSkill()}
-                  className="flex shrink-0 items-center gap-1 rounded-md border border-[var(--lm-border)] px-2 py-1 text-[11px] text-[var(--lm-text-secondary)] transition-colors hover:bg-[var(--lm-bg-hover)] disabled:opacity-50"
-                >
-                  {busy === 'skill-import' ? (
-                    <Loader2 size={12} className="animate-spin" />
-                  ) : (
-                    <FolderOpen size={12} />
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {status?.bundledVersion && (
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => void handleSyncBundledSkills()}
+                      className="flex shrink-0 items-center gap-1 rounded-md border border-[var(--lm-border)] px-2 py-1 text-[11px] text-[var(--lm-text-secondary)] transition-colors hover:bg-[var(--lm-bg-hover)] disabled:opacity-50"
+                    >
+                      {busy === 'skill-sync' ? (
+                        <Loader2 size={12} className="animate-spin" />
+                      ) : (
+                        <Download size={12} />
+                      )}
+                      同步内置技能包
+                    </button>
                   )}
-                  导入文件夹
-                </button>
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() => void handleImportSkill()}
+                    className="flex shrink-0 items-center gap-1 rounded-md border border-[var(--lm-border)] px-2 py-1 text-[11px] text-[var(--lm-text-secondary)] transition-colors hover:bg-[var(--lm-bg-hover)] disabled:opacity-50"
+                  >
+                    {busy === 'skill-import' ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : (
+                      <FolderOpen size={12} />
+                    )}
+                    导入文件夹
+                  </button>
+                </div>
               </div>
 
               {skills.length === 0 ? (

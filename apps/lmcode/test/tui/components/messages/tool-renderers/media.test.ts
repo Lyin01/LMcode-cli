@@ -6,8 +6,10 @@ import {
   readMediaChip,
   readMediaSummary,
 } from '#/tui/components/messages/tool-renderers/media';
+import { renderTruncated } from '#/tui/components/messages/tool-renderers/truncated';
 import { darkColors } from '#/tui/theme/colors';
 import type { ToolCallBlockData, ToolResultBlockData } from '#/tui/types';
+import { serializeToolResultOutput } from '#/tui/utils/event-payload';
 
 function strip(text: string): string {
   return text.replaceAll(/\[[0-9;]*m/g, '');
@@ -146,5 +148,33 @@ describe('readMediaSummary renderer', () => {
       ),
     );
     expect(out).toContain('some plain string output');
+  });
+
+  it('redacts large base64 data URLs while preserving metadata for ReadMediaFile and renderTruncated', () => {
+    const largeB64 = 'A'.repeat(1200);
+    const serialized = serializeToolResultOutput([
+      { type: 'text', text: '<image path="/tmp/big.png">' },
+      { type: 'image_url', imageUrl: { url: `data:image/png;base64,${largeB64}` } },
+      { type: 'text', text: '</image>' },
+      { type: 'text', text: 'Original dimensions: 640x480 pixels.' },
+    ]);
+
+    expect(serialized).toContain('data:image/png;base64;bytes=900');
+    expect(serialized).not.toContain(largeB64);
+
+    const parsed = parseReadMediaOutput(serialized);
+    expect(parsed).toMatchObject({
+      kind: 'image',
+      path: '/tmp/big.png',
+      mimeType: 'image/png',
+      bytes: 900,
+      originalSize: '640x480px',
+    });
+
+    const rendered = strip(
+      joinRender(renderTruncated(call('mcp__screen__capture'), result(serialized), expandedCtx)),
+    );
+    expect(rendered).toContain('[image: image/png, 900 B]');
+    expect(rendered).not.toContain(largeB64);
   });
 });

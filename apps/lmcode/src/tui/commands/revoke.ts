@@ -58,6 +58,9 @@ export async function handleRevokeCommand(
     return;
   }
 
+  host.streamingUI.setTodoList([]);
+  await host.syncRuntimeState?.(session).catch(() => undefined);
+
   if (lastUserIndex !== undefined) {
     const preservedEntries = entries.slice(lastUserIndex).filter(
       (entry) => !isRevokeContextEntry(entry),

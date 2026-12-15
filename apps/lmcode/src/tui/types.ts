@@ -110,9 +110,11 @@ export interface BackgroundAgentStatusData {
 }
 
 export interface CompactionTranscriptData {
+  readonly status?: 'done' | 'canceled' | 'failed';
   readonly tokensBefore?: number;
   readonly tokensAfter?: number;
   readonly instruction?: string;
+  readonly reason?: string;
 }
 
 export interface CronTranscriptData {

@@ -189,12 +189,13 @@ impl TurnUi for JsonUi {
         .await;
     }
 
-    async fn tool_start(&mut self, name: &str, arguments: &str) {
+    async fn tool_start(&mut self, id: &str, name: &str, arguments: &str) {
         self.notify(
             "item/tool/started",
             json!({
                 "threadId": self.thread_id,
                 "turnId": self.turn_id,
+                "toolCallId": id,
                 "tool": name,
                 "arguments": arguments,
             }),
@@ -202,12 +203,13 @@ impl TurnUi for JsonUi {
         .await;
     }
 
-    async fn tool_end(&mut self, name: &str, ok: bool, result: &str) {
+    async fn tool_end(&mut self, id: &str, name: &str, ok: bool, result: &str) {
         self.notify(
             "item/tool/completed",
             json!({
                 "threadId": self.thread_id,
                 "turnId": self.turn_id,
+                "toolCallId": id,
                 "tool": name,
                 "ok": ok,
                 "result": result,
@@ -848,6 +850,7 @@ impl Server {
                     "source": match skill.source {
                         SkillSource::Project => "project",
                         SkillSource::User => "user",
+                        SkillSource::Builtin => "builtin",
                     },
                 })
             })

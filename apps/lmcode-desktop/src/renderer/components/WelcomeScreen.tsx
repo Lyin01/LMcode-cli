@@ -28,6 +28,7 @@ import { ThinkingSwitcher } from '@/components/ThinkingSwitcher'
 import { AttachmentStrip } from '@/components/AttachmentStrip'
 import { defaultPastedImageName } from '@/lib/pasted-image-name'
 import { fileToDataUrl } from '@/lib/file-to-data-url'
+import { formatUserErrorMessage } from '@/lib/ipc-error'
 import { MAX_PROMPT_ATTACHMENTS, type FileAttachmentPreview } from '../../shared/file-types'
 import type { UserAttachment } from '@/types'
 import { isImeConfirmKey, noteCompositionEnd } from '@/lib/ime'
@@ -85,6 +86,7 @@ export function WelcomeScreen() {
   const [draft, setDraft] = useState('')
   const [starting, setStarting] = useState(false)
   const [attachments, setAttachments] = useState<UserAttachment[]>([])
+  const [attachmentLoadCount, setAttachmentLoadCount] = useState(0)
   const [attachmentError, setAttachmentError] = useState<string | null>(null)
   const [isDragging, setIsDragging] = useState(false)
   const [slashOpen, setSlashOpen] = useState(false)
@@ -180,7 +182,7 @@ export function WelcomeScreen() {
         : ({ kind: 'text', text: action.command } as const)
     void startSessionWithCommand(target, command)
       .catch((error: unknown) => {
-        setAttachmentError(error instanceof Error ? error.message : '无法创建会话')
+        setAttachmentError(formatUserErrorMessage(error, '无法创建会话'))
       })
       .finally(() => {
         startingRef.current = false
@@ -193,7 +195,7 @@ export function WelcomeScreen() {
       const workDir = await window.lmcodeAPI.selectWorkDirectory()
       if (workDir) setChosenTarget({ kind: 'project', workDir })
     } catch (error) {
-      setAttachmentError(error instanceof Error ? error.message : '无法选择文件夹')
+      setAttachmentError(formatUserErrorMessage(error, '无法选择文件夹'))
     }
   }
 
@@ -203,6 +205,7 @@ export function WelcomeScreen() {
       return
     }
     setAttachmentError(null)
+    setAttachmentLoadCount((count) => count + 1)
     try {
       const filePath = window.lmcodeAPI.getPathForFile(file) || undefined
       let preview: FileAttachmentPreview
@@ -223,9 +226,11 @@ export function WelcomeScreen() {
         name: preview.name,
         filePath,
         sizeBytes: preview.sizeBytes,
-        truncated: preview.kind === 'text' ? preview.truncated : false,
+        truncated: preview.truncated ?? false,
         previewUrl: preview.kind === 'image' ? preview.dataUrl : undefined,
-        sourceFormat: preview.kind === 'text' ? preview.sourceFormat : undefined,
+        sourceFormat: preview.sourceFormat,
+        pageCount: preview.kind === 'image' ? preview.pageCount : undefined,
+        renderedPageCount: preview.kind === 'image' ? preview.renderedPageCount : undefined,
       }
       const current = attachmentsRef.current
       const isDuplicate = filePath
@@ -238,8 +243,10 @@ export function WelcomeScreen() {
       setAttachments(next)
     } catch (error) {
       setAttachmentError(
-        error instanceof Error ? error.message : `无法附加“${file.name || '剪贴板文件'}”`,
+        formatUserErrorMessage(error, `无法附加“${file.name || '剪贴板文件'}”`),
       )
+    } finally {
+      setAttachmentLoadCount((count) => Math.max(0, count - 1))
     }
   }
 
@@ -297,7 +304,12 @@ export function WelcomeScreen() {
   const handleSubmit = (): void => {
     const text = draft.trim()
     const pendingAttachments = attachmentsRef.current
-    if ((!text && pendingAttachments.length === 0) || starting || startingRef.current) return
+    if (
+      (!text && pendingAttachments.length === 0) ||
+      starting ||
+      startingRef.current ||
+      attachmentLoadCount > 0
+    ) return
     if (parseDesktopSlashCommand(text) !== null) {
       if (pendingAttachments.length > 0) {
         setAttachmentError('斜杠命令不能携带附件，请先移除附件或发送普通消息')
@@ -310,7 +322,7 @@ export function WelcomeScreen() {
       void startSessionWithCommand(target, { kind: 'text', text })
         .catch((error: unknown) => {
           setDraft(text)
-          setAttachmentError(error instanceof Error ? error.message : '无法创建会话')
+          setAttachmentError(formatUserErrorMessage(error, '无法创建会话'))
         })
         .finally(() => {
           startingRef.current = false
@@ -327,7 +339,7 @@ export function WelcomeScreen() {
       .catch((error: unknown) => {
         attachmentsRef.current = pendingAttachments
         setAttachments(pendingAttachments)
-        setAttachmentError(error instanceof Error ? error.message : '无法创建会话')
+        setAttachmentError(formatUserErrorMessage(error, '无法创建会话'))
       })
       .finally(() => {
         startingRef.current = false
@@ -529,15 +541,31 @@ export function WelcomeScreen() {
             <button
               type="button"
               onClick={handleSubmit}
-              disabled={(!draft.trim() && attachments.length === 0) || starting}
+              disabled={
+                (!draft.trim() && attachments.length === 0) ||
+                starting ||
+                attachmentLoadCount > 0
+              }
               className="ml-1 flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-lg bg-[var(--lm-accent)] text-[var(--lm-accent-fg)] transition-colors duration-150 hover:bg-[var(--lm-accent-hover)] disabled:bg-[var(--lm-bg-active)] disabled:text-[var(--lm-text-muted)]"
-              title={starting ? '正在创建任务…' : '开始任务'}
+              title={
+                attachmentLoadCount > 0
+                  ? '正在解析附件…'
+                  : starting
+                    ? '正在创建任务…'
+                    : '开始任务'
+              }
               aria-label="开始任务"
             >
               <ArrowUp size={16} strokeWidth={2.3} />
             </button>
           </div>
         </div>
+
+        {attachmentLoadCount > 0 && (
+          <p className="mt-2 text-center text-[11px] text-[var(--lm-text-muted)]">
+            正在解析附件（扫描件 PDF 将自动转为图片页）…
+          </p>
+        )}
 
         {attachmentError && (
           <p className="mt-2 text-center text-[11px] text-[var(--lm-error)]">

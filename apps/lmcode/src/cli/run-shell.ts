@@ -72,10 +72,12 @@ export async function runShell(
     }
     process.exit(exitCode);
   };
-  try {
-    execSync('stty -ixon', { stdio: 'ignore' });
-  } catch {
-    /* ignore */
+  if (process.platform !== 'win32') {
+    try {
+      execSync('stty -ixon', { stdio: 'ignore' });
+    } catch {
+      /* ignore */
+    }
   }
   try {
     await tui.start();

@@ -16,6 +16,8 @@ function createMockHost(): SessionEventHost {
     setTurnId: vi.fn(),
     resetToolUi: vi.fn(),
     resetLiveText: vi.fn(),
+    rollbackPendingToolsForRetry: vi.fn(),
+    clearTurnState: vi.fn(),
     flushNow: vi.fn(),
     finalizeLiveTextBuffers: vi.fn(),
     finalizeAssistantStream: vi.fn(),
@@ -30,6 +32,7 @@ function createMockHost(): SessionEventHost {
     setTodoList: vi.fn(),
     endCompaction: vi.fn(),
     cancelCompaction: vi.fn(),
+    failCompaction: vi.fn(),
     markStepTruncated: vi.fn().mockReturnValue(0),
   } as unknown as StreamingUIController;
 
@@ -264,6 +267,7 @@ describe('SessionEventHandler', () => {
     );
 
     expect(host.streamingUI.resetLiveText).toHaveBeenCalledTimes(1);
-    expect(host.streamingUI.resetToolUi).toHaveBeenCalledTimes(1);
+    expect(host.streamingUI.rollbackPendingToolsForRetry).toHaveBeenCalledTimes(1);
+    expect(host.showStatus).toHaveBeenCalled();
   });
 });

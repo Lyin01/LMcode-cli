@@ -22,6 +22,9 @@ pub enum LlmError {
     /// An error reported by the provider mid-stream.
     #[error("stream error: {0}")]
     Stream(String),
+    /// First-token or idle stream timeout.
+    #[error("request timeout: {0}")]
+    Timeout(String),
     /// Misconfiguration detected before any request was sent.
     #[error("configuration error: {0}")]
     Config(String),

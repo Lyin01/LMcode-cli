@@ -2,14 +2,19 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { deflateRawSync, deflateSync } from 'node:zlib'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { clearScannedPdfCache } from '../src/main/document/index'
+import { setDefaultPdfPageRasterizer, type PdfPageRasterizer } from '../src/main/document/pdf'
 import { openZipArchive } from '../src/main/document/zip'
 import { buildDesktopPromptInput, readFileAttachment, TEXT_ATTACHMENT_LIMIT_BYTES } from '../src/main/file-attachment'
+import { formatUserErrorMessage } from '../src/renderer/lib/ipc-error'
 import { parseTextAttachmentPart, serializeTextAttachmentPart } from '../src/shared/file-types'
 
 const temporaryDirectories: string[] = []
 
 afterEach(async () => {
+  setDefaultPdfPageRasterizer(null)
+  clearScannedPdfCache()
   await Promise.all(
     temporaryDirectories.splice(0).map((directory) =>
       fs.rm(directory, { recursive: true, force: true }),
@@ -441,5 +446,60 @@ describe('document attachments', () => {
     if (extracted.kind === 'text') {
       expect(extracted.content).toContain('ok')
     }
+  })
+
+  it('rasterizes scanned pdfs into page images and expands all rendered pages into prompt input', async () => {
+    const scannedPath = await temporaryFile('扫描合同.pdf', buildPdfFixture(['', '']))
+    const page1Url = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA=='
+    const page2Url = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAB=='
+    const rasterizer = vi.fn<PdfPageRasterizer>(async () => ({
+      pageCount: 15,
+      pages: [
+        { pageNumber: 1, dataUrl: page1Url, sizeBytes: 1200 },
+        { pageNumber: 2, dataUrl: page2Url, sizeBytes: 1400 },
+      ],
+      truncated: true,
+    }))
+    setDefaultPdfPageRasterizer(rasterizer)
+
+    const preview = await readFileAttachment(scannedPath)
+    expect(preview).toMatchObject({
+      kind: 'image',
+      name: '扫描合同.pdf',
+      mimeType: 'image/jpeg',
+      dataUrl: page1Url,
+      sourceFormat: 'pdf',
+      pageCount: 15,
+      renderedPageCount: 2,
+      truncated: true,
+    })
+
+    // Sending reuses the cached rasterized pages without invoking the rasterizer a second time.
+    const parts = await buildDesktopPromptInput({
+      text: '总结一下这份合同',
+      attachments: [{ source: 'path', kind: 'image', filePath: scannedPath }],
+    })
+    expect(rasterizer).toHaveBeenCalledTimes(1)
+    expect(parts).toEqual([
+      { type: 'text', text: '总结一下这份合同' },
+      {
+        type: 'text',
+        text: '[注：扫描件 PDF「扫描合同.pdf」共 15 页，已将前 2 页渲染为图片附带。]',
+      },
+      { type: 'image_url', imageUrl: { url: page1Url, id: '扫描合同.pdf (第 1/15 页)' } },
+      { type: 'image_url', imageUrl: { url: page2Url, id: '扫描合同.pdf (第 2/15 页)' } },
+    ])
+  })
+
+  it('strips Electron IPC invoke prefixes from user-facing error banners', () => {
+    expect(
+      formatUserErrorMessage(
+        new Error(
+          "Error invoking remote method 'lmcode:readFileAttachment': Error: 该 PDF 未包含可提取的文字（可能是扫描件）",
+        ),
+        'fallback',
+      ),
+    ).toBe('该 PDF 未包含可提取的文字（可能是扫描件）')
+    expect(formatUserErrorMessage(new Error(''), 'fallback')).toBe('fallback')
   })
 })

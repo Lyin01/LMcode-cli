@@ -510,6 +510,10 @@ pub trait Tool: Send + Sync {
     ) -> bool {
         self.matches_rule(arguments, pattern)
     }
+    /// Optional MCP per-server / per-tool approval policy (`allow` / `ask` / `blocked`).
+    fn mcp_tool_policy(&self) -> Option<lmcode_mcp::McpToolPolicyMode> {
+        None
+    }
     /// Current todo rows, when this tool owns the session list.
     fn todo_items(&self) -> Option<Vec<todo::TodoItem>> {
         None

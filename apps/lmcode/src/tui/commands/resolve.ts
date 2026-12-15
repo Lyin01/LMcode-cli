@@ -102,7 +102,13 @@ export function resolveSkillCommand(
   skillCommandMap: ReadonlyMap<string, string>,
   commandName: string,
 ): string | undefined {
-  return skillCommandMap.get(commandName) ?? skillCommandMap.get(`skill:${commandName}`);
+  const direct = skillCommandMap.get(commandName) ?? skillCommandMap.get(`skill:${commandName}`);
+  if (direct !== undefined) return direct;
+  const lower = commandName.toLowerCase();
+  if (lower !== commandName) {
+    return skillCommandMap.get(lower) ?? skillCommandMap.get(`skill:${lower}`);
+  }
+  return undefined;
 }
 
 export function slashCommandBusyReason(

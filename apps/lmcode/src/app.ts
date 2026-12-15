@@ -86,7 +86,7 @@ export function main(): void {
     (opts) => {
       void (async () => {
         const { runStreamJson } = await import('./cli/run-stream-json');
-        await runStreamJson(opts);
+        await runStreamJson({ ...opts, version });
       })().catch(async (error: unknown) => {
         await logStartupFailure('运行 stream-json', error);
         process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);

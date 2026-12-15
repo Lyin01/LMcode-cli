@@ -198,6 +198,8 @@ export function toDisplayAttachment(attachment: UserAttachment): UserAttachment 
     truncated: attachment.truncated,
     previewUrl: attachment.previewUrl,
     sourceFormat: attachment.sourceFormat,
+    pageCount: attachment.pageCount,
+    renderedPageCount: attachment.renderedPageCount,
   }
 }
 

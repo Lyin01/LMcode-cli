@@ -1,6 +1,11 @@
 import type { Session } from '@lmcode-cli/lmcode-sdk';
 
-import { ClipboardMediaError, readClipboardMedia } from '#/utils/clipboard/clipboard-image';
+import {
+  ClipboardMediaError,
+  readAttachmentsFromPastedText,
+  readClipboardMedia,
+  type ClipboardMedia,
+} from '#/utils/clipboard/clipboard-image';
 import { parseImageMeta } from '#/utils/image/image-mime';
 import { editInExternalEditor, resolveEditorCommand } from '#/utils/process/external-editor';
 
@@ -184,6 +189,7 @@ export class EditorKeyboardController {
     };
 
     editor.onPasteImage = async () => this.handleClipboardImagePaste();
+    editor.onPasteText = async (pastedText: string) => this.handleBracketedTextPaste(pastedText);
   }
 
   clearPendingExit(): void {
@@ -221,8 +227,34 @@ export class EditorKeyboardController {
     });
   }
 
+  private insertClipboardAttachment(media: ClipboardMedia): boolean {
+    if (media.kind === 'video') {
+      const attachment = this.imageStore.addVideo(media.mimeType, media.sourcePath, media.filename);
+      this.host.state.editor.insertTextAtCursor?.(`${attachment.placeholder} `);
+      return true;
+    }
+    if (media.kind === 'document') {
+      const attachment = this.imageStore.addDocument({
+        sourceFormat: media.sourceFormat,
+        sourcePath: media.sourcePath,
+        filename: media.filename,
+        content: media.content,
+        sizeBytes: media.sizeBytes,
+        truncated: media.truncated,
+      });
+      this.host.state.editor.insertTextAtCursor?.(`${attachment.placeholder} `);
+      return true;
+    }
+
+    const meta = parseImageMeta(media.bytes);
+    if (meta === null) return false;
+    const attachment = this.imageStore.addImage(media.bytes, meta.mime, meta.width, meta.height);
+    this.host.state.editor.insertTextAtCursor?.(`${attachment.placeholder} `);
+    return true;
+  }
+
   private async handleClipboardImagePaste(): Promise<boolean> {
-    let media;
+    let media: ClipboardMedia | null;
     try {
       media = await readClipboardMedia();
     } catch (error) {
@@ -234,19 +266,29 @@ export class EditorKeyboardController {
     }
     if (media === null) return false;
 
-    if (media.kind === 'video') {
-      const attachment = this.imageStore.addVideo(media.mimeType, media.sourcePath, media.filename);
-      this.host.state.editor.insertTextAtCursor?.(`${attachment.placeholder} `);
-      this.host.state.ui.requestRender();
-      return true;
-    }
+    const inserted = this.insertClipboardAttachment(media);
+    if (inserted) this.host.state.ui.requestRender();
+    return inserted;
+  }
 
-    const meta = parseImageMeta(media.bytes);
-    if (meta === null) return false;
-    const attachment = this.imageStore.addImage(media.bytes, meta.mime, meta.width, meta.height);
-    this.host.state.editor.insertTextAtCursor?.(`${attachment.placeholder} `);
-    this.host.state.ui.requestRender();
-    return true;
+  private async handleBracketedTextPaste(pastedText: string): Promise<boolean> {
+    let items: ClipboardMedia[] | null;
+    try {
+      items = await readAttachmentsFromPastedText(pastedText);
+    } catch (error) {
+      if (error instanceof ClipboardMediaError) {
+        this.host.showError(error.message);
+        return true;
+      }
+      return false;
+    }
+    if (items === null || items.length === 0) return false;
+    let insertedAny = false;
+    for (const item of items) {
+      if (this.insertClipboardAttachment(item)) insertedAny = true;
+    }
+    if (insertedAny) this.host.state.ui.requestRender();
+    return insertedAny;
   }
 
   private async openExternalEditor(): Promise<void> {

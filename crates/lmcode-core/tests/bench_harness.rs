@@ -67,9 +67,9 @@ impl TurnUi for CountingUi {
 
     async fn think_delta(&mut self, _text: &str) {}
 
-    async fn tool_start(&mut self, _name: &str, _arguments: &str) {}
+    async fn tool_start(&mut self, _id: &str, _name: &str, _arguments: &str) {}
 
-    async fn tool_end(&mut self, _name: &str, _ok: bool, _result: &str) {}
+    async fn tool_end(&mut self, _id: &str, _name: &str, _ok: bool, _result: &str) {}
 
     async fn approve(&mut self, _name: &str, _arguments: &str) -> bool {
         true

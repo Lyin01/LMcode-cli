@@ -16,11 +16,26 @@
  * supported, or every fallback fails.
  */
 
+import {
+  DEFAULT_DOCUMENT_TEXT_BUDGET_BYTES,
+  DOCUMENT_ATTACHMENT_LIMIT_BYTES,
+  detectDocumentFormat,
+  extractDocumentText,
+  type DocumentSourceFormat,
+} from '@lmcode-cli/lmcode-sdk';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { basename, isAbsolute, join } from 'node:path';
+import {
+  closeSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { parseImageMeta } from '#/utils/image/image-mime';
@@ -40,7 +55,17 @@ export interface ClipboardVideo {
   sourcePath: string;
 }
 
-export type ClipboardMedia = ClipboardImage | ClipboardVideo;
+export interface ClipboardDocument {
+  kind: 'document';
+  sourceFormat: DocumentSourceFormat;
+  filename: string;
+  sourcePath: string;
+  content: string;
+  sizeBytes: number;
+  truncated: boolean;
+}
+
+export type ClipboardMedia = ClipboardImage | ClipboardVideo | ClipboardDocument;
 
 export class ClipboardMediaError extends Error {
   constructor(message: string) {
@@ -158,20 +183,33 @@ function videoMimeFromPath(path: string): string | null {
   return VIDEO_MIME_BY_SUFFIX[suffix] ?? null;
 }
 
-function parseClipboardPaths(text: string): string[] {
+function normalizeRawClipboardPath(rawLine: string): string {
+  let line = rawLine.trim();
+  if (line.length === 0 || line.startsWith('#')) return '';
+  if (
+    line.length >= 2 &&
+    ((line.startsWith('"') && line.endsWith('"')) ||
+      (line.startsWith("'") && line.endsWith("'")))
+  ) {
+    line = line.slice(1, -1).trim();
+  }
+  if (line.startsWith('file://')) {
+    try {
+      return fileURLToPath(line);
+    } catch {
+      return '';
+    }
+  }
+  // Terminals (macOS/Linux drag-and-drop) escape spaces & shell punctuation with `\`.
+  if (process.platform !== 'win32' && !line.includes('://') && line.includes('\\')) {
+    line = line.replace(/\\([ ()[\]{}'"&;!#$@+,~])/g, '$1');
+  }
+  return line;
+}
+
+export function parseClipboardPaths(text: string): string[] {
   return splitClipboardPathLines(text)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith('#'))
-    .map((line) => {
-      if (line.startsWith('file://')) {
-        try {
-          return fileURLToPath(line);
-        } catch {
-          return '';
-        }
-      }
-      return line;
-    })
+    .map(normalizeRawClipboardPath)
     .filter((line) => line.length > 0 && isAbsolute(line));
 }
 
@@ -189,27 +227,88 @@ function splitClipboardPathLines(text: string): string[] {
   return lines;
 }
 
-const MAX_CLIPBOARD_IMAGE_BYTES = 50 * 1024 * 1024;
-const IMAGE_SNIFF_HEADER_BYTES = 64;
+const MAX_CLIPBOARD_IMAGE_BYTES = 20 * 1024 * 1024;
+const IMAGE_SNIFF_HEADER_BYTES = 16;
+const SENSITIVE_HOME_DIRS = ['.ssh', '.gnupg', '.aws', '.azure', '.kube', '.docker'];
+const SENSITIVE_EXTENSIONS = new Set(['.pem', '.key', '.p12', '.pfx', '.kdbx']);
+const SENSITIVE_BASENAMES = new Set(['.netrc', '.npmrc', '.pypirc', '.git-credentials']);
 
-function readImagePath(path: string): ClipboardImage | null {
-  let stat: ReturnType<typeof statSync>;
+function isUnsafeRemoteOrUncPath(filePath: string): boolean {
+  if (/^\\\\(?![?.]\\)/.test(filePath) || /^\/\/(?!\/)/.test(filePath)) return true;
+  if (/^\\\\\?\\unc\\/i.test(filePath)) return true;
+  return false;
+}
+
+function hasWindowsAdsSuffix(filePath: string): boolean {
+  if (process.platform !== 'win32') return false;
+  const stripped = filePath.replace(/^\\\\\?\\(?=[a-z]:)/i, '');
+  const rest = /^[a-z]:/i.test(stripped) ? stripped.slice(2) : stripped;
+  return rest.includes(':');
+}
+
+function isSensitivePath(filePath: string): boolean {
+  const resolved = resolve(filePath.replace(/^\\\\\?\\(?=[a-z]:)/i, ''));
+  const target = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  const home = process.platform === 'win32' ? resolve(homedir()).toLowerCase() : resolve(homedir());
+  const base = basename(target).replace(/[. ]+$/, '').toLowerCase();
+  if (base === '.env' || base.startsWith('.env.') || SENSITIVE_BASENAMES.has(base)) return true;
+  if (SENSITIVE_EXTENSIONS.has(extname(base))) return true;
+  if (base.includes('cookie')) return true;
+  const lmcodeRoot = join(home, '.lmcode');
+  if (target === lmcodeRoot || target.startsWith(`${lmcodeRoot}${process.platform === 'win32' ? '\\' : '/'}`)) {
+    if (
+      base === 'device_id' ||
+      base.startsWith('config.toml') ||
+      base === 'mcp.json' ||
+      base === 'remote-config.json'
+    ) {
+      return true;
+    }
+  }
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  for (const dir of SENSITIVE_HOME_DIRS) {
+    if (target.startsWith(`${join(home, dir)}${sep}`)) return true;
+  }
+  return false;
+}
+
+function resolveSafeAttachmentPath(filePath: string): { realPath: string; size: number } | null {
+  if (
+    filePath.length === 0 ||
+    filePath.includes('\0') ||
+    isUnsafeRemoteOrUncPath(filePath) ||
+    hasWindowsAdsSuffix(filePath) ||
+    isSensitivePath(filePath)
+  ) {
+    return null;
+  }
+  let realPath: string;
+  let size: number;
   try {
-    stat = statSync(path);
+    realPath = realpathSync(filePath);
+    if (
+      isUnsafeRemoteOrUncPath(realPath) ||
+      hasWindowsAdsSuffix(realPath) ||
+      isSensitivePath(realPath)
+    ) {
+      return null;
+    }
+    const st = statSync(realPath);
+    if (!st.isFile()) return null;
+    size = st.size;
   } catch {
     return null;
   }
-  if (!stat.isFile() || stat.size === 0 || stat.size > MAX_CLIPBOARD_IMAGE_BYTES) return null;
+  return { realPath, size };
+}
 
-  // Sniff magic bytes from a tiny header buffer before loading the full file
-  // so pasting a large non-image file path never blocks or OOMs the TUI.
-  let headerBytes: Buffer;
+function readFileHeaderBytes(filePath: string, maxBytes: number): Buffer | null {
   let fd: number | undefined;
   try {
-    fd = openSync(path, 'r');
-    const buf = Buffer.alloc(Math.min(IMAGE_SNIFF_HEADER_BYTES, stat.size));
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.alloc(maxBytes);
     const n = readSync(fd, buf, 0, buf.length, 0);
-    headerBytes = buf.subarray(0, n);
+    return buf.subarray(0, n);
   } catch {
     return null;
   } finally {
@@ -221,11 +320,70 @@ function readImagePath(path: string): ClipboardImage | null {
       }
     }
   }
-  if (headerBytes.length === 0 || parseImageMeta(headerBytes) === null) return null;
+}
+
+/**
+ * Fast 12-byte magic signature sniff so real-world EXIF JPEGs (whose SOF0
+ * dimension marker often sits past 64 KB) are not prematurely rejected before
+ * reading the full file.
+ */
+function hasSupportedImageMagic(header: Uint8Array): boolean {
+  if (
+    header.length >= 8 &&
+    header[0] === 0x89 &&
+    header[1] === 0x50 &&
+    header[2] === 0x4e &&
+    header[3] === 0x47 &&
+    header[4] === 0x0d &&
+    header[5] === 0x0a &&
+    header[6] === 0x1a &&
+    header[7] === 0x0a
+  ) {
+    return true;
+  }
+  if (header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
+    return true;
+  }
+  if (
+    header.length >= 6 &&
+    header[0] === 0x47 &&
+    header[1] === 0x49 &&
+    header[2] === 0x46 &&
+    header[3] === 0x38 &&
+    (header[4] === 0x37 || header[4] === 0x39) &&
+    header[5] === 0x61
+  ) {
+    return true;
+  }
+  if (
+    header.length >= 12 &&
+    header[0] === 0x52 &&
+    header[1] === 0x49 &&
+    header[2] === 0x46 &&
+    header[3] === 0x46 &&
+    header[8] === 0x57 &&
+    header[9] === 0x45 &&
+    header[10] === 0x42 &&
+    header[11] === 0x50
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function readImagePath(path: string): ClipboardImage | null {
+  const safe = resolveSafeAttachmentPath(path);
+  if (safe === null || safe.size === 0 || safe.size > MAX_CLIPBOARD_IMAGE_BYTES) return null;
+
+  const headerBytes = readFileHeaderBytes(
+    safe.realPath,
+    Math.min(IMAGE_SNIFF_HEADER_BYTES, safe.size),
+  );
+  if (headerBytes === null || !hasSupportedImageMagic(headerBytes)) return null;
 
   let bytes: Buffer;
   try {
-    bytes = readFileSync(path);
+    bytes = readFileSync(safe.realPath);
   } catch {
     return null;
   }
@@ -239,43 +397,108 @@ function readImagePath(path: string): ClipboardImage | null {
 function readVideoPath(path: string): ClipboardVideo | null {
   const mimeType = videoMimeFromPath(path);
   if (mimeType === null) return null;
-  let stat: ReturnType<typeof statSync>;
-  try {
-    stat = statSync(path);
-  } catch {
-    return null;
-  }
-  if (!stat.isFile()) return null;
-  if (stat.size > MAX_VIDEO_BYTES) {
+  const safe = resolveSafeAttachmentPath(path);
+  if (safe === null) return null;
+  if (safe.size > MAX_VIDEO_BYTES) {
     throw new ClipboardMediaError(
-      `视频大小为 ${(stat.size / 1024 / 1024).toFixed(1)} MB；最大支持 100 MB。`,
+      `视频大小为 ${(safe.size / 1024 / 1024).toFixed(1)} MB；最大支持 100 MB。`,
     );
   }
   return {
     kind: 'video',
     mimeType,
-    filename: basename(path),
-    sourcePath: path,
+    filename: basename(safe.realPath),
+    sourcePath: safe.realPath,
   };
 }
 
-function readMediaPath(path: string): ClipboardMedia | null {
+async function readDocumentPath(path: string): Promise<ClipboardDocument | null> {
+  const safe = resolveSafeAttachmentPath(path);
+  if (safe === null || safe.size === 0) return null;
+  const header = readFileHeaderBytes(safe.realPath, Math.min(16, safe.size));
+  if (header === null) return null;
+  const detected = detectDocumentFormat(basename(safe.realPath), header);
+  if (detected === null) return null;
+  if (detected.kind === 'legacy') {
+    throw new ClipboardMediaError(
+      '暂不支持旧版 Office 二进制格式（.doc / .xls / .ppt），请另存为 .docx / .xlsx 后重试',
+    );
+  }
+  if (detected.kind === 'mismatch') {
+    throw new ClipboardMediaError('文件内容与扩展名不一致，无法识别为文档');
+  }
+  if (safe.size > DOCUMENT_ATTACHMENT_LIMIT_BYTES) {
+    throw new ClipboardMediaError(
+      `文档超过 ${String(DOCUMENT_ATTACHMENT_LIMIT_BYTES / (1024 * 1024))} MB 限制`,
+    );
+  }
+  try {
+    const extracted = await extractDocumentText(
+      safe.realPath,
+      detected.format,
+      DEFAULT_DOCUMENT_TEXT_BUDGET_BYTES,
+    );
+    return {
+      kind: 'document',
+      sourceFormat: detected.format,
+      filename: basename(safe.realPath),
+      sourcePath: safe.realPath,
+      content: extracted.content,
+      sizeBytes: safe.size,
+      truncated: extracted.truncated,
+    };
+  } catch (error) {
+    throw new ClipboardMediaError(
+      error instanceof Error ? error.message : '无法解析该文档',
+    );
+  }
+}
+
+async function readMediaPath(path: string): Promise<ClipboardMedia | null> {
   // Video files are never opened as images.
   const video = readVideoPath(path);
   if (video !== null) return video;
-  return readImagePath(path);
+  const image = readImagePath(path);
+  if (image !== null) return image;
+  return await readDocumentPath(path);
 }
 
-function readMediaFromPaths(paths: readonly string[]): ClipboardMedia | null {
+async function readMediaFromPaths(paths: readonly string[]): Promise<ClipboardMedia | null> {
   for (const path of paths) {
-    const media = readMediaPath(path);
+    const media = await readMediaPath(path);
     if (media !== null) return media;
   }
   return null;
 }
 
-function readMediaFromText(text: string): ClipboardMedia | null {
-  return readMediaFromPaths(parseClipboardPaths(text));
+async function readMediaFromText(text: string): Promise<ClipboardMedia | null> {
+  return await readMediaFromPaths(parseClipboardPaths(text));
+}
+
+/**
+ * Inspect bracketed-paste / drag-and-drop text. If every non-empty line is an
+ * existing local image, video, or Office/PDF document path, read and return all
+ * attachments so the TUI can insert placeholders instead of raw file paths.
+ * Returns `null` for ordinary text pastes.
+ */
+export async function readAttachmentsFromPastedText(
+  text: string,
+): Promise<ClipboardMedia[] | null> {
+  const nonEmptyLines = splitClipboardPathLines(text)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (nonEmptyLines.length === 0 || nonEmptyLines.length > 8) return null;
+
+  const paths = nonEmptyLines.map(normalizeRawClipboardPath);
+  if (paths.some((p) => p.length === 0 || !isAbsolute(p))) return null;
+
+  const results: ClipboardMedia[] = [];
+  for (const p of paths) {
+    const media = await readMediaPath(p);
+    if (media === null) return null;
+    results.push(media);
+  }
+  return results.length > 0 ? results : null;
 }
 
 function runCommand(
@@ -287,6 +510,7 @@ function runCommand(
     timeout: options?.timeoutMs ?? DEFAULT_READ_TIMEOUT_MS,
     maxBuffer: DEFAULT_MAX_BUFFER_BYTES,
     env: options?.env,
+    windowsHide: true,
   });
   if (result.error !== undefined || result.status !== 0) {
     return { ok: false, stdout: Buffer.alloc(0) };
@@ -303,7 +527,7 @@ function parseTargetList(output: Buffer): string[] {
     .filter((t) => t.length > 0);
 }
 
-function readClipboardFileMediaViaWlPaste(): ClipboardMedia | null {
+async function readClipboardFileMediaViaWlPaste(): Promise<ClipboardMedia | null> {
   const list = runCommand('wl-paste', ['--list-types'], {
     timeoutMs: DEFAULT_LIST_TIMEOUT_MS,
   });
@@ -314,7 +538,7 @@ function readClipboardFileMediaViaWlPaste(): ClipboardMedia | null {
   if (uriType === undefined) return null;
 
   const uris = runCommand('wl-paste', ['--type', uriType, '--no-newline']);
-  return uris.ok ? readMediaFromText(uris.stdout.toString('utf-8')) : null;
+  return uris.ok ? await readMediaFromText(uris.stdout.toString('utf-8')) : null;
 }
 
 function readClipboardImageViaWlPaste(): ClipboardImage | null {
@@ -331,7 +555,7 @@ function readClipboardImageViaWlPaste(): ClipboardImage | null {
   return { kind: 'image', bytes: data.stdout, mimeType: baseMimeType(selected) };
 }
 
-function readClipboardFileMediaViaXclip(): ClipboardMedia | null {
+async function readClipboardFileMediaViaXclip(): Promise<ClipboardMedia | null> {
   const targets = runCommand('xclip', ['-selection', 'clipboard', '-t', 'TARGETS', '-o'], {
     timeoutMs: DEFAULT_LIST_TIMEOUT_MS,
   });
@@ -342,7 +566,7 @@ function readClipboardFileMediaViaXclip(): ClipboardMedia | null {
   if (uriType === undefined) return null;
 
   const uris = runCommand('xclip', ['-selection', 'clipboard', '-t', uriType, '-o']);
-  return uris.ok ? readMediaFromText(uris.stdout.toString('utf-8')) : null;
+  return uris.ok ? await readMediaFromText(uris.stdout.toString('utf-8')) : null;
 }
 
 function readClipboardImageViaXclip(): ClipboardImage | null {
@@ -411,6 +635,49 @@ function readClipboardImageViaPowerShell(): ClipboardImage | null {
   }
 }
 
+function readClipboardFilePathsViaWindows(run: RunCommand): string[] {
+  const script = [
+    '$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+    'Add-Type -AssemblyName System.Windows.Forms',
+    '$files = [System.Windows.Forms.Clipboard]::GetFileDropList()',
+    'if ($files) { $files | ForEach-Object { Write-Output $_ } }',
+  ].join('; ');
+  const result = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-Command', script], {
+    timeoutMs: 2500,
+  });
+  if (!result.ok || result.stdout.length === 0) return [];
+  return parseClipboardPaths(result.stdout.toString('utf-8'));
+}
+
+function readClipboardImageViaWindowsPowerShell(run: RunCommand): ClipboardImage | null {
+  const tmpFile = join(tmpdir(), `lmcode-win-clip-${randomUUID()}.png`);
+  try {
+    const script = [
+      'Add-Type -AssemblyName System.Windows.Forms',
+      'Add-Type -AssemblyName System.Drawing',
+      '$path = $env:LMCODE_WIN_CLIPBOARD_IMAGE_PATH',
+      '$img = [System.Windows.Forms.Clipboard]::GetImage()',
+      "if ($img) { $img.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'ok' } else { Write-Output 'empty' }",
+    ].join('; ');
+    const result = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-Command', script], {
+      timeoutMs: DEFAULT_POWERSHELL_TIMEOUT_MS,
+      env: { ...process.env, LMCODE_WIN_CLIPBOARD_IMAGE_PATH: tmpFile },
+    });
+    if (!result.ok || result.stdout.toString('utf-8').trim() !== 'ok') return null;
+    const bytes = readFileSync(tmpFile);
+    if (bytes.length === 0) return null;
+    return { kind: 'image', bytes: new Uint8Array(bytes), mimeType: 'image/png' };
+  } catch {
+    return null;
+  } finally {
+    try {
+      unlinkSync(tmpFile);
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+}
+
 function readClipboardFilePathsViaMacOs(run: RunCommand): string[] {
   const result = run('osascript', ['-l', 'JavaScript', '-e', MACOS_FILE_PATH_SCRIPT], {
     timeoutMs: DEFAULT_LIST_TIMEOUT_MS,
@@ -453,7 +720,7 @@ async function readClipboardFileMediaViaNativeText(
   }
 
   try {
-    return { media: readMediaFromText(await clip.getText()), lookedFileLike };
+    return { media: await readMediaFromText(await clip.getText()), lookedFileLike };
   } catch (error) {
     if (error instanceof ClipboardMediaError) throw error;
     return { media: null, lookedFileLike };
@@ -503,7 +770,8 @@ export async function readClipboardMedia(options?: {
     const wsl = isWSL(env);
 
     if (wayland || wsl) {
-      const fileMedia = readClipboardFileMediaViaWlPaste() ?? readClipboardFileMediaViaXclip();
+      const fileMedia =
+        (await readClipboardFileMediaViaWlPaste()) ?? (await readClipboardFileMediaViaXclip());
       if (fileMedia !== null) return fileMedia;
       image = readClipboardImageViaWlPaste() ?? readClipboardImageViaXclip();
     }
@@ -518,7 +786,10 @@ export async function readClipboardMedia(options?: {
     }
   } else {
     if (platform === 'darwin') {
-      const fileMedia = readMediaFromPaths(readClipboardFilePathsViaMacOs(run));
+      const fileMedia = await readMediaFromPaths(readClipboardFilePathsViaMacOs(run));
+      if (fileMedia !== null) return fileMedia;
+    } else if (platform === 'win32') {
+      const fileMedia = await readMediaFromPaths(readClipboardFilePathsViaWindows(run));
       if (fileMedia !== null) return fileMedia;
     }
 
@@ -533,6 +804,9 @@ export async function readClipboardMedia(options?: {
     }
 
     image = await readClipboardImageViaNative(clip);
+    if (image === null && platform === 'win32') {
+      image = readClipboardImageViaWindowsPowerShell(run);
+    }
   }
 
   if (image === null) return null;

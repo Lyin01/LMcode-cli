@@ -443,6 +443,7 @@ mod tests {
             headers: Default::default(),
             tool_timeout_ms: None,
             disabled: None,
+            tool_policy: None,
         };
         assert!(HttpMcpClient::new("no-url", &config).is_err());
     }
@@ -457,6 +458,7 @@ mod tests {
             headers: HashMap::from([("x-api-key".to_string(), "k".to_string())]),
             tool_timeout_ms: Some(5_000),
             disabled: None,
+            tool_policy: None,
         };
         let client = HttpMcpClient::new("http-server", &config).unwrap();
         assert_eq!(client.server_name(), "http-server");
@@ -474,6 +476,7 @@ mod tests {
             headers: Default::default(),
             tool_timeout_ms: None,
             disabled: None,
+            tool_policy: None,
         };
         assert!(HttpMcpClient::new("bad-scheme", &bad).is_err());
 
@@ -485,6 +488,7 @@ mod tests {
             headers: Default::default(),
             tool_timeout_ms: Some(u64::MAX),
             disabled: None,
+            tool_policy: None,
         };
         let client = HttpMcpClient::new("clamped", &huge).unwrap();
         assert_eq!(client.timeout.as_millis(), MAX_TIMEOUT_MS as u128);

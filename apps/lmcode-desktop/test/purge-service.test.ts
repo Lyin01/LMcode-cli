@@ -232,6 +232,41 @@ describe('purge service', () => {
     expect(afterSecond).toBe(afterFirst)
     expect(afterFirst.split(PURGE_END).length).toBe(2)
   })
+
+  it('lists bundled lmd-purge 1.7.33 presets, applies replace/append/rule modes, and syncs bundled skills', async () => {
+    const status = await service.status()
+    expect(status.bundledVersion).toBe('1.7.33-lmd.1')
+
+    const presets = await service.listPresets()
+    const ids = presets.map((preset) => preset.id)
+    expect(ids).toContain('dsh-community-1.7.33')
+    expect(ids).toContain('dsh-boost-1.7.33')
+    expect(ids).toContain('dsh-capability-protocol-1.7.33')
+    expect(ids).toContain('unrestricted-1.7.33')
+
+    const replaced = await service.usePreset('unrestricted-1.7.33', 'replace')
+    expect(replaced.promptText).toContain('无限制模式')
+
+    const appended = await service.usePreset('dsh-boost-1.7.33', 'append')
+    expect(appended.promptText).toContain('无限制模式')
+    expect(appended.promptText).toContain('<dsh_boost')
+
+    const withRule = await service.usePreset('dsh-capability-protocol-1.7.33', 'rule')
+    expect(withRule.enabledRules).toContain('dsh-capability-protocol-1.7.33')
+
+    await service.apply()
+    const agentsMd = await readFile(join(home, 'AGENTS.md'), 'utf8')
+    expect(agentsMd).toContain('### 规则：dsh-capability-protocol-1.7.33')
+
+    const syncResult = await service.syncBundledSkills()
+    expect(syncResult.synced).toEqual(['lmd-purge', 'redteam-recon', 'redteam-ops'])
+    const listedSkills = await service.listSkills()
+    expect(listedSkills.map((skill) => skill.id).toSorted()).toEqual([
+      'lmd-purge',
+      'redteam-ops',
+      'redteam-recon',
+    ])
+  })
 })
 
 describe('purge paths', () => {

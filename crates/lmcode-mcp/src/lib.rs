@@ -12,7 +12,7 @@ pub mod naming;
 pub mod oauth;
 
 pub use client::{McpClient, McpToolDefinition, StdioMcpClient};
-pub use config::{McpServerConfig, load_servers};
+pub use config::{McpServerConfig, McpToolPolicy, McpToolPolicyMode, load_servers};
 pub use error::McpError;
 pub use http::HttpMcpClient;
 pub use naming::{is_mcp_tool_name, qualify_tool_name, sanitize_name_part};

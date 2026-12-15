@@ -22,6 +22,13 @@ import { MemoryMemoStore } from '@lmcode/memory'
 import { InteractionHub } from './remote/interaction-hub.js'
 import { RemoteManager } from './remote/remote-manager.js'
 import { abortComputerUseInstall } from './computer-use.js'
+import { clearScannedPdfCache } from './document/index.js'
+import { setDefaultPdfPageRasterizer } from './document/pdf.js'
+import {
+  createElectronPdfRasterizer,
+  disposeElectronPdfRasterizer,
+  registerPdfRasterizerScheme,
+} from './document/pdf-rasterizer.js'
 import type { RemoteState } from '../shared/remote-types.js'
 import { registerAllHandlers, type DesktopHandlerRegistration } from './ipc/handler.js'
 import { onceAsync, ShutdownCoordinator, withTimeoutBudget } from './lifecycle.js'
@@ -65,6 +72,10 @@ const __dirname = join(__filename, '..')
 // main process by scripts/build.mjs (`out/remote-app/`) and shipped through
 // electron-builder's `files: out/**/*`. Scanning the pairing QR opens it.
 const remoteWebRoot = fileURLToPath(new URL('../remote-app/', import.meta.url))
+
+// Must run before app.whenReady() so the isolated scanned-PDF rasterizer can
+// load pdf.js ES modules, worker, CMaps and WASM decoders without network access.
+registerPdfRasterizerScheme()
 
 const defaultUserDataDir = app.getPath('userData')
 const runtimeEnvironment = resolveDesktopRuntimeEnvironment({
@@ -747,6 +758,7 @@ function createWindow(): () => Promise<void> {
       clearTimeout(persistBoundsTimer)
       persistBoundsTimer = null
     }
+    disposeElectronPdfRasterizer()
     mainWindow = null
   })
   return loadRenderer
@@ -925,6 +937,13 @@ async function cleanupApplication(): Promise<void> {
     errors.push(error)
   }
   try {
+    setDefaultPdfPageRasterizer(null)
+    disposeElectronPdfRasterizer()
+    clearScannedPdfCache()
+  } catch (error) {
+    errors.push(error)
+  }
+  try {
     unregisterMenuStateListener()
   } catch (error) {
     errors.push(error)
@@ -977,6 +996,7 @@ if (!gotSingleInstanceLock) {
   })
 
   void app.whenReady().then(async () => {
+    setDefaultPdfPageRasterizer(createElectronPdfRasterizer())
     registerMenuStateListener()
     registerUpdateIpcHandlers()
     installApplicationMenu()

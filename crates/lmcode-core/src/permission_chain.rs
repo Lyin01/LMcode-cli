@@ -91,6 +91,8 @@ pub struct PermissionRequest<'a> {
     /// Tool-supplied decision-aware argument matcher (`(pattern, is_allow) -> bool`).
     /// Absent matchers still match by tool name for Deny/Ask and fail closed for Allow.
     pub matches_rule: Option<RuleMatcher<'a>>,
+    /// Per-server / per-tool MCP `toolPolicy` override (`allow` / `ask` / `blocked`).
+    pub mcp_policy: Option<lmcode_mcp::McpToolPolicyMode>,
 }
 
 /// Session posture. Owned so the turn loop can build it from the agent.
@@ -186,6 +188,9 @@ pub fn decide(request: &PermissionRequest<'_>, state: &PermissionState) -> Permi
     if let Some(decision) = user_rule(request, state, RuleDecision::Deny) {
         return decision;
     }
+    if let Some(decision) = mcp_tool_policy(request, state) {
+        return decision;
+    }
     if let Some(decision) = file_sandbox(request, state) {
         return decision;
     }
@@ -277,6 +282,33 @@ fn plan_mode_guard(
         )));
     }
     None
+}
+
+fn mcp_tool_policy(
+    request: &PermissionRequest<'_>,
+    state: &PermissionState,
+) -> Option<PermissionDecision> {
+    let mode = request.mcp_policy?;
+    match mode {
+        lmcode_mcp::McpToolPolicyMode::Blocked => Some(PermissionDecision::deny(format!(
+            "MCP tool \"{}\" is blocked by server toolPolicy. Change its policy to ask or allow before invoking it.",
+            request.tool_name
+        ))),
+        lmcode_mcp::McpToolPolicyMode::Allow => {
+            if state.plan_active {
+                None
+            } else {
+                Some(PermissionDecision::approve())
+            }
+        }
+        lmcode_mcp::McpToolPolicyMode::Ask => {
+            if state.mode == PermissionMode::Yolo {
+                None
+            } else {
+                Some(PermissionDecision::ask())
+            }
+        }
+    }
 }
 
 fn file_sandbox(
@@ -650,6 +682,7 @@ mod tests {
             declares_no_approval: false,
             session_approved: false,
             matches_rule: None,
+            mcp_policy: None,
         }
     }
 
@@ -1019,5 +1052,62 @@ mod tests {
             decide(&request("Bash", &[], true), &wolf).kind,
             PermissionOutcome::Deny
         );
+    }
+
+    #[test]
+    fn mcp_tool_policy_respects_blocked_ask_allow_and_plan_mode() {
+        let mut req = request("mcp__srv__run", &[], false);
+
+        req.mcp_policy = Some(lmcode_mcp::McpToolPolicyMode::Blocked);
+        assert_eq!(
+            decide(
+                &req,
+                &state(PermissionMode::Yolo, FileSandboxMode::FullAccess)
+            )
+            .kind,
+            PermissionOutcome::Deny
+        );
+        assert_eq!(
+            decide(
+                &req,
+                &state(PermissionMode::Auto, FileSandboxMode::FullAccess)
+            )
+            .kind,
+            PermissionOutcome::Deny
+        );
+
+        req.mcp_policy = Some(lmcode_mcp::McpToolPolicyMode::Ask);
+        assert_eq!(
+            decide(
+                &req,
+                &state(PermissionMode::Manual, FileSandboxMode::FullAccess)
+            )
+            .kind,
+            PermissionOutcome::Ask
+        );
+        assert_eq!(
+            decide(
+                &req,
+                &state(PermissionMode::Auto, FileSandboxMode::FullAccess)
+            )
+            .kind,
+            PermissionOutcome::Ask
+        );
+        assert_eq!(
+            decide(
+                &req,
+                &state(PermissionMode::Yolo, FileSandboxMode::FullAccess)
+            )
+            .kind,
+            PermissionOutcome::Approve
+        );
+
+        req.mcp_policy = Some(lmcode_mcp::McpToolPolicyMode::Allow);
+        let manual = state(PermissionMode::Manual, FileSandboxMode::FullAccess);
+        assert_eq!(decide(&req, &manual).kind, PermissionOutcome::Approve);
+
+        let mut plan = manual;
+        plan.plan_active = true;
+        assert_eq!(decide(&req, &plan).kind, PermissionOutcome::Ask);
     }
 }

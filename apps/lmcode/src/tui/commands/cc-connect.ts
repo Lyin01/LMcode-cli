@@ -37,7 +37,11 @@ const PLATFORMS: PlatformDef[] = [
   { name: "Discord", type: "discord", setupCmd: "discord setup --project default" },
   { name: "Slack", type: "slack", setupCmd: "slack setup --project default" },
   { name: "QQ", type: "qq", setupCmd: "qq setup --project default", note: "需要 NapCat/OneBot" },
+  { name: "QQ Bot (官方)", type: "qqbot", setupCmd: "qqbot setup --project default" },
   { name: "企业微信", type: "wecom", setupCmd: "wecom setup --project default", note: "需要公网 IP" },
+  { name: "LINE", type: "line", setupCmd: "line setup --project default", note: "需要公网 URL" },
+  { name: "微博", type: "weibo", setupCmd: "weibo setup --project default" },
+  { name: "WPS 协作", type: "wps-xiezuo", setupCmd: "wps-xiezuo setup --project default" },
 ];
 
 const CONFIG_PATH = join(homedir(), ".cc-connect", "config.toml");
@@ -60,6 +64,23 @@ async function checkCcConnect(): Promise<{ installed: boolean; version?: string 
 }
 
 function detectLmcodePath(): string {
+  const execBase = process.execPath.toLowerCase();
+  if (
+    execBase.endsWith("/lm") ||
+    execBase.endsWith("\\lm") ||
+    execBase.endsWith("/lm.exe") ||
+    execBase.endsWith("\\lm.exe")
+  ) {
+    return `${process.execPath} stream-json`;
+  }
+
+  if (execBase.includes("node") && process.argv[1]) {
+    const arg1 = process.argv[1];
+    if (arg1.includes("lmcode") || arg1.includes("lm")) {
+      return `node ${arg1} stream-json`;
+    }
+  }
+
   const onPath = resolveLmOnPath();
   return onPath ? `${onPath} stream-json` : "lm stream-json";
 }
@@ -165,17 +186,15 @@ function buildNoticeText(
 
   // ── Quick Reference (front & center) ──
   parts.push("");
-  parts.push("📋 常用管理指令（建议复制保存）：");
+  parts.push(`📋 常用管理指令 (${daemon.method})：`);
   parts.push("");
-  parts.push(`  pm2 status                         查看运行状态（online = 正常）`);
-  parts.push(`  pm2 restart cc-connect             重启服务`);
-  parts.push(`  pm2 stop cc-connect                停止服务`);
-  parts.push(`  pm2 logs cc-connect                查看日志`);
-  parts.push(`  pm2 delete cc-connect              完全删除`);
+  for (const cmd of daemon.helpCommands) {
+    parts.push(`  ${cmd}`);
+  }
   if (isReconfigure) {
     parts.push("");
-    parts.push("  ⚠ 不要再次运行 /cc-connect 并选择相同平台，否则会覆盖已有配置！");
-    parts.push("    如需更换平台，请先删除 C:\\Users\\<用户名>\\.cc-connect\\config.toml");
+    parts.push("  ⚠ 该平台已配置，重复选择不会覆盖已有配置。");
+    parts.push(`    如需重新配置，请编辑或删除 ${CONFIG_PATH}`);
   }
 
   // ── Detailed setup steps ──
@@ -222,9 +241,11 @@ function buildNoticeText(
   parts.push("");
   parts.push("💡 激活附件回传（让 Agent 能发图片和文件）：");
   parts.push("  在聊天窗口发送 /bind setup");
-  parts.push("");
-  parts.push("💡 开机自启已通过 Startup 文件夹中的 cc-connect-startup.bat 实现。");
-  parts.push("  如需手动重启服务：pm2 resurrect");
+  if (process.platform === "win32") {
+    parts.push("");
+    parts.push("💡 开机自启已通过 Startup 文件夹中的 cc-connect-startup.bat 实现。");
+    parts.push("  如需手动重启服务：pm2 resurrect");
+  }
 
   return parts.join("\n");
 }

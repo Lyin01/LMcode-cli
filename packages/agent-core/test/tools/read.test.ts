@@ -799,6 +799,73 @@ describe('ReadTool', () => {
     expect(result.output).toContain('Total lines in file: 5.');
     expect(result.output).toContain('Lines [4] were truncated.');
   });
+
+  it('extracts numbered text from OOXML .docx documents', async () => {
+    const entryName = Buffer.from('word/document.xml', 'utf8');
+    const xml = Buffer.from(
+      '<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>Hello DOCX</w:t></w:r></w:p></w:body></w:document>',
+      'utf8',
+    );
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt32LE(xml.length, 18);
+    localHeader.writeUInt32LE(xml.length, 22);
+    localHeader.writeUInt16LE(entryName.length, 26);
+
+    const centralOffset = localHeader.length + entryName.length + xml.length;
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt32LE(xml.length, 20);
+    centralHeader.writeUInt32LE(xml.length, 24);
+    centralHeader.writeUInt16LE(entryName.length, 28);
+
+    const centralSize = centralHeader.length + entryName.length;
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(centralSize, 12);
+    eocd.writeUInt32LE(centralOffset, 16);
+
+    const docxBytes = Buffer.concat([localHeader, entryName, xml, centralHeader, entryName, eocd]);
+    const tool = new ReadTool(
+      createFakeJian({
+        stat: vi.fn<Jian['stat']>().mockResolvedValue({ ...REGULAR_FILE_STAT, stSize: docxBytes.length }),
+        readBytes: vi.fn<Jian['readBytes']>().mockImplementation(async (_path, n) => {
+          return n === undefined ? docxBytes : docxBytes.subarray(0, n);
+        }),
+      }),
+      PERMISSIVE_WORKSPACE,
+    );
+
+    const result = await executeTool(tool, context({ path: '/tmp/report.docx' }));
+    const output = toolContentString(result);
+
+    expect(result.isError).toBeFalsy();
+    expect(output).toContain('1\tHello DOCX');
+    expect(output).toContain('Total lines in file: 1.');
+  });
+
+  it('rejects legacy binary .doc files with a conversion hint', async () => {
+    const oleHeader = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
+    const tool = new ReadTool(
+      createFakeJian({
+        stat: vi.fn<Jian['stat']>().mockResolvedValue({ ...REGULAR_FILE_STAT, stSize: oleHeader.length }),
+        readBytes: vi.fn<Jian['readBytes']>().mockResolvedValue(oleHeader),
+      }),
+      PERMISSIVE_WORKSPACE,
+    );
+
+    const result = await executeTool(tool, context({ path: '/tmp/legacy.doc' }));
+    const output = toolContentString(result);
+
+    expect(result.isError).toBe(true);
+    expect(output).toContain('legacy binary Office format');
+    expect(output).toContain('.docx');
+  });
 });
 
 describe('ReadTool description and schema parity', () => {

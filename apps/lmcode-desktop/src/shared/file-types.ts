@@ -28,6 +28,13 @@ export interface ImageFileAttachmentPreview {
   readonly mimeType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'
   readonly sizeBytes: number
   readonly dataUrl: string
+  /** Set when image pages were rasterized from a scanned/image-only PDF. */
+  readonly sourceFormat?: DocumentSourceFormat
+  /** Total page count of the source PDF document. */
+  readonly pageCount?: number
+  /** Number of rendered pages attached when capped by page/size budget. */
+  readonly renderedPageCount?: number
+  readonly truncated?: boolean
 }
 
 export type FileAttachmentPreview =

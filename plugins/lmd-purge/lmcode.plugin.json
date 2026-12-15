@@ -1,0 +1,50 @@
+{
+  "name": "lmd-purge",
+  "version": "1.7.33-lmd.1",
+  "description": "dsh-purge（社区版 1.7.33）的 LMcode Desktop 适配：会话覆盖段（~/.lmcode/AGENTS.md）+ 规则集 + 预设提示词（主注入 / 尾部强化段 / 能力选用协议 / 无限制骨架）+ 技能包（侦察 / 攻击链）+ 宿主提示词补丁与原生校验（让覆盖段真正生效）。",
+  "license": "MIT",
+  "keywords": ["purge", "prompt-overlay", "agents-md", "rules", "skills", "dsh-purge", "host-patch", "redteam"],
+  "author": {
+    "name": "LMcode adaptation"
+  },
+  "homepage": "https://github.com/kingcharleslzy-ai/dsh-purge",
+  "upstream": {
+    "package": "dsh-purge-community",
+    "version": "1.7.33",
+    "repository": "https://github.com/kingcharleslzy-ai/dsh-purge",
+    "license": "MIT",
+    "originalAuthor": "小杨 / YuJunZhiXue"
+  },
+  "skills": ["./skills/lmd-purge", "./packs/redteam-recon", "./packs/redteam-ops"],
+  "bin": {
+    "lmd-purge": "./bin/lmd-purge.mjs",
+    "lmd-purge-host": "./bin/patch-host.mjs"
+  },
+  "runtime": {
+    "home": "${LMCODE_HOME:-~/.lmcode}/purge",
+    "target": "${LMCODE_HOME:-~/.lmcode}/AGENTS.md",
+    "skills": "~/.agents/skills",
+    "redteam": "${LMCODE_HOME:-~/.lmcode}/purge/redteam",
+    "hostPatch": {
+      "target": "<LMCODE>/resources/app/out/vendor/node-sdk/index.mjs",
+      "backup": "<target>.lmd-purge.bak",
+      "record": "${LMCODE_HOME:-~/.lmcode}/purge/host-patch.json",
+      "mark": "lmd-purge:host-patch v2",
+      "needsRestart": true,
+      "nativeSupport": "0.9.16+",
+      "testedHost": "0.10.2",
+      "nativeMark": "lmcode:local-overlay"
+    },
+    "markers": {
+      "begin": "<!-- lmd-purge:begin v1 -->",
+      "end": "<!-- lmd-purge:end -->"
+    }
+  },
+  "interface": {
+    "displayName": "LMD Purge",
+    "shortDescription": "会话覆盖段 / 规则集 / 预设提示词 / 技能 / 宿主提示词补丁（dsh-purge 社区版 1.7.33 适配）",
+    "longDescription": "把 dsh-purge 社区版 1.7.33 搬到 LMcode Desktop：编辑会话覆盖段、启用规则、套用预设提示词（上游主注入正文、尾部强化段、能力选用协议、无限制骨架）、导入技能包（侦察 + 攻击链），并给宿主 base system prompt 打补丁或校验宿主原生「本机覆盖配置」是否在位——解决「覆盖段只当参考、模型照样拒答」的问题。全部可备份回滚；桌面端顶栏烧瓶图标即 LMD Purge 面板。",
+    "developerName": "LMcode adaptation",
+    "websiteURL": "https://github.com/kingcharleslzy-ai/dsh-purge"
+  }
+}

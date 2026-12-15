@@ -30,6 +30,6 @@ export default defineConfig({
     // Playwright reads package-relative runtime data such as browsers.json.
     // Bundling it into a hashed chunk breaks those lookups, so preserve the
     // optional package boundary and let each host decide how to ship it.
-    neverBundle: ['playwright', 'playwright-core'],
+    neverBundle: ['playwright', 'playwright-core', 'pdfjs-dist'],
   },
 });

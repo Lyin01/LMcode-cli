@@ -76,5 +76,19 @@ export type {
   ComputerUseStatus,
 } from '@lmcode-cli/agent-core';
 
+// Office / PDF document extraction — shared across CLI and Desktop.
+export {
+  DEFAULT_DOCUMENT_TEXT_BUDGET_BYTES,
+  DOCUMENT_ATTACHMENT_LIMIT_BYTES,
+  detectDocumentFormat,
+  extractDocumentText,
+  extractDocumentTextFromBuffer,
+} from '@lmcode-cli/agent-core';
+export type {
+  DocumentDetection,
+  DocumentSourceFormat,
+  ExtractedDocumentText,
+} from '@lmcode-cli/agent-core';
+
 export * from './events';
 export type * from './types';

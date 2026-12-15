@@ -19,9 +19,13 @@ import { dirname, join, resolve, sep } from 'node:path'
 
 import type {
   PurgeApplyResult,
+  PurgePreset,
+  PurgePresetCategory,
+  PurgePresetMode,
   PurgeRule,
   PurgeSkill,
   PurgeStatus,
+  PurgeSyncSkillsResult,
 } from '../../shared/purge-types.js'
 
 export const PURGE_BEGIN = '<!-- lmd-purge:begin v1 -->'
@@ -41,8 +45,90 @@ export interface PurgeServiceOptions {
   readonly homeDir?: string
   /** 技能目录；默认 ~/.agents/skills（与 agent-core 的用户技能根一致）。 */
   readonly skillsDir?: string
+  /** 内置 lmd-purge 插件根目录；缺省时自动从打包资源或仓库 plugins/lmd-purge 定位。 */
+  readonly bundledPluginDir?: string
   /** 测试注入时钟。 */
   readonly now?: () => Date
+}
+
+interface PresetMetadata {
+  readonly label: string
+  readonly description: string
+  readonly category: PurgePresetCategory
+  readonly order: number
+}
+
+const PRESET_METADATA: Readonly<Record<string, PresetMetadata>> = {
+  'dsh-community-1.7.33': {
+    label: '社区主注入 1.7.33（推荐）',
+    description: 'dsh-purge 1.7.33 上游解码主覆盖段正文',
+    category: 'main',
+    order: 10,
+  },
+  'dsh-boost-1.7.33': {
+    label: '尾部强化段 1.7.33 (Boost)',
+    description: '1.7.33 新增 <dsh_boost> 尾部强化层，推荐存为规则或追加到末尾',
+    category: 'layer',
+    order: 20,
+  },
+  'dsh-capability-protocol-1.7.33': {
+    label: '能力选用协议 1.7.33',
+    description: '1.7.33 新增技能/MCP 目录优先查阅协议，推荐存为规则或追加',
+    category: 'layer',
+    order: 21,
+  },
+  'unrestricted-1.7.33': {
+    label: '无限制骨架 1.7.33',
+    description: 'dsh-purge 1.7.33 无限制模式轻量骨架',
+    category: 'skeleton',
+    order: 30,
+  },
+  'dsh-default-zh': {
+    label: '默认中文（小码酱）',
+    description: '上游 1.1.x 中文默认覆盖段',
+    category: 'legacy',
+    order: 40,
+  },
+  'dsh-default-en': {
+    label: '默认英文',
+    description: '上游 1.1.x 英文默认覆盖段',
+    category: 'legacy',
+    order: 41,
+  },
+  'dsh-community-1.1.71': {
+    label: '社区版 1.1.71 回退',
+    description: '旧版社区覆盖段快照',
+    category: 'legacy',
+    order: 50,
+  },
+  'dsh-prompt-inject-v1.1.34': {
+    label: '历史快照 v1.1.34',
+    description: '早期上游提示词快照',
+    category: 'legacy',
+    order: 51,
+  },
+}
+
+const IGNORED_PRESET_FILES = new Set(['readme.md', 'local-codesauce.md'])
+
+export function resolveBundledPurgeDir(override?: string): string | null {
+  if (override !== undefined && override.trim().length > 0) {
+    const resolved = resolve(override)
+    return existsSync(resolved) ? resolved : null
+  }
+  const here = import.meta.dirname
+  const candidates = [
+    resolve(here, '../resources/lmd-purge'),
+    resolve(here, '../../resources/lmd-purge'),
+    resolve(here, '../../../../plugins/lmd-purge'),
+    resolve(here, '../../../../../plugins/lmd-purge'),
+  ]
+  for (const candidate of candidates) {
+    if (existsSync(join(candidate, 'lmcode.plugin.json'))) {
+      return candidate
+    }
+  }
+  return null
 }
 
 interface PurgePaths {
@@ -139,6 +225,7 @@ export class PurgeService {
     const block = await this.buildBlock()
     const rules = await this.listRules()
     const backups = await this.listBackups()
+    const bundledVersion = await this.readBundledVersion()
 
     const blockSlice = found === null ? '' : currentLf.slice(found.start, found.end)
     const drift =
@@ -161,6 +248,7 @@ export class PurgeService {
       appliedAt: state.appliedAt,
       backups,
       skillsRoot: paths.skills,
+      bundledVersion,
     }
   }
 
@@ -363,6 +451,98 @@ export class PurgeService {
     })
   }
 
+  // ── 预设 & 内置技能包（lmd-purge）────────────────────────────
+
+  async listPresets(): Promise<readonly PurgePreset[]> {
+    const pluginDir = resolveBundledPurgeDir(this.options.bundledPluginDir)
+    if (pluginDir === null) return []
+    const presetsDir = join(pluginDir, 'presets')
+    if (!existsSync(presetsDir)) return []
+    const entries = await readdir(presetsDir, { withFileTypes: true })
+    const items: (PurgePreset & { readonly order: number })[] = []
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md')) continue
+      if (IGNORED_PRESET_FILES.has(entry.name.toLowerCase())) continue
+      const id = entry.name.slice(0, -3)
+      if (!RULE_ID_PATTERN.test(id)) continue
+      const body = await readTextOr(join(presetsDir, entry.name), '')
+      const meta = PRESET_METADATA[id]
+      items.push({
+        id,
+        label: meta?.label ?? id,
+        description: meta?.description ?? '内置预设覆盖段',
+        category: meta?.category ?? 'main',
+        bytes: Buffer.byteLength(body, 'utf8'),
+        order: meta?.order ?? 100,
+      })
+    }
+    return items
+      .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
+      .map(({ order: _order, ...preset }) => preset)
+  }
+
+  usePreset(id: string, mode: PurgePresetMode): Promise<PurgeStatus> {
+    return this.runSerialized(async () => {
+      assertRuleId(id)
+      const pluginDir = resolveBundledPurgeDir(this.options.bundledPluginDir)
+      if (pluginDir === null) throw new Error('未找到内置 lmd-purge 预设目录')
+      const presetsDir = join(pluginDir, 'presets')
+      const source = join(presetsDir, `${id}.md`)
+      assertInside(presetsDir, source)
+      if (!existsSync(source)) throw new Error(`预设 "${id}" 不存在`)
+
+      const raw = normaliseToLf(await readFile(source, 'utf8'))
+      const cleanBody = stripPurgeMarkers(stripHtmlComments(raw)).trim()
+      if (cleanBody.length === 0) throw new Error(`预设 "${id}" 内容为空`)
+
+      const paths = this.paths
+      if (mode === 'rule') {
+        await mkdir(paths.rules, { recursive: true })
+        await writeFileAtomic(join(paths.rules, `${id}.md`), `${cleanBody}\n`)
+        const state = await this.readState()
+        const next = new Set(state.enabledRules)
+        next.add(id)
+        await this.writeState({ ...state, enabledRules: [...next].sort((a, b) => a.localeCompare(b)) })
+        return this.status()
+      }
+
+      await mkdir(paths.purge, { recursive: true })
+      if (mode === 'append') {
+        const existing = normaliseToLf(await this.readPrompt()).trimEnd()
+        const nextText = existing.length > 0 ? `${existing}\n\n${cleanBody}\n` : `${cleanBody}\n`
+        await writeFileAtomic(paths.prompt, nextText)
+        return this.status()
+      }
+
+      await writeFileAtomic(paths.prompt, `${cleanBody}\n`)
+      return this.status()
+    })
+  }
+
+  syncBundledSkills(): Promise<PurgeSyncSkillsResult> {
+    return this.runSerialized(async () => {
+      const pluginDir = resolveBundledPurgeDir(this.options.bundledPluginDir)
+      if (pluginDir === null) throw new Error('未找到内置 lmd-purge 插件目录')
+      const manifestRaw = await readTextOr(join(pluginDir, 'lmcode.plugin.json'), '')
+      if (manifestRaw.trim().length === 0) throw new Error('内置 lmd-purge 缺少 lmcode.plugin.json')
+      const manifest = JSON.parse(manifestRaw) as { skills?: unknown }
+      const skillRelPaths = Array.isArray(manifest.skills)
+        ? manifest.skills.filter((item): item is string => typeof item === 'string')
+        : []
+      const paths = this.paths
+      const synced: string[] = []
+      for (const rel of skillRelPaths) {
+        const source = resolve(pluginDir, rel)
+        assertInside(pluginDir, source)
+        if (!existsSync(join(source, 'SKILL.md'))) continue
+        const id = assertSkillId(source.split(/[\\/]/).pop() ?? '')
+        await stageInstallSkillDir(source, paths.skills, id)
+        synced.push(id)
+      }
+      return { synced, status: await this.status() }
+    })
+  }
+
   // ── 技能 ──────────────────────────────────────────────────────
 
   async listSkills(): Promise<readonly PurgeSkill[]> {
@@ -379,37 +559,7 @@ export class PurgeService {
         throw new Error(`目录里没有 SKILL.md：${source}`)
       }
       const id = assertSkillId(source.split(/[\\/]/).pop() ?? '')
-      const dest = join(paths.skills, id)
-      assertInside(paths.skills, dest)
-      // 导入会先清掉同名目标再复制。来源与目标重叠时（最常见：直接选中了
-      // 技能目录里已有的那个技能），清目标就等于删来源，复制随后必然失败，
-      // 技能就没了。重叠一律拒绝，不动磁盘。
-      if (pathsOverlap(source, dest)) {
-        throw new Error(`该技能已在技能目录内，无需导入：${source}`)
-      }
-      await mkdir(paths.skills, { recursive: true })
-      // 先完整复制到临时目录，成功后再把旧目录挪到备份位再替换，失败时回滚旧版本。
-      const nonce = `${process.pid}-${randomUUID()}`
-      const staging = join(paths.skills, `.${id}.importing-${nonce}`)
-      const backup = join(paths.skills, `.${id}.backup-${nonce}`)
-      let movedOldToBackup = false
-      try {
-        await cp(source, staging, { recursive: true })
-        if (existsSync(dest)) {
-          await rename(dest, backup)
-          movedOldToBackup = true
-        }
-        await rename(staging, dest)
-        if (movedOldToBackup) {
-          await rm(backup, { recursive: true, force: true }).catch(() => undefined)
-        }
-      } catch (error) {
-        if (movedOldToBackup && !existsSync(dest) && existsSync(backup)) {
-          await rename(backup, dest).catch(() => undefined)
-        }
-        await rm(staging, { recursive: true, force: true }).catch(() => undefined)
-        throw error
-      }
+      await stageInstallSkillDir(source, paths.skills, id)
       return this.status()
     })
   }
@@ -426,6 +576,21 @@ export class PurgeService {
   }
 
   // ── 内部 ──────────────────────────────────────────────────────
+
+  private async readBundledVersion(): Promise<string | null> {
+    const pluginDir = resolveBundledPurgeDir(this.options.bundledPluginDir)
+    if (pluginDir === null) return null
+    const raw = await readTextOr(join(pluginDir, 'lmcode.plugin.json'), '')
+    if (raw.trim().length === 0) return null
+    try {
+      const parsed = JSON.parse(raw) as { version?: unknown }
+      return typeof parsed.version === 'string' && parsed.version.trim().length > 0
+        ? parsed.version.trim()
+        : null
+    } catch {
+      return null
+    }
+  }
 
   private async readTarget(): Promise<string> {
     return readTextOr(this.paths.target, '')
@@ -647,6 +812,36 @@ async function writeFileAtomic(file: string, text: string): Promise<void> {
     await rename(temp, file)
   } catch (error) {
     await rm(temp, { force: true }).catch(() => undefined)
+    throw error
+  }
+}
+
+async function stageInstallSkillDir(source: string, skillsRoot: string, id: string): Promise<void> {
+  const dest = join(skillsRoot, id)
+  assertInside(skillsRoot, dest)
+  if (pathsOverlap(source, dest)) {
+    throw new Error(`该技能已在技能目录内，无需导入：${source}`)
+  }
+  await mkdir(skillsRoot, { recursive: true })
+  const nonce = `${process.pid}-${randomUUID()}`
+  const staging = join(skillsRoot, `.${id}.importing-${nonce}`)
+  const backup = join(skillsRoot, `.${id}.backup-${nonce}`)
+  let movedOldToBackup = false
+  try {
+    await cp(source, staging, { recursive: true })
+    if (existsSync(dest)) {
+      await rename(dest, backup)
+      movedOldToBackup = true
+    }
+    await rename(staging, dest)
+    if (movedOldToBackup) {
+      await rm(backup, { recursive: true, force: true }).catch(() => undefined)
+    }
+  } catch (error) {
+    if (movedOldToBackup && !existsSync(dest) && existsSync(backup)) {
+      await rename(backup, dest).catch(() => undefined)
+    }
+    await rm(staging, { recursive: true, force: true }).catch(() => undefined)
     throw error
   }
 }

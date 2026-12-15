@@ -18,6 +18,9 @@ import {
   LmcodeHarness,
   log,
   resolveLmcodeHome,
+  type PermissionMode,
+  type PromptInput,
+  type PromptPart,
   type Session,
 } from "@lmcode-cli/lmcode-sdk";
 
@@ -150,6 +153,7 @@ interface StreamJsonOptions {
   workDir?: string;
   skillsDirs: string[];
   appendSystemPrompt?: string;
+  version?: string;
 }
 
 interface TokenUsage {
@@ -419,24 +423,66 @@ async function* readStdinMessages(): AsyncGenerator<StdinMessage> {
   }
 }
 
-/** Extract plain text from a Claude Code-style user message. */
-function extractUserText(msg: StdinUserMessage): string {
+const ALLOWED_STDIN_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+]);
+const MAX_STDIN_IMAGE_BYTES = 20 * 1024 * 1024;
+
+function estimateBase64Bytes(b64: string): number {
+  const padding = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
+}
+
+/**
+ * Extract user prompt input from a Claude Code-style stdin message.
+ * Preserves validated base64 raster images alongside text parts; returns plain
+ * string when text-only so existing callers/sessions see identical payloads.
+ */
+export function extractUserInput(msg: StdinUserMessage): string | PromptInput | null {
   const content = msg.message?.content;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  // Multimodal: extract text parts only
-  return content
-    .filter(
-      (b): b is { type: "text"; text: string } =>
-        typeof b === "object" && b !== null && b.type === "text" && typeof b.text === "string",
-    )
-    .map((b) => b.text)
-    .join("\n");
+  if (typeof content === "string") {
+    return content.length > 0 ? content : null;
+  }
+  if (!Array.isArray(content)) return null;
+
+  const textParts: string[] = [];
+  const promptParts: PromptPart[] = [];
+  let hasMedia = false;
+
+  for (const block of content) {
+    if (typeof block !== "object" || block === null) continue;
+    if (block.type === "text" && typeof block.text === "string" && block.text.length > 0) {
+      textParts.push(block.text);
+      promptParts.push({ type: "text", text: block.text });
+      continue;
+    }
+    if (block.type === "image" && block.source?.type === "base64") {
+      const mime = block.source.media_type?.trim().toLowerCase();
+      const rawData = typeof block.source.data === "string" ? block.source.data.replaceAll(/\s+/g, "") : "";
+      if (
+        mime &&
+        ALLOWED_STDIN_IMAGE_MIMES.has(mime) &&
+        rawData.length > 0 &&
+        estimateBase64Bytes(rawData) <= MAX_STDIN_IMAGE_BYTES
+      ) {
+        hasMedia = true;
+        promptParts.push({
+          type: "image_url",
+          imageUrl: { url: `data:${mime};base64,${rawData}` },
+        });
+      }
+    }
+  }
+
+  if (promptParts.length === 0) return null;
+  if (!hasMedia) return textParts.join("\n");
+  return promptParts;
 }
 
 // ─── Mode mapping ─────────────────────────────────────────────────────────
-
-import type { PermissionMode } from "@lmcode-cli/lmcode-sdk";
 
 interface MappedMode {
   permission: PermissionMode;
@@ -471,7 +517,7 @@ export async function runStreamJson(opts: StreamJsonOptions): Promise<void> {
 
   const harness = new LmcodeHarness({
     homeDir,
-    identity: createLmcodeHostIdentity("dev"),
+    identity: createLmcodeHostIdentity(opts.version ?? "dev"),
     uiMode: "print",
     skillDirs: opts.skillsDirs,
   });
@@ -530,9 +576,12 @@ export async function runStreamJson(opts: StreamJsonOptions): Promise<void> {
     // loop free so `control_response` messages can resolve in-flight tool
     // approvals without AB-BA deadlock.
     let turnQueue: Promise<void> = Promise.resolve();
-    const NON_FATAL_BACKGROUND_ERRORS = new Set<string>(["mcp.startup_failed"]);
+    const NON_FATAL_BACKGROUND_ERRORS = new Set<string>([
+      "mcp.startup_failed",
+      "compaction.failed",
+    ]);
 
-    const runUserTurn = async (userText: string): Promise<void> => {
+    const runUserTurn = async (userInput: string | PromptInput): Promise<void> => {
       // ── Create or reuse session ──────────────────────────────────────
       // One channel = one session.  Use --resume if cc-connect passes one,
       // otherwise fall back to the deterministic key.
@@ -549,6 +598,13 @@ export async function runStreamJson(opts: StreamJsonOptions): Promise<void> {
               id: sessionKey,
               additionalSystemPrompt,
             });
+            if (opts.model) {
+              await session.setModel(opts.model);
+            }
+            if (opts.permissionMode !== undefined) {
+              await session.setPermission(mappedPermission);
+              await session.setPlanMode(mappedPlanMode);
+            }
             log.info("stream-json: resumed session", { sessionId: session.id });
           } catch (err) {
             const errMsg = err instanceof Error ? err.message : String(err);
@@ -760,7 +816,7 @@ export async function runStreamJson(opts: StreamJsonOptions): Promise<void> {
         // All other event types are silently ignored.
       });
 
-      session!.prompt(userText).catch(async (error: unknown) => {
+      session!.prompt(userInput).catch(async (error: unknown) => {
         const msg = error instanceof Error ? error.message : String(error);
         // Orphaned tool_calls in session history — recreate the session
         // so the next message starts fresh.
@@ -803,14 +859,14 @@ export async function runStreamJson(opts: StreamJsonOptions): Promise<void> {
       }
 
       // msg.type === "user"
-      const userText = extractUserText(msg);
-      if (!userText) {
+      const userInput = extractUserInput(msg);
+      if (userInput === null) {
         log.warn("stream-json: empty user message, skipping");
         continue;
       }
 
       turnQueue = turnQueue
-        .then(() => runUserTurn(userText))
+        .then(() => runUserTurn(userInput))
         .catch((error: unknown) => {
           log.error("stream-json: turn failed", { error });
           writer.emitResult("error", error instanceof Error ? error.message : String(error));

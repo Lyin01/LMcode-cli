@@ -2,6 +2,21 @@
 
 LMCODE 的 Electron 桌面客户端。它复用 `@lmcode-cli/lmcode-sdk` 运行 Agent，会话、目标、审批、MCP、记忆和后台任务与 CLI/TUI 使用同一套核心能力。
 
+## 0.10.2
+
+扫描件 PDF 自动转图识别、LMD Purge 1.7.33 内置集成，以及 LMcode CLI（TS + Rust 双端）全面 RSI 对齐桌面端（Wave 7）：
+
+- **扫描件 PDF 自动光栅化识别与错误提示净化（`lmcode-desktop`）**：
+  - 修复附加纯图片/扫描件 PDF 时报 `Error invoking remote method 'lmcode:readFileAttachment': 该 PDF 未包含可提取的文字（可能是扫描件）` 的问题：在主进程新增沙箱化 Electron PDF 页面光栅化引擎（`lmcode-pdf://` 协议 + 内置 `pdfjs-dist/wasm`），对无文字层 PDF 自动将页面渲染为图片附件并带 LRU 缓存，支持多模态模型直接识图阅读。
+  - 为 `AttachmentStrip`、`Composer` 与 `WelcomeScreen` 补齐扫描件转图状态指示与徽章，并通过 `formatUserErrorMessage` 统一剥离 Electron IPC 技术前缀。
+- **LMD Purge 升级至 `1.7.33-lmd.1` 并内置集成（`plugins/lmd-purge` / `lmcode-desktop`）**：
+  - 将更新后的 `lmd-purge`（`1.7.33-lmd.1`，对齐上游 `dsh-purge` Community `1.7.33`）纳入仓库并随桌面端安装包一并分发；补齐 0.10.x 原生覆盖配置校验、便携版宿主自动定位、规则起止标记剥离与纯解析字符串解码。
+  - 桌面端 `LMD Purge` 面板新增 **「内置预设（1.7.33）」** 面板，支持一键载入 `dsh-community-1.7.33` / `unrestricted-1.7.33` 主注入覆盖段，或将 1.7.33 新增分层文本（`dsh-boost-1.7.33` 尾部强化段、`dsh-capability-protocol-1.7.33` 能力选用协议）一键存为已启用规则或追加到末尾；技能页新增 **「同步内置技能包」**，一键同步 `lmd-purge`、`redteam-recon`（14 篇）与 `redteam-ops`（9 篇）到 `~/.agents/skills`。
+- **LMcode CLI（TS 版 + Rust 版）全栈 RSI 对齐桌面端（`packages/*` / `apps/lmcode` / `crates/*`）**：
+  - **文档读取与媒体附件**：将纯 Node OOXML（`.docx`/`.xlsx`）流式解析与可选 `pdfjs-dist` PDF 提取下沉至 `agent-core` 与 `node-sdk`，`Read` 工具支持分页与 100 KB 限流读取文档并对旧版 `.doc`/`.xls`/`.ppt` 给出转换提示；TS 剪贴板修复 64B EXIF JPEG 误拒、补齐 Windows 文件拖放与文档附件（`[doc #N]`）、括弧粘贴识别及敏感/UNC 路径拦截。
+  - **MCP 工具级权限策略**：TS CLI（`/mcp policy <server> <inherit|allow|ask|blocked>` 与面板 `p` 快捷键）与 Rust 侧（`lmcode-mcp` + `lmcode-core` 权限链 + `lmcode-tui` `/mcp` 面板）均实现与桌面端一致的运行时策略切换与 `mcp.json` 持久化。
+  - **TUI、流式协议与 Rust 深度对齐**：TS 侧补齐重试回滚、压缩失败/阻塞提示、大 base64 脱敏、`stream-json` 图片块支持、12 平台 `cc-connect` 向导与 POSIX 路径直通；Rust 侧补齐 `ModelCapabilities`（`image_in`/`video_in`）与配置未知字段透传、非视觉模型图片落盘降级、`[loop_control]` 流首字/空闲超时重试、`ftyp`（HEIC/AVIF）与图片尺寸嗅探、`Read` 100 KB 限流与负偏移别名、内置 `dream` 技能、`SwappableProvider`、TUI 交互式 `AskUserQuestion` 弹窗/完整斜杠命令/会话重放/括弧粘贴/滚轮/`tool_call_id` 配对，以及 `lmcode-cli` 共享全量工具装配与双向审批 `stream-json`。
+
 ## 0.10.1
 
 深度安全、协议保真度与全栈生命周期加固（Wave 5 + Wave 6 RSI）：系统审计并修复 TypeScript 核心层、LLM 协议层、CLI/TUI、Electron 桌面端主进程/渲染器以及 Rust 重写工作区（全部 8 个 crate）中的安全边界、并发竞态与持久化隐患。

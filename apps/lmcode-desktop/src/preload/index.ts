@@ -435,6 +435,13 @@ const lmcodeAPI = {
 
   purgeListSkills: () => ipcRenderer.invoke('lmcode:purgeListSkills'),
 
+  purgeListPresets: () => ipcRenderer.invoke('lmcode:purgeListPresets'),
+
+  purgeUsePreset: (id: string, mode: 'replace' | 'append' | 'rule') =>
+    ipcRenderer.invoke('lmcode:purgeUsePreset', id, mode),
+
+  purgeSyncBundledSkills: () => ipcRenderer.invoke('lmcode:purgeSyncBundledSkills'),
+
   purgeImportSkill: () => ipcRenderer.invoke('lmcode:purgeImportSkill'),
 
   purgeDeleteSkill: (id: string) =>

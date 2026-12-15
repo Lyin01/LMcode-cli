@@ -304,6 +304,10 @@ export const purgeRuleToggleArgsSchema = z.tuple([purgeRuleIdSchema, z.boolean()
 
 export const purgeIdArgsSchema = z.tuple([purgeRuleIdSchema])
 
+export const purgePresetModeSchema = z.enum(['replace', 'append', 'rule'])
+
+export const purgeUsePresetArgsSchema = z.tuple([purgeRuleIdSchema, purgePresetModeSchema])
+
 export const setRemoteEnabledArgsSchema = z.tuple([z.boolean()])
 
 export const setRemotePortArgsSchema = z.tuple([

@@ -43,7 +43,7 @@ impl TerminalUi {
         let accent = accent();
         let dim = dim();
         println!();
-        println!("{accent}LMcode{accent:#} {dim}· Rust rewrite skeleton ·{dim:#} {model}");
+        println!("{accent}LMcode{accent:#} {dim}·{dim:#} {model}");
         println!("{dim}/help for commands · Ctrl+C interrupts a response · /exit to quit{dim:#}");
         println!();
     }
@@ -78,10 +78,17 @@ impl TerminalUi {
         let accent = accent();
         let dim = dim();
         println!("{accent}commands{accent:#}");
-        println!("  {dim}/help{dim:#}   show this help");
-        println!("  {dim}/clear{dim:#}  clear conversation history");
-        println!("  {dim}/sessions{dim:#}  list sessions for this directory");
-        println!("  {dim}/exit{dim:#}   quit");
+        println!("  {dim}/help{dim:#}                show this help");
+        println!("  {dim}/clear{dim:#}               clear conversation history");
+        println!("  {dim}/sessions{dim:#}            list sessions for this directory");
+        println!("  {dim}/plan [on|off|clear]{dim:#} toggle or clear plan mode");
+        println!("  {dim}/compact [hint]{dim:#}      compact earlier conversation turns");
+        println!("  {dim}/revoke [N]{dim:#}          undo the last N user turns (/undo)");
+        println!("  {dim}/permission [mode]{dim:#}   set manual, auto, or yolo (/auto, /yolo)");
+        println!("  {dim}/rename <title>{dim:#}      rename the current session");
+        println!("  {dim}/skills{dim:#}              list discovered skills");
+        println!("  {dim}/dream{dim:#}               consolidate cross-session memories");
+        println!("  {dim}/exit{dim:#}                quit");
     }
 }
 
@@ -107,7 +114,7 @@ impl TurnUi for TerminalUi {
         flush_stdout();
     }
 
-    async fn tool_start(&mut self, name: &str, arguments: &str) {
+    async fn tool_start(&mut self, _id: &str, name: &str, arguments: &str) {
         if self.thinking_open {
             self.thinking_open = false;
             let dim = dim();
@@ -123,7 +130,7 @@ impl TurnUi for TerminalUi {
         );
     }
 
-    async fn tool_end(&mut self, name: &str, ok: bool, result: &str) {
+    async fn tool_end(&mut self, _id: &str, name: &str, ok: bool, result: &str) {
         let (marker, style) = if ok { ("✓", green()) } else { ("✗", red()) };
         let clean_name = sanitize_tty_single_line(name);
         println!("  {style}{marker} {clean_name}{style:#}");
@@ -137,6 +144,25 @@ impl TurnUi for TerminalUi {
         if total > 8 {
             println!("{dim}    … ({total} lines total){dim:#}");
         }
+    }
+
+    async fn step_retrying(
+        &mut self,
+        next_attempt: u32,
+        max_attempts: u32,
+        _delay_ms: u64,
+        reason: &str,
+    ) {
+        if self.thinking_open {
+            self.thinking_open = false;
+            let dim = dim();
+            print!("\n{dim:#}");
+        }
+        let dim = dim();
+        let clean = sanitize_tty_single_line(reason);
+        println!(
+            "\n{dim}· 网络/模型异常，正在重试 ({next_attempt}/{max_attempts}): {clean}{dim:#}"
+        );
     }
 
     async fn approve(&mut self, name: &str, arguments: &str) -> bool {

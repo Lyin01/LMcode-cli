@@ -33,10 +33,23 @@ export const AttachmentStrip = memo(function AttachmentStrip({
     <div className="flex max-w-full flex-wrap gap-2" aria-label="消息附件">
       {attachments.map((attachment) => {
         const size = formatFileSize(attachment.sizeBytes)
+        const isScannedPdf =
+          attachment.kind === 'image' && attachment.sourceFormat === 'pdf'
+        const formatLabel = isScannedPdf
+          ? 'PDF 扫描件'
+          : attachment.sourceFormat?.toUpperCase()
+        const pageLabel =
+          isScannedPdf && attachment.pageCount !== undefined && attachment.pageCount > 0
+            ? attachment.renderedPageCount !== undefined &&
+              attachment.renderedPageCount < attachment.pageCount
+              ? `前 ${attachment.renderedPageCount}/${attachment.pageCount} 页`
+              : `${attachment.pageCount} 页`
+            : ''
         const details = [
-          attachment.sourceFormat?.toUpperCase(),
+          formatLabel,
+          pageLabel,
           size,
-          attachment.truncated ? '已截断' : '',
+          !isScannedPdf && attachment.truncated ? '已截断' : '',
         ].filter(Boolean).join(' · ')
         const canPreview =
           attachment.kind === 'image' &&

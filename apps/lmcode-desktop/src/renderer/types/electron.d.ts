@@ -29,8 +29,11 @@ import type {
 import type { ProjectTerminalInfo, TerminalOutputPayload } from '../../shared/terminal-types'
 import type {
   PurgeApplyResult,
+  PurgePreset,
+  PurgePresetMode,
   PurgeSkill,
   PurgeStatus,
+  PurgeSyncSkillsResult,
 } from '../../shared/purge-types'
 import type { GitWorktreeInfo } from '../../shared/worktree-types'
 import type {
@@ -348,6 +351,12 @@ interface LmcodeAPI {
   purgeDeleteRule: (id: string) => Promise<PurgeStatus>
 
   purgeListSkills: () => Promise<readonly PurgeSkill[]>
+
+  purgeListPresets: () => Promise<readonly PurgePreset[]>
+
+  purgeUsePreset: (id: string, mode: PurgePresetMode) => Promise<PurgeStatus>
+
+  purgeSyncBundledSkills: () => Promise<PurgeSyncSkillsResult>
 
   purgeImportSkill: () => Promise<PurgeStatus | undefined>
 

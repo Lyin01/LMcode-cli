@@ -13,7 +13,7 @@ import {
   visibleWidth,
   type Focusable,
 } from '@earendil-works/pi-tui';
-import type { McpServerInfo, Session } from '@lmcode-cli/lmcode-sdk';
+import type { McpServerInfo, McpToolPolicy, Session } from '@lmcode-cli/lmcode-sdk';
 import chalk from 'chalk';
 
 import { getDataDir } from '#/utils/paths';
@@ -24,6 +24,7 @@ import {
   type RemoveEffectiveMcpServerResult,
   loadEffectiveMcpServers,
   removeEffectiveMcpServer,
+  updateEffectiveMcpServer,
   upsertUserMcpServer,
 } from '#/tui/utils/mcp-config';
 import { printableChar } from '#/tui/utils/printable-key';
@@ -72,17 +73,82 @@ const STATUS_LABELS: Record<string, string> = {
   'needs-auth': '🔐 需授权',
 };
 
+type McpPolicyChoice = 'inherit' | 'allow' | 'ask' | 'blocked';
+
+const POLICY_CYCLE: readonly McpPolicyChoice[] = ['inherit', 'allow', 'ask', 'blocked'];
+
+const POLICY_LABELS: Record<McpPolicyChoice, string> = {
+  inherit: '策略:跟随全局',
+  allow: '策略:放行',
+  ask: '策略:询问',
+  blocked: '策略:阻止',
+};
+
+function isMcpPolicyChoice(value: string): value is McpPolicyChoice {
+  return value === 'inherit' || value === 'allow' || value === 'ask' || value === 'blocked';
+}
+
+function policyChoiceOf(policy: McpToolPolicy | undefined): McpPolicyChoice {
+  return policy?.default ?? 'inherit';
+}
+
+function nextPolicyChoice(current: McpPolicyChoice): McpPolicyChoice {
+  const index = POLICY_CYCLE.indexOf(current);
+  return POLICY_CYCLE[(index + 1) % POLICY_CYCLE.length] ?? 'inherit';
+}
+
+function buildNextToolPolicy(
+  existing: McpToolPolicy | undefined,
+  choice: McpPolicyChoice,
+): McpToolPolicy | undefined {
+  const tools =
+    existing?.tools !== undefined && Object.keys(existing.tools).length > 0
+      ? existing.tools
+      : undefined;
+  if (choice === 'inherit') {
+    return tools !== undefined ? { tools } : undefined;
+  }
+  return tools !== undefined ? { default: choice, tools } : { default: choice };
+}
+
 // ─── Handler ──────────────────────────────────────────────────────────
 
 export async function handleMcpCommand(
   host: SlashCommandHost,
-  _args: string,
+  args: string,
 ): Promise<void> {
   if (!host.session) {
     host.showError('请先创建或恢复一个会话。');
     return;
   }
+  const trimmed = args.trim();
+  if (trimmed.length > 0) {
+    const tokens = trimmed.split(/\s+/);
+    if (tokens[0]?.toLowerCase() === 'policy') {
+      await handleMcpPolicySubcommand(host, tokens.slice(1));
+      return;
+    }
+  }
   await openMcpPanel(host);
+}
+
+async function handleMcpPolicySubcommand(
+  host: SlashCommandHost,
+  args: readonly string[],
+): Promise<void> {
+  const serverName = args[0];
+  const rawMode = args[1]?.toLowerCase();
+  if (serverName === undefined || rawMode === undefined || !isMcpPolicyChoice(rawMode)) {
+    host.showError('用法：/mcp policy <服务器名> <inherit|allow|ask|blocked>');
+    return;
+  }
+  const servers = await loadServers(host);
+  const server = servers.find((item) => item.name === serverName);
+  if (server === undefined) {
+    host.showError(`未找到 MCP 服务器「${sanitizeDesc(serverName)}」。`);
+    return;
+  }
+  await applyMcpPolicy(host, server, rawMode);
 }
 
 // ─── 主面板 ───────────────────────────────────────────────────────────
@@ -93,6 +159,7 @@ interface McpRow {
   label: string;
   status?: string;
   toolCount?: number;
+  toolPolicy?: McpToolPolicy;
   error?: string;
   description?: string;
   alreadyInstalled?: boolean;
@@ -116,6 +183,7 @@ interface McpServerView {
   readonly name: string;
   readonly status: string;
   readonly toolCount: number;
+  readonly toolPolicy?: McpToolPolicy;
   readonly error?: string;
   readonly source?: McpRowSource;
 }
@@ -155,6 +223,25 @@ async function openMcpPanel(host: SlashCommandHost): Promise<void> {
       })().catch((error: unknown) => {
         const msg = sanitizeDesc(error instanceof Error ? error.message : String(error));
         host.showError(`MCP 操作失败：${msg}`);
+      });
+    },
+    onCyclePolicy: (row) => {
+      void (async () => {
+        host.restoreEditor();
+        const nextChoice = nextPolicyChoice(policyChoiceOf(row.toolPolicy));
+        await applyMcpPolicy(
+          host,
+          {
+            name: row.name,
+            toolPolicy: row.toolPolicy,
+            source: row.source,
+          },
+          nextChoice,
+        );
+        await refreshPanel();
+      })().catch((error: unknown) => {
+        const msg = sanitizeDesc(error instanceof Error ? error.message : String(error));
+        host.showError(`更新 MCP 策略失败：${msg}`);
       });
     },
     onDelete: (row) => {
@@ -282,6 +369,7 @@ function buildRows(
     for (const s of servers) {
       const statusLabel = STATUS_LABELS[s.status] ?? s.status;
       const toolInfo = s.status === 'connected' ? `${s.toolCount} tools` : '';
+      const policyInfo = POLICY_LABELS[policyChoiceOf(s.toolPolicy)];
       const sourceInfo = describeMcpSource(s.source, workDir);
       const errorInfo = s.error ? ` — ${sanitizeDesc(s.error)}` : '';
       rows.push({
@@ -290,8 +378,11 @@ function buildRows(
         label: sanitizeDesc(s.name) || '（未命名）',
         status: s.status,
         toolCount: s.toolCount,
+        toolPolicy: s.toolPolicy,
         error: s.error,
-        description: [statusLabel, toolInfo, sourceInfo, errorInfo].filter(Boolean).join('  '),
+        description: [statusLabel, toolInfo, policyInfo, sourceInfo, errorInfo]
+          .filter(Boolean)
+          .join('  '),
         source: s.source,
       });
     }
@@ -424,6 +515,54 @@ async function installMcp(host: SlashCommandHost, rec: McpRecommendation): Promi
   }
 }
 
+async function applyMcpPolicy(
+  host: SlashCommandHost,
+  target: Pick<McpServerView, 'name' | 'toolPolicy' | 'source'>,
+  choice: McpPolicyChoice,
+): Promise<void> {
+  const session = host.session;
+  if (!session) return;
+  const label = sanitizeDesc(target.name) || '（未命名）';
+  const nextPolicy = buildNextToolPolicy(target.toolPolicy, choice);
+  try {
+    await session.setMcpToolPolicy(target.name, nextPolicy);
+  } catch (error) {
+    const msg = sanitizeDesc(error instanceof Error ? error.message : String(error));
+    host.showError(`更新 ${label} 策略失败：${msg}`);
+    return;
+  }
+
+  if (target.source?.kind === 'config') {
+    try {
+      await updateEffectiveMcpServer(
+        { dataDir: getDataDir(), workDir: session.workDir },
+        target.name,
+        (current) => {
+          const next = { ...current };
+          if (nextPolicy === undefined) {
+            delete next['toolPolicy'];
+          } else {
+            next['toolPolicy'] = nextPolicy;
+          }
+          return next;
+        },
+        {
+          filePath: target.source.effective.source.filePath,
+          config: target.source.effective.config,
+        },
+      );
+      host.showStatus(`${label} 已切换为 ${POLICY_LABELS[choice]}（已保存到配置）。`);
+    } catch (error) {
+      host.showError(
+        `${label} 运行时策略已生效，但写入配置失败：${formatMcpConfigError(error, session.workDir)}`,
+      );
+    }
+    return;
+  }
+
+  host.showStatus(`${label} 已切换为 ${POLICY_LABELS[choice]}（仅当前会话生效）。`);
+}
+
 async function disableMcp(host: SlashCommandHost, name: string): Promise<void> {
   const session = host.session;
   if (!session) return;
@@ -514,6 +653,7 @@ interface McpPickerOptions {
   rows: McpRow[];
   colors: ColorPalette;
   onEnter: (row: McpRow) => void;
+  onCyclePolicy?: (row: McpRow) => void;
   onDelete: (row: McpRow) => void;
   onCancel: () => void;
 }
@@ -525,6 +665,7 @@ class McpPickerComponent extends Container implements Focusable {
   private title: string;
   private rows: McpRow[];
   private onEnter: (row: McpRow) => void;
+  private onCyclePolicy: ((row: McpRow) => void) | undefined;
   private onDelete: (row: McpRow) => void;
   private onCancel: () => void;
   private maxVisible = 12;
@@ -535,6 +676,7 @@ class McpPickerComponent extends Container implements Focusable {
     this.rows = opts.rows;
     this.colors = opts.colors;
     this.onEnter = opts.onEnter;
+    this.onCyclePolicy = opts.onCyclePolicy;
     this.onDelete = opts.onDelete;
     this.onCancel = opts.onCancel;
     // Skip section headers for initial selection
@@ -586,6 +728,19 @@ class McpPickerComponent extends Container implements Focusable {
       return;
     }
     const key = printableChar(data).toLowerCase();
+    if (key === 'p' && this.onCyclePolicy !== undefined) {
+      const row = this.rows[this.selectedIndex];
+      if (
+        row &&
+        row.kind === 'installed' &&
+        row.status &&
+        row.status !== '__section' &&
+        row.status !== '__empty'
+      ) {
+        this.onCyclePolicy(row);
+      }
+      return;
+    }
     if (key === 'd') {
       const row = this.rows[this.selectedIndex];
       if (row && row.kind === 'installed' && row.status && row.status !== '__section' && row.status !== '__empty') {
@@ -624,7 +779,7 @@ class McpPickerComponent extends Container implements Focusable {
     lines.push(chalk.hex(colors.primary).bold(truncateToWidth(this.title, width, ELLIPSIS)));
 
     // Hint
-    const hint = 'Enter 安装/启停  d 卸载  Esc 返回';
+    const hint = 'Enter 安装/启停  p 策略  d 卸载  Esc 返回';
     lines.push(chalk.hex(colors.textMuted)(truncateToWidth(hint, width, ELLIPSIS)));
     lines.push(chalk.hex(colors.primary)('─'.repeat(width)));
 

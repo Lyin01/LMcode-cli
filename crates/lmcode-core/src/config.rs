@@ -197,6 +197,20 @@ pub struct RawProvider {
     /// Vertex AI: path to a service account JSON key file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials: Option<String>,
+    /// Unmodeled provider keys (e.g. TS `oauth`, `auth`) preserved across save.
+    #[serde(flatten)]
+    pub extra: HashMap<String, toml::Value>,
+}
+
+/// Optional capability flags declared on a model alias (`[models.<alias>.capabilities]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_in: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_in: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<bool>,
 }
 
 /// One `[models."<alias>"]` entry.
@@ -212,6 +226,11 @@ pub struct RawModelAlias {
     pub max_output_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ModelCapabilities>,
+    /// Unmodeled model keys (e.g. TS `thinking`, `service_tier`) preserved across save.
+    #[serde(flatten)]
+    pub extra: HashMap<String, toml::Value>,
 }
 
 /// Load and parse a config file (defaults to [`default_config_path`]).
@@ -582,6 +601,10 @@ pub struct ResolvedModel {
     pub max_context_size: Option<u64>,
     /// Output budget in tokens (from the model alias), when configured.
     pub max_output_size: Option<u64>,
+    /// Whether this model accepts image inputs (defaults to true when unspecified).
+    pub image_in: bool,
+    /// Whether this model accepts video inputs (defaults to false when unspecified).
+    pub video_in: bool,
 }
 
 impl ResolvedModel {
@@ -628,13 +651,14 @@ pub fn resolve_model(
             alias.display_name.clone(),
             alias.max_context_size,
             alias.max_output_size,
+            alias.capabilities.as_ref(),
         );
     }
 
     if let Some((provider_name, model)) = requested.split_once('/')
         && let Some(provider) = config.providers.get(provider_name)
     {
-        return build_resolved(provider_name, provider, model, None, None, None);
+        return build_resolved(provider_name, provider, model, None, None, None, None);
     }
 
     if let Some(provider_name) = &config.default_provider {
@@ -642,7 +666,7 @@ pub fn resolve_model(
             .providers
             .get(provider_name)
             .ok_or_else(|| CoreError::UnknownProvider(provider_name.clone()))?;
-        return build_resolved(provider_name, provider, &requested, None, None, None);
+        return build_resolved(provider_name, provider, &requested, None, None, None, None);
     }
 
     Err(CoreError::NoProvider(requested))
@@ -655,6 +679,7 @@ fn build_resolved(
     display_name: Option<String>,
     max_context_size: Option<u64>,
     max_output_size: Option<u64>,
+    capabilities: Option<&ModelCapabilities>,
 ) -> Result<ResolvedModel, CoreError> {
     if provider.enabled == Some(false) {
         return Err(CoreError::ProviderDisabled(name.to_string()));
@@ -679,6 +704,8 @@ fn build_resolved(
         display_name: display_name.unwrap_or_else(|| format!("{name}/{model}")),
         max_context_size,
         max_output_size,
+        image_in: capabilities.and_then(|c| c.image_in).unwrap_or(true),
+        video_in: capabilities.and_then(|c| c.video_in).unwrap_or(false),
     })
 }
 
@@ -947,5 +974,42 @@ api_key = "k"
         .unwrap();
         let error = resolve_model(&config, Some("m")).unwrap_err();
         assert!(error.to_string().contains("missing its `type`"));
+    }
+
+    #[test]
+    fn capabilities_resolve_and_unknown_provider_or_model_fields_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let source = r#"
+default_model = "text-only"
+default_provider = "custom"
+
+[providers.custom]
+type = "openai"
+api_key = "sk-test"
+base_url = "https://example.com/v1"
+custom_headers = { "X-Env" = "prod" }
+
+[models.text-only]
+provider = "custom"
+model = "deepseek-r1"
+max_context_size = 64000
+reasoning_effort = "high"
+
+[models.text-only.capabilities]
+image_in = false
+video_in = false
+"#;
+        std::fs::write(&path, source).unwrap();
+        let config = load_config(Some(&path)).unwrap();
+        let resolved = resolve_model(&config, None).unwrap();
+        assert!(!resolved.image_in);
+        assert!(!resolved.video_in);
+
+        save_config(&path, &config).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("custom_headers"), "{saved}");
+        assert!(saved.contains("reasoning_effort = \"high\""), "{saved}");
+        assert!(saved.contains("image_in = false"), "{saved}");
     }
 }

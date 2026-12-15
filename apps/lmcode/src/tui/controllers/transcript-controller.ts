@@ -151,7 +151,13 @@ export class TranscriptController {
         state.ui,
         data.instruction,
       );
-      block.markDone(data.tokensBefore, data.tokensAfter);
+      if (data.status === 'failed') {
+        block.markFailed(data.reason);
+      } else if (data.status === 'canceled') {
+        block.markCanceled();
+      } else {
+        block.markDone(data.tokensBefore, data.tokensAfter);
+      }
       return block;
     }
 

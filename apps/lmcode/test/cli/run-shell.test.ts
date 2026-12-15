@@ -174,7 +174,11 @@ describe('runShell', () => {
     expect(mocks.harnessPreflight.mock.invocationCallOrder[0]).toBeGreaterThan(
       mocks.harnessEnsureConfigFile.mock.invocationCallOrder[0]!,
     );
-    expect(execSync).toHaveBeenCalledWith('stty -ixon', { stdio: 'ignore' });
+    if (process.platform === 'win32') {
+      expect(execSync).not.toHaveBeenCalled();
+    } else {
+      expect(execSync).toHaveBeenCalledWith('stty -ixon', { stdio: 'ignore' });
+    }
     expect(mocks.lmcodeTuiConstructor).toHaveBeenCalledTimes(1);
 
     const [, harness, startupInput] = mocks.lmcodeTuiConstructor.mock.calls[0]!;

@@ -3,6 +3,7 @@ import { Text } from '@earendil-works/pi-tui';
 import chalk from 'chalk';
 
 import type { ColorPalette } from '#/tui/theme/colors';
+import { formatMediaContentPartsOutput } from '#/tui/utils/event-payload';
 import { sanitizeTerminalText } from '#/tui/utils/render-text';
 
 import type { ResultRenderer } from './types';
@@ -99,8 +100,11 @@ export class TruncatedOutputComponent implements Component {
 
 export const renderTruncated: ResultRenderer = (_toolCall, result, ctx) => {
   if (!result.output) return [];
+  const formatted = result.is_error
+    ? result.output
+    : (formatMediaContentPartsOutput(result.output) ?? result.output);
   return [
-    new TruncatedOutputComponent(result.output, {
+    new TruncatedOutputComponent(formatted, {
       expanded: ctx.expanded,
       isError: result.is_error ?? false,
       colors: ctx.colors,

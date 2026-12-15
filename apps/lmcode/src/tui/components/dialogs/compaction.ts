@@ -19,6 +19,7 @@ import chalk from 'chalk';
 
 import { STATUS_BULLET } from '#/tui/constant/symbols';
 import type { ColorPalette } from '#/tui/theme/colors';
+import { sanitizeTerminalLine } from '#/tui/utils/render-text';
 
 const BLINK_INTERVAL = 500;
 
@@ -27,9 +28,11 @@ export class CompactionComponent extends Container {
   private readonly ui: TUI | undefined;
   private readonly headerText: Text;
   private blinkOn = true;
-  private blinkTimer: ReturnType<typeof setInterval> | null = null;
+  private blinkTimer: NodeJS.Timeout | null = null;
   private done = false;
   private canceled = false;
+  private failed = false;
+  private failureReason: string | undefined;
   private tokensBefore: number | undefined;
   private tokensAfter: number | undefined;
 
@@ -51,7 +54,7 @@ export class CompactionComponent extends Container {
   }
 
   markDone(tokensBefore?: number, tokensAfter?: number): void {
-    if (this.done || this.canceled) return;
+    if (this.done || this.canceled || this.failed) return;
     this.done = true;
     this.tokensBefore = tokensBefore;
     this.tokensAfter = tokensAfter;
@@ -61,8 +64,19 @@ export class CompactionComponent extends Container {
   }
 
   markCanceled(): void {
-    if (this.done || this.canceled) return;
+    if (this.done || this.canceled || this.failed) return;
     this.canceled = true;
+    this.stopBlink();
+    this.headerText.setText(this.buildHeader());
+    this.ui?.requestRender();
+  }
+
+  markFailed(reason?: string): void {
+    if (this.done || this.failed) return;
+    this.canceled = false;
+    this.failed = true;
+    this.failureReason =
+      reason !== undefined && reason.trim().length > 0 ? sanitizeTerminalLine(reason) : undefined;
     this.stopBlink();
     this.headerText.setText(this.buildHeader());
     this.ui?.requestRender();
@@ -81,6 +95,15 @@ export class CompactionComponent extends Container {
           ? chalk.hex(this.colors.textDim)(
             ` (${String(this.tokensBefore)} → ${String(this.tokensAfter)} token)`,
           )
+          : '';
+      return `${bullet}${label}${detail}`;
+    }
+    if (this.failed) {
+      const bullet = chalk.hex(this.colors.error)(STATUS_BULLET);
+      const label = chalk.hex(this.colors.error).bold('压缩失败');
+      const detail =
+        this.failureReason !== undefined
+          ? chalk.hex(this.colors.textDim)(` (${this.failureReason})`)
           : '';
       return `${bullet}${label}${detail}`;
     }

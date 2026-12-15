@@ -151,6 +151,7 @@ function vendorPdfjs() {
   cpSync(join(packageDirectory, 'standard_fonts'), join(destination, 'standard_fonts'), {
     recursive: true,
   })
+  cpSync(join(packageDirectory, 'wasm'), join(destination, 'wasm'), { recursive: true })
   cpSync(join(packageDirectory, 'LICENSE'), join(destination, 'LICENSE'))
 }
 
@@ -240,6 +241,11 @@ await vendorAll()
     cpSync(source, join(resourcesOut, asset))
   }
   console.log('> copy icon assets to out/resources')
+  const lmdPurgeSource = resolve(ROOT, '../../plugins/lmd-purge')
+  if (existsSync(lmdPurgeSource)) {
+    cpSync(lmdPurgeSource, join(resourcesOut, 'lmd-purge'), { recursive: true })
+    console.log('> copy bundled lmd-purge plugin to out/resources/lmd-purge')
+  }
 }
 
 // 2. Build main (workspace packages redirected to their vendored bundle).

@@ -19,6 +19,7 @@ import {
 import chalk from 'chalk';
 
 import type { ColorPalette } from '../theme/colors';
+import { sanitizeTerminalLine, sanitizeTerminalText } from '../utils/render-text';
 import type { SlashCommandHost } from './dispatch';
 
 // ─── Spinner ─────────────────────────────────────────────────────────────────
@@ -32,7 +33,7 @@ type BtwStatus = 'loading' | 'done' | 'error';
 class BtwOverlayComponent extends Container implements Focusable {
   focused = false;
   private spinnerFrame = 0;
-  private spinnerInterval: ReturnType<typeof setInterval> | undefined;
+  private spinnerInterval: NodeJS.Timeout | undefined;
   private status: BtwStatus = 'loading';
   private markdown: Markdown | undefined;
 
@@ -63,9 +64,10 @@ class BtwOverlayComponent extends Container implements Focusable {
   }
 
   setAnswer(text: string): void {
-    this.answer = text;
+    const safe = sanitizeTerminalText(text).trim();
+    this.answer = safe;
     this.status = 'done';
-    this.markdown = new Markdown(text.trim(), 0, 0, this.markdownTheme);
+    this.markdown = new Markdown(safe, 0, 0, this.markdownTheme);
     this.stopSpinner();
     this.requestRender();
   }
@@ -107,10 +109,7 @@ class BtwOverlayComponent extends Container implements Focusable {
     const lines: string[] = [];
 
     // ── Title ──
-    const cleanQuestion = this.question
-      .replaceAll('\r', '')
-      .replaceAll('\n', ' ')
-      .replaceAll('\t', '  ');
+    const cleanQuestion = sanitizeTerminalLine(this.question);
     const titlePrefix = chalk.hex(c.primary)('/btw') + chalk.hex(c.textMuted)(' — ');
     lines.push(truncateToWidth(titlePrefix + chalk.hex(c.text)(cleanQuestion), width));
 
@@ -127,9 +126,7 @@ class BtwOverlayComponent extends Container implements Focusable {
         lines.push(truncateToWidth(`  ${line}`, width));
       }
     } else if (this.status === 'error') {
-      const rawError = (this.answer || 'Something went wrong.')
-        .replaceAll('\r', '')
-        .replaceAll('\t', '  ');
+      const rawError = sanitizeTerminalText(this.answer || 'Something went wrong.');
       for (const errLine of rawError.split('\n')) {
         lines.push(truncateToWidth(chalk.hex(c.error)(errLine), width));
       }

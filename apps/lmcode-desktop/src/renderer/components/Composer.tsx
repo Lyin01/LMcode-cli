@@ -47,6 +47,7 @@ import {
 } from '@/lib/composer-drafts'
 import { defaultPastedImageName } from '@/lib/pasted-image-name'
 import { fileToDataUrl } from '@/lib/file-to-data-url'
+import { formatUserErrorMessage } from '@/lib/ipc-error'
 
 interface ComposerProps {
   autoFocus?: boolean
@@ -300,9 +301,11 @@ export function Composer({
           name: preview.name,
           filePath,
           sizeBytes: preview.sizeBytes,
-          truncated: preview.kind === 'text' ? preview.truncated : false,
+          truncated: preview.truncated ?? false,
           previewUrl: preview.kind === 'image' ? preview.dataUrl : undefined,
-          sourceFormat: preview.kind === 'text' ? preview.sourceFormat : undefined,
+          sourceFormat: preview.sourceFormat,
+          pageCount: preview.kind === 'image' ? preview.pageCount : undefined,
+          renderedPageCount: preview.kind === 'image' ? preview.renderedPageCount : undefined,
         }
         const current = attachmentsRef.current
         const isDuplicate = filePath
@@ -319,7 +322,7 @@ export function Composer({
           attachmentGeneration !== attachmentGenerationRef.current
         ) return
         setAttachmentError(
-          error instanceof Error ? error.message : `无法附加“${file.name}”`,
+          formatUserErrorMessage(error, `无法附加“${file.name}”`),
         )
       } finally {
         if (

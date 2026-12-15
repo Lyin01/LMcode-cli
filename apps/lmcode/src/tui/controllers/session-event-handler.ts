@@ -198,7 +198,7 @@ export class SessionEventHandler {
       case 'turn.step.started': this.handleStepBegin(event); break;
       case 'turn.step.interrupted': this.handleStepInterrupted(event); break;
       case 'turn.step.completed': this.handleStepCompleted(event); break;
-      case 'turn.step.retrying': this.handleStepRetry(); break;
+      case 'turn.step.retrying': this.handleStepRetry(event); break;
       case 'tool.progress': this.handleToolProgress(event); break;
       case 'assistant.delta': this.handleAssistantDelta(event); break;
       case 'hook.result': this.handleHookResult(event); break;
@@ -213,7 +213,12 @@ export class SessionEventHandler {
       case 'warning': this.handleSessionWarning(event); break;
       case 'compaction.started': this.handleCompactionBegin(event); break;
       case 'compaction.completed': this.handleCompactionEnd(event, sendQueued); break;
-      case 'compaction.blocked': break;
+      case 'compaction.blocked':
+        this.host.showStatus(
+          '上下文压缩暂不可用（当前没有可压缩的历史前缀）。',
+          this.host.state.theme.colors.warning,
+        );
+        break;
       case 'compaction.cancelled': this.handleCompactionCancel(event, sendQueued); break;
       case 'subagent.spawned': this.handleSubagentSpawned(event); break;
       case 'subagent.completed': this.handleSubagentCompleted(event); break;
@@ -363,7 +368,7 @@ export class SessionEventHandler {
     }
     this.host.streamingUI.resetToolUi();
 
-    this.host.streamingUI.finalizeTurn(sendQueued);
+    this.host.streamingUI.finalizeTurn(sendQueued, event.reason);
   }
 
   private handleStepBegin(event: TurnStepStartedEvent): void {
@@ -378,12 +383,16 @@ export class SessionEventHandler {
     });
   }
 
-  private handleStepRetry(): void {
+  private handleStepRetry(event: Extract<Event, { type: 'turn.step.retrying' }>): void {
     // The retried request re-streams the whole step: drop the failed
     // attempt's live draft and tool previews so the transcript does not
     // render both attempts on top of each other.
     this.host.streamingUI.resetLiveText();
-    this.host.streamingUI.resetToolUi();
+    this.host.streamingUI.rollbackPendingToolsForRetry();
+    this.host.showStatus(
+      `网络/模型异常，正在重试（${String(event.nextAttempt)}/${String(event.maxAttempts)}）…`,
+      this.host.state.theme.colors.warning,
+    );
   }
 
   private handleStepCompleted(event: TurnStepCompletedEvent): void {
@@ -566,6 +575,9 @@ export class SessionEventHandler {
   private handleSessionError(event: ErrorEvent): void {
     const isNonTurnBackgroundError =
       event.code === 'mcp.startup_failed' || event.code === 'compaction.failed';
+    if (event.code === 'compaction.failed') {
+      this.host.streamingUI.failCompaction(event.message);
+    }
     if (!isNonTurnBackgroundError) {
       this.host.streamingUI.flushNow();
       this.host.streamingUI.resetToolUi();
@@ -727,9 +739,12 @@ export class SessionEventHandler {
     sendQueued: (item: QueuedMessage) => void,
   ): void {
     if (event.reason) {
-      this.host.showStatus(event.reason, this.host.state.theme.colors.warning);
+      this.host.showStatus(
+        sanitizeTerminalLine(event.reason),
+        this.host.state.theme.colors.warning,
+      );
     }
-    this.host.streamingUI.cancelCompaction();
+    this.host.streamingUI.cancelCompaction(event.reason);
     this.finishCompaction(sendQueued);
   }
 

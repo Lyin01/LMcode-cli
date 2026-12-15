@@ -2,10 +2,12 @@
 //! status, and supports enabling/disabling servers from the TUI `/mcp` panel.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use tokio::sync::Mutex;
+
+pub use lmcode_mcp::{McpToolPolicy, McpToolPolicyMode};
 
 use lmcode_mcp::{McpClient, McpError, McpServerConfig};
 
@@ -31,11 +33,13 @@ pub struct McpServerStatus {
     pub status: McpStatus,
     pub tools: Vec<String>,
     pub error: Option<String>,
+    pub tool_policy: Option<McpToolPolicy>,
 }
 
 struct ServerEntry {
     name: String,
     config: McpServerConfig,
+    policy: Arc<RwLock<Option<McpToolPolicy>>>,
     client: Option<Arc<Mutex<McpClient>>>,
     tools: Vec<Arc<dyn Tool>>,
     error: Option<String>,
@@ -87,9 +91,11 @@ impl McpManager {
             let source = sources[&name].clone();
             let from_project = source.file_path == project_mcp_path;
             async move {
+                let policy = Arc::new(RwLock::new(source.config.tool_policy.clone()));
                 let mut entry = ServerEntry {
                     name: name.clone(),
                     config: source.config,
+                    policy,
                     client: None,
                     tools: Vec::new(),
                     error: None,
@@ -158,8 +164,28 @@ impl McpManager {
                     .map(|tool| tool.name().to_string())
                     .collect(),
                 error: entry.error.clone(),
+                tool_policy: entry.policy.read().ok().and_then(|g| g.clone()),
             })
             .collect()
+    }
+
+    /// Update a server's runtime `toolPolicy` and persist it to its effective `mcp.json` file.
+    pub fn set_tool_policy(
+        &mut self,
+        name: &str,
+        policy: Option<McpToolPolicy>,
+    ) -> Result<Option<PathBuf>, McpError> {
+        let entry = self
+            .servers
+            .iter_mut()
+            .find(|entry| entry.name == name)
+            .ok_or_else(|| McpError::Protocol(format!("unknown MCP server `{name}`")))?;
+        let normalized = policy.filter(|p| !p.is_empty());
+        entry.config.tool_policy = normalized.clone();
+        if let Ok(mut guard) = entry.policy.write() {
+            *guard = normalized.clone();
+        }
+        lmcode_mcp::config::set_server_tool_policy(&self.cwd, name, normalized.as_ref())
     }
 
     /// Stop a server: drop its client (killing a stdio child) and forget its
@@ -214,9 +240,11 @@ impl McpManager {
                 path: "<recommended>".to_string(),
                 message: error.to_string(),
             })?;
+        let policy = Arc::new(RwLock::new(parsed.tool_policy.clone()));
         let mut entry = ServerEntry {
             name: name.to_string(),
             config: parsed,
+            policy,
             client: None,
             tools: Vec::new(),
             error: None,
@@ -286,12 +314,15 @@ async fn connect_entry(entry: &mut ServerEntry) -> Result<(), McpError> {
     let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
     for definition in definitions {
         let qualified = lmcode_mcp::qualify_tool_name(&entry.name, &definition.name);
-        tools.push(Arc::new(McpToolAdapter::new(
-            Arc::clone(&client),
-            entry.name.clone(),
-            qualified,
-            definition,
-        )));
+        tools.push(Arc::new(
+            McpToolAdapter::new(
+                Arc::clone(&client),
+                entry.name.clone(),
+                qualified,
+                definition,
+            )
+            .with_policy(Arc::clone(&entry.policy)),
+        ));
     }
     entry.client = Some(client);
     entry.tools = tools;
@@ -314,7 +345,9 @@ mod tests {
                 headers: Default::default(),
                 tool_timeout_ms: None,
                 disabled: None,
+                tool_policy: None,
             },
+            policy: Arc::new(RwLock::new(None)),
             client: None,
             tools: Vec::new(),
             error: None,
@@ -340,6 +373,7 @@ mod tests {
                     headers: Default::default(),
                     tool_timeout_ms: None,
                     disabled: None,
+                    tool_policy: None,
                 },
             )
             .unwrap(),

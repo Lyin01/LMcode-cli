@@ -37,6 +37,7 @@ fn fixture_server_config() -> Option<McpServerConfig> {
         headers: Default::default(),
         tool_timeout_ms: Some(20_000),
         disabled: None,
+        tool_policy: None,
     })
 }
 
@@ -91,6 +92,7 @@ async fn reports_spawn_failures_clearly() {
         headers: Default::default(),
         tool_timeout_ms: Some(5_000),
         disabled: None,
+        tool_policy: None,
     };
     let error = match StdioMcpClient::spawn("ghost", &config).await {
         Err(error) => error,

@@ -6,7 +6,12 @@ import {
   canonicalizeShellOpenBasename,
   isUnsafeRemoteOrUncPath,
 } from '../shared/open-path-guard.js'
-import { detectDocumentFormat, extractDocumentText } from './document/index.js'
+import {
+  detectDocumentFormat,
+  extractDocumentContent,
+  type PdfPageRasterizer,
+  type RasterizedPdfPage,
+} from './document/index.js'
 import {
   MAX_PROMPT_ATTACHMENTS,
   isDesktopPromptRequest,
@@ -244,10 +249,16 @@ export async function readTextAttachment(
   return readTextAttachmentFile(await resolveAttachmentFile(filePath, credentialRoots))
 }
 
-export async function readFileAttachment(
+interface ResolvedPromptAttachment {
+  readonly preview: FileAttachmentPreview
+  readonly pdfPages?: readonly RasterizedPdfPage[]
+}
+
+async function readAttachmentInternal(
   filePath: string,
-  credentialRoots: readonly string[] = [],
-): Promise<FileAttachmentPreview> {
+  credentialRoots: readonly string[],
+  pdfRasterizer?: PdfPageRasterizer | null,
+): Promise<ResolvedPromptAttachment> {
   const file = await resolveAttachmentFile(filePath, credentialRoots)
   const handle = await fs.open(file.realPath, 'r')
   let header: Buffer
@@ -266,12 +277,12 @@ export async function readFileAttachment(
       throw new Error('图片超过 10 MB 限制')
     }
     const data = await fs.readFile(file.realPath)
-    return imagePreviewFromData(file.name, data, mimeType)
+    return { preview: imagePreviewFromData(file.name, data, mimeType) }
   }
 
   // Excel / Word / PDF are binary containers, but the model only accepts
-  // text/image/video parts — so attach them as extracted text instead of
-  // rejecting them as binary payloads.
+  // text/image/video parts — so attach them as extracted text (or rendered
+  // JPEG page images for scanned / image-only PDFs) instead of rejecting them.
   const document = detectDocumentFormat(file.name, header)
   if (document !== null) {
     if (document.kind === 'legacy') {
@@ -280,11 +291,27 @@ export async function readFileAttachment(
     if (document.kind === 'mismatch') {
       throw new Error('文件内容与扩展名不一致，无法识别为文档')
     }
-    const extracted = await extractDocumentText(
+    const extracted = await extractDocumentContent(
       file.realPath,
       document.format,
       TEXT_ATTACHMENT_LIMIT_BYTES,
+      pdfRasterizer,
     )
+    if (extracted.kind === 'images') {
+      const firstPage = extracted.pages[0]!
+      const preview: ImageFileAttachmentPreview = {
+        kind: 'image',
+        name: file.name,
+        mimeType: 'image/jpeg',
+        sizeBytes: file.sizeBytes,
+        dataUrl: firstPage.dataUrl,
+        sourceFormat: document.format,
+        pageCount: extracted.pageCount,
+        renderedPageCount: extracted.pages.length,
+        truncated: extracted.truncated,
+      }
+      return { preview, pdfPages: extracted.pages }
+    }
     const preview: TextFileAttachmentPreview = {
       kind: 'text',
       name: file.name,
@@ -293,7 +320,7 @@ export async function readFileAttachment(
       truncated: extracted.truncated,
       sourceFormat: document.format,
     }
-    return preview
+    return { preview }
   }
 
   const text = await readTextAttachmentFile(file)
@@ -302,12 +329,22 @@ export async function readFileAttachment(
     name: file.name,
     ...text,
   }
-  return preview
+  return { preview }
+}
+
+export async function readFileAttachment(
+  filePath: string,
+  credentialRoots: readonly string[] = [],
+  pdfRasterizer?: PdfPageRasterizer | null,
+): Promise<FileAttachmentPreview> {
+  const resolved = await readAttachmentInternal(filePath, credentialRoots, pdfRasterizer)
+  return resolved.preview
 }
 
 export async function buildDesktopPromptInput(
   value: unknown,
   credentialRoots: readonly string[] = [],
+  pdfRasterizer?: PdfPageRasterizer | null,
 ): Promise<PromptInput> {
   if (!isDesktopPromptRequest(value)) throw new Error('消息附件参数无效')
   const request: DesktopPromptRequest = value
@@ -321,20 +358,38 @@ export async function buildDesktopPromptInput(
 
   const seenPaths = new Set<string>()
   for (const input of request.attachments) {
-    let attachment: FileAttachmentPreview
+    let resolved: ResolvedPromptAttachment
     if (input.source === 'path') {
       const pathKey = normalizeForCompare(input.filePath)
       if (seenPaths.has(pathKey)) continue
       seenPaths.add(pathKey)
-      attachment = await readFileAttachment(input.filePath, credentialRoots)
-      if (attachment.kind !== input.kind) {
-        throw new Error(`附件“${attachment.name}”的类型已变化，请重新添加`)
+      resolved = await readAttachmentInternal(input.filePath, credentialRoots, pdfRasterizer)
+      if (resolved.preview.kind !== input.kind) {
+        throw new Error(`附件“${resolved.preview.name}”的类型已变化，请重新添加`)
       }
     } else {
-      attachment = readInlineImageAttachment(input.name, input.dataUrl)
+      resolved = { preview: readInlineImageAttachment(input.name, input.dataUrl) }
     }
+    const attachment = resolved.preview
     if (attachment.kind === 'text') {
       parts.push({ type: 'text', text: serializeTextAttachmentPart(attachment) })
+    } else if (resolved.pdfPages && resolved.pdfPages.length > 0) {
+      const totalPages = attachment.pageCount ?? resolved.pdfPages.length
+      if (attachment.truncated === true && resolved.pdfPages.length < totalPages) {
+        parts.push({
+          type: 'text',
+          text: `[注：扫描件 PDF「${attachment.name}」共 ${totalPages} 页，已将前 ${resolved.pdfPages.length} 页渲染为图片附带。]`,
+        })
+      }
+      for (const page of resolved.pdfPages) {
+        parts.push({
+          type: 'image_url',
+          imageUrl: {
+            url: page.dataUrl,
+            id: `${attachment.name} (第 ${page.pageNumber}/${totalPages} 页)`,
+          },
+        })
+      }
     } else {
       parts.push({
         type: 'image_url',

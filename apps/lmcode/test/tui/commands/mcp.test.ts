@@ -178,4 +178,108 @@ describe('/mcp config sources', () => {
       },
     });
   });
+
+  it('applies /mcp policy subcommand and persists toolPolicy to mcp.json', async () => {
+    const userPath = path.join(dataDir, 'mcp.json');
+    await writeJson(userPath, {
+      mcpServers: { shared: { transport: 'stdio', command: 'user-command' } },
+    });
+
+    const setMcpToolPolicy = vi.fn(async (): Promise<void> => {});
+    const statuses: string[] = [];
+    const errors: string[] = [];
+    const host = {
+      state: {
+        appState: { workDir },
+        theme: { colors: getColorPalette('dark') },
+      },
+      session: {
+        workDir,
+        listMcpServers: vi.fn(async () => [
+          {
+            name: 'shared',
+            transport: 'stdio' as const,
+            status: 'connected' as const,
+            toolCount: 2,
+          },
+        ]),
+        listPlugins: vi.fn(async () => []),
+        getPluginInfo: vi.fn(),
+        setMcpToolPolicy,
+      },
+      mountEditorReplacement: vi.fn(),
+      restoreEditor: vi.fn(),
+      showError: (message: string) => errors.push(message),
+      showStatus: (message: string) => statuses.push(message),
+    } as unknown as SlashCommandHost;
+
+    await handleMcpCommand(host, 'policy shared blocked');
+
+    expect(errors).toEqual([]);
+    expect(setMcpToolPolicy).toHaveBeenCalledWith('shared', { default: 'blocked' });
+    expect(statuses.some((s) => s.includes('策略:阻止'))).toBe(true);
+    expect(JSON.parse(await fs.readFile(userPath, 'utf-8'))).toEqual({
+      mcpServers: {
+        shared: {
+          transport: 'stdio',
+          command: 'user-command',
+          toolPolicy: { default: 'blocked' },
+        },
+      },
+    });
+  });
+
+  it('cycles MCP toolPolicy via picker p hotkey', async () => {
+    const userPath = path.join(dataDir, 'mcp.json');
+    await writeJson(userPath, {
+      mcpServers: { shared: { transport: 'stdio', command: 'user-command' } },
+    });
+
+    const setMcpToolPolicy = vi.fn(async (): Promise<void> => {});
+    const showStatus = vi.fn();
+    let mounted: InputTarget | undefined;
+    const host = {
+      state: {
+        appState: { workDir },
+        theme: { colors: getColorPalette('dark') },
+      },
+      session: {
+        workDir,
+        listMcpServers: vi.fn(async () => [
+          {
+            name: 'shared',
+            transport: 'stdio' as const,
+            status: 'connected' as const,
+            toolCount: 1,
+          },
+        ]),
+        listPlugins: vi.fn(async () => []),
+        getPluginInfo: vi.fn(),
+        setMcpToolPolicy,
+      },
+      mountEditorReplacement: (component: Component & Focusable) => {
+        mounted = component as InputTarget;
+      },
+      restoreEditor: vi.fn(),
+      showError: vi.fn(),
+      showStatus,
+    } as unknown as SlashCommandHost;
+
+    await handleMcpCommand(host, '');
+    mounted?.handleInput('p');
+
+    await vi.waitFor(() => {
+      expect(showStatus).toHaveBeenCalledWith(expect.stringContaining('策略:放行'));
+    });
+    expect(setMcpToolPolicy).toHaveBeenCalledWith('shared', { default: 'allow' });
+    expect(JSON.parse(await fs.readFile(userPath, 'utf-8'))).toEqual({
+      mcpServers: {
+        shared: {
+          transport: 'stdio',
+          command: 'user-command',
+          toolPolicy: { default: 'allow' },
+        },
+      },
+    });
+  });
 });

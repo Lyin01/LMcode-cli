@@ -71,9 +71,13 @@ function createHarness(
   } as unknown as TranscriptControllerHost;
   const transcriptController = new TranscriptController(controllerHost);
   transcriptController.replaceEntriesAndRebuild(transcriptEntries);
+  const setTodoList = vi.fn();
+  const syncRuntimeState = vi.fn(async () => {});
   const host = {
     state,
     transcriptController,
+    streamingUI: { setTodoList },
+    syncRuntimeState,
     session: {
       getContext: vi.fn(async () => ({ history, tokenCount: 0 })),
       undoHistory,

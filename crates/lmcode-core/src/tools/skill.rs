@@ -93,6 +93,7 @@ mod tests {
             description: "d".to_string(),
             path: skill_dir.join("SKILL.md"),
             source: SkillSource::User,
+            inline_body: None,
         };
         (dir, skill)
     }

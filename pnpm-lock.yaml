@@ -106,6 +106,9 @@ importers:
       diff:
         specifier: ^8.0.4
         version: 8.0.4
+      pdfjs-dist:
+        specifier: ^6.3.289
+        version: 6.3.289
       semver:
         specifier: ^7.7.4
         version: 7.8.1

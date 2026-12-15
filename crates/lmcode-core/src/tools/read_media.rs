@@ -24,10 +24,25 @@ enum MediaKind {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadFileClass {
+    Text,
+    Image(&'static str),
+    Video(&'static str),
+    Binary,
+}
+
 struct FileType {
     kind: MediaKind,
     mime: &'static str,
 }
+
+const NON_TEXT_SUFFIXES: &[&str] = &[
+    "pdf", "doc", "docx", "docm", "xls", "xlsx", "xlsm", "ppt", "pptx", "zip", "gz", "tar", "tgz",
+    "7z", "rar", "bz2", "xz", "exe", "dll", "so", "dylib", "wasm", "sqlite", "sqlite3", "db",
+    "mp3", "wav", "ogg", "flac", "aac", "m4a", "ttf", "otf", "woff", "woff2", "class", "jar",
+    "pyc", "o", "a", "lib",
+];
 
 pub struct ReadMediaFileTool {
     image_in: bool,
@@ -86,6 +101,37 @@ pub(crate) fn media_size_error(path: &str, len: u64) -> Option<String> {
     }
 }
 
+fn detect_ftyp_type(header: &[u8]) -> FileType {
+    if header.len() >= 12 {
+        let brand = &header[8..12];
+        if matches!(
+            brand,
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
+        ) {
+            return FileType {
+                kind: MediaKind::Image,
+                mime: "image/heic",
+            };
+        }
+        if matches!(brand, b"avif" | b"avis") {
+            return FileType {
+                kind: MediaKind::Image,
+                mime: "image/avif",
+            };
+        }
+        if brand == b"qt  " {
+            return FileType {
+                kind: MediaKind::Video,
+                mime: "video/quicktime",
+            };
+        }
+    }
+    FileType {
+        kind: MediaKind::Video,
+        mime: "video/mp4",
+    }
+}
+
 fn detect_file_type(path: &str, header: &[u8]) -> FileType {
     if header.starts_with(&[0x89, b'P', b'N', b'G']) {
         return FileType {
@@ -111,10 +157,50 @@ fn detect_file_type(path: &str, header: &[u8]) -> FileType {
             mime: "image/webp",
         };
     }
-    if header.len() >= 12 && &header[4..8] == b"ftyp" {
+    if header.len() >= 12 && header.starts_with(b"RIFF") && &header[8..12] == b"AVI " {
         return FileType {
             kind: MediaKind::Video,
-            mime: "video/mp4",
+            mime: "video/x-msvideo",
+        };
+    }
+    if header.starts_with(b"BM") && header.len() >= 26 {
+        return FileType {
+            kind: MediaKind::Image,
+            mime: "image/bmp",
+        };
+    }
+    if header.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        return FileType {
+            kind: MediaKind::Image,
+            mime: "image/x-icon",
+        };
+    }
+    if header.starts_with(&[0x49, 0x49, 0x2A, 0x00])
+        || header.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
+    {
+        return FileType {
+            kind: MediaKind::Image,
+            mime: "image/tiff",
+        };
+    }
+    if header.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        let mime = if header.windows(4).any(|w| w == b"webm") {
+            "video/webm"
+        } else {
+            "video/x-matroska"
+        };
+        return FileType {
+            kind: MediaKind::Video,
+            mime,
+        };
+    }
+    if header.len() >= 12 && &header[4..8] == b"ftyp" {
+        return detect_ftyp_type(header);
+    }
+    if header.starts_with(b"%PDF-") || header.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
+        return FileType {
+            kind: MediaKind::Unknown,
+            mime: "application/octet-stream",
         };
     }
     let extension = Path::new(path)
@@ -122,6 +208,12 @@ fn detect_file_type(path: &str, header: &[u8]) -> FileType {
         .and_then(|ext| ext.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    if NON_TEXT_SUFFIXES.contains(&extension.as_str()) {
+        return FileType {
+            kind: MediaKind::Unknown,
+            mime: "application/octet-stream",
+        };
+    }
     if matches!(
         extension.as_str(),
         "txt" | "md" | "rs" | "ts" | "js" | "json" | "toml" | "py" | "html" | "css" | "csv"
@@ -138,6 +230,16 @@ fn detect_file_type(path: &str, header: &[u8]) -> FileType {
     }
 }
 
+pub(crate) fn classify_for_read(path: &str, header: &[u8]) -> ReadFileClass {
+    let ft = detect_file_type(path, header);
+    match ft.kind {
+        MediaKind::Image => ReadFileClass::Image(ft.mime),
+        MediaKind::Video => ReadFileClass::Video(ft.mime),
+        MediaKind::Text => ReadFileClass::Text,
+        MediaKind::Unknown => ReadFileClass::Binary,
+    }
+}
+
 fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     if data.len() < 24 || &data[12..16] != b"IHDR" {
         return None;
@@ -149,6 +251,121 @@ fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     } else {
         Some((width, height))
     }
+}
+
+fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 4 || !data.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 3 < data.len() {
+        while i < data.len() && data[i] != 0xFF {
+            i += 1;
+        }
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        if i >= data.len() {
+            break;
+        }
+        let marker = data[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if matches!(marker, 0x01 | 0xD0..=0xD8) {
+            continue;
+        }
+        if i + 2 > data.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > data.len() {
+            break;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && seg_len >= 7 && i + 7 <= data.len() {
+            let height = u16::from_be_bytes([data[i + 3], data[i + 4]]) as u32;
+            let width = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
+            if width > 0 && height > 0 {
+                return Some((width, height));
+            }
+        }
+        i += seg_len;
+    }
+    None
+}
+
+fn gif_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 10 || !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
+        return None;
+    }
+    let width = u16::from_le_bytes([data[6], data[7]]) as u32;
+    let height = u16::from_le_bytes([data[8], data[9]]) as u32;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn bmp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 26 || !data.starts_with(b"BM") {
+        return None;
+    }
+    let width = i32::from_le_bytes(data[18..22].try_into().ok()?);
+    let height = i32::from_le_bytes(data[22..26].try_into().ok()?).unsigned_abs();
+    if width > 0 && height > 0 {
+        Some((width as u32, height))
+    } else {
+        None
+    }
+}
+
+fn webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 30 || !data.starts_with(b"RIFF") || &data[8..12] != b"WEBP" {
+        return None;
+    }
+    match &data[12..16] {
+        b"VP8X" => {
+            let w = 1 + (data[24] as u32 | ((data[25] as u32) << 8) | ((data[26] as u32) << 16));
+            let h = 1 + (data[27] as u32 | ((data[28] as u32) << 8) | ((data[29] as u32) << 16));
+            Some((w, h))
+        }
+        b"VP8 " if data.len() >= 30 && data[23..26] == [0x9D, 0x01, 0x2A] => {
+            let w = (u16::from_le_bytes([data[26], data[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([data[28], data[29]]) & 0x3FFF) as u32;
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        b"VP8L" if data.len() >= 25 && data[20] == 0x2F => {
+            let bits = u32::from_le_bytes(data[21..25].try_into().ok()?);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
+fn sniff_image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    png_dimensions(data)
+        .or_else(|| jpeg_dimensions(data))
+        .or_else(|| gif_dimensions(data))
+        .or_else(|| webp_dimensions(data))
+        .or_else(|| bmp_dimensions(data))
+}
+
+fn escape_xml_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn system_summary(kind: MediaKind, mime: &str, len: u64, dimensions: Option<(u32, u32)>) -> String {
@@ -294,7 +511,7 @@ impl Tool for ReadMediaFileTool {
             return Ok(ToolResult::failure(message));
         }
         let dimensions = if file_type.kind == MediaKind::Image {
-            png_dimensions(&data)
+            sniff_image_dimensions(&data)
         } else {
             None
         };
@@ -309,7 +526,7 @@ impl Tool for ReadMediaFileTool {
         } else {
             "video"
         };
-        let shown = resolved.display().to_string();
+        let shown = escape_xml_attr(&resolved.display().to_string());
         let encoded = base64_encode(&data);
         let url = format!("data:{};base64,{encoded}", file_type.mime);
         let media = if file_type.kind == MediaKind::Image {
@@ -487,5 +704,33 @@ mod tests {
             "{}",
             result.text
         );
+    }
+
+    #[test]
+    fn classifies_heic_avif_pdf_and_sniffs_jpeg_dimensions() {
+        let heic = [
+            0, 0, 0, 0x18, b'f', b't', b'y', b'p', b'h', b'e', b'i', b'c',
+        ];
+        let heic_type = detect_file_type("photo.heic", &heic);
+        assert_eq!(heic_type.kind, MediaKind::Image);
+        assert_eq!(heic_type.mime, "image/heic");
+
+        let avif = [
+            0, 0, 0, 0x18, b'f', b't', b'y', b'p', b'a', b'v', b'i', b'f',
+        ];
+        let avif_type = detect_file_type("photo.avif", &avif);
+        assert_eq!(avif_type.kind, MediaKind::Image);
+        assert_eq!(avif_type.mime, "image/avif");
+
+        let pdf_type = detect_file_type("doc.pdf", b"%PDF-1.7\n");
+        assert_eq!(pdf_type.kind, MediaKind::Unknown);
+
+        // SOI + APP1(8 bytes) + SOF0 (width=320, height=240) + EOI
+        let jpeg = [
+            0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x06, 0x45, 0x78, 0x69, 0x66, 0xFF, 0xC0, 0x00, 0x0B,
+            0x08, 0x00, 0xF0, 0x01, 0x40, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9,
+        ];
+        assert_eq!(sniff_image_dimensions(&jpeg), Some((320, 240)));
+        assert_eq!(escape_xml_attr(r#"a&b"c<d>e"#), "a&amp;b&quot;c&lt;d&gt;e");
     }
 }

@@ -119,6 +119,13 @@ export class CustomEditor extends Editor {
    * the next keystroke.
    */
   public onPasteImage?: () => Promise<boolean>;
+  /**
+   * Called when bracketed-paste text arrives (e.g. dragging or pasting a file
+   * path into the terminal). Return `true` to consume the paste (e.g. converted
+   * into an image/video/document attachment); return `false` to fall through to
+   * normal text insertion.
+   */
+  public onPasteText?: (text: string) => Promise<boolean>;
   /** Fires exactly once when the user first types anything into the editor. */
   public onFirstInput?: () => void;
   private firstInputFired = false;
@@ -293,6 +300,30 @@ export class CustomEditor extends Editor {
           this.handleInput(trailing);
         }
       }
+      return;
+    }
+
+    // Intercept single-chunk bracketed pastes (typical of file drag-and-drop or
+    // "Copy as path" from Explorer/Finder) so image/video/document paths become
+    // structured attachments instead of raw path strings.
+    if (
+      this.onPasteText !== undefined &&
+      normalized.startsWith(BRACKET_PASTE_START) &&
+      normalized.endsWith(BRACKET_PASTE_END) &&
+      normalized.length <= 8 * 1024
+    ) {
+      const pastedText = normalized.slice(
+        BRACKET_PASTE_START.length,
+        normalized.length - BRACKET_PASTE_END.length,
+      );
+      const handler = this.onPasteText;
+      void handler(pastedText)
+        .catch(() => false)
+        .then((handled) => {
+          if (!handled) {
+            super.handleInput.call(this, normalized);
+          }
+        });
       return;
     }
 

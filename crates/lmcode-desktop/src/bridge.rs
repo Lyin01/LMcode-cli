@@ -391,14 +391,14 @@ impl TurnUi for DesktopUi {
         });
     }
 
-    async fn tool_start(&mut self, name: &str, arguments: &str) {
+    async fn tool_start(&mut self, _id: &str, name: &str, arguments: &str) {
         self.emit(DesktopEvent::ToolStart {
             name: name.to_string(),
             arguments: arguments.to_string(),
         });
     }
 
-    async fn tool_end(&mut self, name: &str, ok: bool, result: &str) {
+    async fn tool_end(&mut self, _id: &str, name: &str, ok: bool, result: &str) {
         self.emit(DesktopEvent::ToolEnd {
             name: name.to_string(),
             ok,
@@ -589,14 +589,18 @@ pub async fn start_agent(
                 guard.list_tools().await
             };
             if let Ok(definitions) = listed {
+                let policy = Arc::new(std::sync::RwLock::new(server_config.tool_policy.clone()));
                 for definition in definitions {
                     let qualified = lmcode_mcp::qualify_tool_name(&server_name, &definition.name);
-                    tools.push(Arc::new(McpToolAdapter::new(
-                        Arc::clone(&client),
-                        server_name.clone(),
-                        qualified,
-                        definition,
-                    )));
+                    tools.push(Arc::new(
+                        McpToolAdapter::new(
+                            Arc::clone(&client),
+                            server_name.clone(),
+                            qualified,
+                            definition,
+                        )
+                        .with_policy(Arc::clone(&policy)),
+                    ));
                 }
             }
         }

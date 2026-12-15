@@ -11,6 +11,7 @@ pub enum TranscriptEntry {
         thinking: String,
     },
     Tool {
+        id: String,
         name: String,
         arguments: String,
         result: Option<ToolResult>,
@@ -43,6 +44,7 @@ pub struct McpServerInfo {
     pub status: String,
     pub tools: Vec<String>,
     pub error: Option<String>,
+    pub tool_policy: Option<lmcode_core::mcp_manager::McpToolPolicy>,
 }
 
 impl McpServerInfo {
@@ -58,6 +60,16 @@ impl McpServerInfo {
             .to_string(),
             tools: status.tools.clone(),
             error: status.error.clone(),
+            tool_policy: status.tool_policy.clone(),
+        }
+    }
+
+    pub fn policy_badge(&self) -> &'static str {
+        match self.tool_policy.as_ref().and_then(|p| p.default) {
+            Some(lmcode_core::mcp_manager::McpToolPolicyMode::Allow) => "allow",
+            Some(lmcode_core::mcp_manager::McpToolPolicyMode::Ask) => "ask",
+            Some(lmcode_core::mcp_manager::McpToolPolicyMode::Blocked) => "blocked",
+            None => "inherit",
         }
     }
 }
@@ -135,6 +147,29 @@ impl InputState {
         chars.insert(position, character);
         self.buffer = chars.into_iter().collect();
         self.cursor = position + 1;
+        self.history_index = None;
+    }
+
+    /// Insert a pasted string (flattening CRLF/LF newlines into spaces so
+    /// bracketed paste lands cleanly in the single-line input without sending).
+    pub fn insert_str(&mut self, text: &str) {
+        let normalized = text
+            .replace("\r\n", " ")
+            .replace(['\r', '\n'], " ")
+            .replace('\t', "  ");
+        if normalized.is_empty() {
+            return;
+        }
+        let mut chars: Vec<char> = self.buffer.chars().collect();
+        let position = self.cursor.min(chars.len());
+        let pasted: Vec<char> = normalized.chars().filter(|ch| !ch.is_control()).collect();
+        let inserted = pasted.len();
+        if inserted == 0 {
+            return;
+        }
+        chars.splice(position..position, pasted);
+        self.buffer = chars.into_iter().collect();
+        self.cursor = position + inserted;
         self.history_index = None;
     }
 
@@ -243,6 +278,168 @@ pub struct PendingApproval {
     pub respond: oneshot::Sender<bool>,
 }
 
+/// Interactive `AskUserQuestion` modal state.
+pub struct PendingQuestion {
+    pub questions: Vec<lmcode_core::tools::ask_user::UserQuestion>,
+    pub current: usize,
+    pub selected_option: usize,
+    pub multi_selected: Vec<bool>,
+    pub editing_custom: bool,
+    pub custom_input: String,
+    pub answers: serde_json::Map<String, serde_json::Value>,
+    pub respond: oneshot::Sender<lmcode_core::tools::ask_user::AskUserAnswer>,
+}
+
+impl PendingQuestion {
+    pub fn new(
+        questions: Vec<lmcode_core::tools::ask_user::UserQuestion>,
+        respond: oneshot::Sender<lmcode_core::tools::ask_user::AskUserAnswer>,
+    ) -> Self {
+        let option_len = questions.first().map(|q| q.options.len()).unwrap_or(0);
+        Self {
+            questions,
+            current: 0,
+            selected_option: 0,
+            multi_selected: vec![false; option_len],
+            editing_custom: false,
+            custom_input: String::new(),
+            answers: serde_json::Map::new(),
+            respond,
+        }
+    }
+
+    pub fn current_question(&self) -> Option<&lmcode_core::tools::ask_user::UserQuestion> {
+        self.questions.get(self.current)
+    }
+
+    /// Total rows including the trailing "Other (custom answer)" entry.
+    pub fn option_count(&self) -> usize {
+        self.current_question()
+            .map(|q| q.options.len() + 1)
+            .unwrap_or(0)
+    }
+
+    pub fn is_other_selected(&self) -> bool {
+        self.current_question()
+            .is_some_and(|q| self.selected_option == q.options.len())
+    }
+
+    pub fn move_selection(&mut self, delta: i64) {
+        let len = self.option_count() as i64;
+        if len > 0 {
+            self.selected_option = ((self.selected_option as i64 + delta).rem_euclid(len)) as usize;
+        }
+    }
+
+    pub fn toggle_multi(&mut self) {
+        if let Some(slot) = self.multi_selected.get_mut(self.selected_option) {
+            *slot = !*slot;
+        }
+    }
+
+    /// Record the answer for the current question and advance. Returns `true`
+    /// when all questions have been answered and the response is ready to send.
+    pub fn commit_current_answer(&mut self, answer: String) -> bool {
+        if let Some(q) = self.questions.get(self.current) {
+            self.answers
+                .insert(q.question.clone(), serde_json::Value::String(answer));
+        }
+        self.current += 1;
+        if self.current >= self.questions.len() {
+            return true;
+        }
+        let next_len = self.questions[self.current].options.len();
+        self.selected_option = 0;
+        self.multi_selected = vec![false; next_len];
+        self.editing_custom = false;
+        self.custom_input.clear();
+        false
+    }
+
+    pub fn send_answers(self) {
+        let payload = serde_json::json!({ "answers": self.answers });
+        let _ = self
+            .respond
+            .send(lmcode_core::tools::ask_user::AskUserAnswer::Payload(
+                payload,
+            ));
+    }
+
+    pub fn dismiss(self) {
+        let _ = self
+            .respond
+            .send(lmcode_core::tools::ask_user::AskUserAnswer::Payload(
+                serde_json::Value::Null,
+            ));
+    }
+}
+
+/// Convert persisted `lmcode_llm::Message` history into renderable TUI entries,
+/// skipping internal runtime injections and system prompts.
+pub fn replay_messages(messages: &[lmcode_llm::message::Message]) -> Vec<TranscriptEntry> {
+    use lmcode_llm::message::{ContentPart, MessageOrigin, Role};
+    let mut entries: Vec<TranscriptEntry> = Vec::new();
+    for message in messages {
+        match message.origin {
+            Some(MessageOrigin::Injection { .. }) => continue,
+            Some(MessageOrigin::CompactionSummary) => {
+                entries.push(TranscriptEntry::Notice(
+                    "[earlier conversation compacted]".to_string(),
+                ));
+                continue;
+            }
+            _ => {}
+        }
+        match message.role {
+            Role::System => {}
+            Role::User => {
+                let text = message.text();
+                if !text.trim().is_empty() {
+                    entries.push(TranscriptEntry::User(text));
+                }
+            }
+            Role::Assistant => {
+                let mut text = String::new();
+                let mut thinking = String::new();
+                for part in &message.content {
+                    match part {
+                        ContentPart::Text { text: t } => text.push_str(t),
+                        ContentPart::Think { think, .. } => thinking.push_str(think),
+                        _ => {}
+                    }
+                }
+                if !text.is_empty() || !thinking.is_empty() {
+                    entries.push(TranscriptEntry::Assistant { text, thinking });
+                }
+                for call in &message.tool_calls {
+                    entries.push(TranscriptEntry::Tool {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone().unwrap_or_else(|| "{}".to_string()),
+                        result: None,
+                    });
+                }
+            }
+            Role::Tool => {
+                let text = message.text();
+                let ok = !text.starts_with("error:");
+                if let Some(call_id) = message.tool_call_id.as_deref() {
+                    for entry in entries.iter_mut().rev() {
+                        if let TranscriptEntry::Tool { id, result, .. } = entry
+                            && id == call_id
+                            && result.is_none()
+                        {
+                            *result = Some(ToolResult { ok, text });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    entries
+}
+
 /// Cached rendered lines for a single transcript entry at a specific width.
 #[derive(Default)]
 pub(crate) struct CachedEntry {
@@ -266,9 +463,20 @@ pub struct App {
     pub model: String,
     pub session_id: Option<String>,
     pub pending_approval: Option<PendingApproval>,
+    pub pending_question: Option<PendingQuestion>,
     pub should_quit: bool,
     /// Scroll offset measured in lines from the bottom (0 = pinned to bottom).
     pub scroll: u16,
+    /// Clamped maximum scroll observed during the last transcript render.
+    pub last_max_scroll: std::cell::Cell<u16>,
+    /// Active permission posture shown in the status bar.
+    pub permission_mode: lmcode_core::config::PermissionMode,
+    /// Whether plan mode is active.
+    pub plan_active: bool,
+    /// Most recently reported context occupancy in tokens.
+    pub context_tokens: u64,
+    /// Explicit `--config` path forwarded from CLI (used by `/model`).
+    pub config_path: Option<std::path::PathBuf>,
     /// Open selector popup, when any.
     pub picker: Option<crate::picker::Picker>,
     /// Open `@file` mention popup, when any.
@@ -298,8 +506,14 @@ impl App {
             model,
             session_id,
             pending_approval: None,
+            pending_question: None,
             should_quit: false,
             scroll: 0,
+            last_max_scroll: std::cell::Cell::new(0),
+            permission_mode: lmcode_core::config::PermissionMode::Manual,
+            plan_active: false,
+            context_tokens: 0,
+            config_path: None,
             picker: None,
             mention: None,
             mcp_servers: Vec::new(),
@@ -322,8 +536,13 @@ impl App {
             AgentEvent::ThinkDelta(text) => {
                 self.push_assistant_think(&text);
             }
-            AgentEvent::ToolStart { name, arguments } => {
+            AgentEvent::ToolStart {
+                id,
+                name,
+                arguments,
+            } => {
                 self.transcript.push(TranscriptEntry::Tool {
+                    id,
                     name,
                     arguments,
                     result: None,
@@ -331,12 +550,33 @@ impl App {
             }
             AgentEvent::McpUpdated { servers } => {
                 self.mcp_servers = servers;
-                if self.mcp_selected >= self.mcp_servers.len() {
-                    self.mcp_selected = self.mcp_servers.len().saturating_sub(1);
+                let row_count = self.mcp_rows().len();
+                if self.mcp_selected >= row_count {
+                    self.mcp_selected = row_count.saturating_sub(1);
                 }
             }
-            AgentEvent::ToolEnd { name, ok, result } => {
-                self.complete_tool(&name, ok, &result);
+            AgentEvent::ToolEnd {
+                id,
+                name,
+                ok,
+                result,
+            } => {
+                self.complete_tool(&id, &name, ok, &result);
+            }
+            AgentEvent::StepRetrying {
+                next_attempt,
+                max_attempts,
+                reason,
+            } => {
+                if matches!(
+                    self.transcript.last(),
+                    Some(TranscriptEntry::Assistant { .. })
+                ) {
+                    self.transcript.pop();
+                }
+                self.transcript.push(TranscriptEntry::Notice(format!(
+                    "网络/模型异常，正在重试 ({next_attempt}/{max_attempts}): {reason}"
+                )));
             }
             AgentEvent::Notice(text) => {
                 self.transcript.push(TranscriptEntry::Notice(text));
@@ -355,6 +595,9 @@ impl App {
                     respond,
                 });
             }
+            AgentEvent::QuestionRequest { questions, respond } => {
+                self.pending_question = Some(PendingQuestion::new(questions, respond));
+            }
             AgentEvent::TurnStarted => {
                 self.status = Status::Generating;
             }
@@ -362,7 +605,12 @@ impl App {
                 interrupted,
                 hit_step_limit,
             } => {
-                self.pending_approval = None;
+                if let Some(approval) = self.pending_approval.take() {
+                    let _ = approval.respond.send(false);
+                }
+                if let Some(question) = self.pending_question.take() {
+                    question.dismiss();
+                }
                 self.finalize_assistant();
                 self.status = if interrupted {
                     Status::Interrupted
@@ -377,6 +625,31 @@ impl App {
             AgentEvent::SessionReady { model, session } => {
                 self.model = model;
                 self.session_id = Some(session);
+            }
+            AgentEvent::SessionReplaced {
+                model,
+                session,
+                entries,
+                permission,
+                plan_active,
+                context_tokens,
+            } => {
+                self.model = model;
+                self.session_id = Some(session);
+                self.transcript = entries;
+                self.scroll = 0;
+                self.permission_mode = permission;
+                self.plan_active = plan_active;
+                self.context_tokens = context_tokens;
+            }
+            AgentEvent::StatusUpdated {
+                permission,
+                plan_active,
+                context_tokens,
+            } => {
+                self.permission_mode = permission;
+                self.plan_active = plan_active;
+                self.context_tokens = context_tokens;
             }
         }
     }
@@ -401,7 +674,25 @@ impl App {
         }
     }
 
-    fn complete_tool(&mut self, name: &str, ok: bool, text: &str) {
+    fn complete_tool(&mut self, id: &str, name: &str, ok: bool, text: &str) {
+        if !id.is_empty() {
+            for entry in self.transcript.iter_mut().rev() {
+                if let TranscriptEntry::Tool {
+                    id: tool_id,
+                    result,
+                    ..
+                } = entry
+                    && tool_id == id
+                    && result.is_none()
+                {
+                    *result = Some(ToolResult {
+                        ok,
+                        text: text.to_string(),
+                    });
+                    return;
+                }
+            }
+        }
         for entry in self.transcript.iter_mut().rev() {
             if let TranscriptEntry::Tool {
                 name: tool_name,
@@ -624,12 +915,14 @@ mod tests {
                 status: "connected".to_string(),
                 tools: vec!["mcp__alpha__one".to_string()],
                 error: None,
+                tool_policy: None,
             },
             McpServerInfo {
                 name: "beta".to_string(),
                 status: "failed".to_string(),
                 tools: Vec::new(),
                 error: Some("boom".to_string()),
+                tool_policy: None,
             },
         ];
         // Row count varies by platform (mac-only recommendations); selection
@@ -651,6 +944,7 @@ mod tests {
             status: "connected".to_string(),
             tools: Vec::new(),
             error: None,
+            tool_policy: None,
         }];
         let rows = app.mcp_rows();
         assert!(
@@ -666,10 +960,12 @@ mod tests {
         use crate::bridge::AgentEvent;
         let mut app = App::new("m".to_string(), None);
         app.apply_agent_event(AgentEvent::ToolStart {
+            id: "c1".into(),
             name: "Bash".into(),
             arguments: "{}".into(),
         });
         app.apply_agent_event(AgentEvent::ToolEnd {
+            id: "c1".into(),
             name: "Bash".into(),
             ok: true,
             result: "+added\n-removed".into(),
@@ -691,6 +987,7 @@ mod tests {
         app.apply_agent_event(AgentEvent::TextDelta("hi".into()));
         // Force an empty trailing assistant bubble, then finish.
         app.apply_agent_event(AgentEvent::ToolStart {
+            id: "c2".into(),
             name: "Read".into(),
             arguments: "{}".into(),
         });
@@ -704,5 +1001,70 @@ mod tests {
             app.transcript.last(),
             Some(TranscriptEntry::Tool { .. })
         ));
+    }
+
+    #[test]
+    fn parallel_same_name_tools_pair_by_tool_call_id() {
+        use crate::bridge::AgentEvent;
+        let mut app = App::new("m".to_string(), None);
+        app.apply_agent_event(AgentEvent::ToolStart {
+            id: "call-a".into(),
+            name: "Read".into(),
+            arguments: r#"{"path":"a.rs"}"#.into(),
+        });
+        app.apply_agent_event(AgentEvent::ToolStart {
+            id: "call-b".into(),
+            name: "Read".into(),
+            arguments: r#"{"path":"b.rs"}"#.into(),
+        });
+        // First tool finishes before the second.
+        app.apply_agent_event(AgentEvent::ToolEnd {
+            id: "call-a".into(),
+            name: "Read".into(),
+            ok: true,
+            result: "contents-a".into(),
+        });
+
+        match &app.transcript[0] {
+            TranscriptEntry::Tool { id, result, .. } => {
+                assert_eq!(id, "call-a");
+                assert_eq!(result.as_ref().unwrap().text, "contents-a");
+            }
+            other => panic!("unexpected entry 0: {other:?}"),
+        }
+        match &app.transcript[1] {
+            TranscriptEntry::Tool { id, result, .. } => {
+                assert_eq!(id, "call-b");
+                assert!(result.is_none());
+            }
+            other => panic!("unexpected entry 1: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn step_retrying_drops_partial_assistant_bubble_and_insert_str_flattens_paste() {
+        use crate::bridge::AgentEvent;
+        let mut app = App::new("m".to_string(), None);
+        app.apply_agent_event(AgentEvent::TextDelta("partial".into()));
+        app.apply_agent_event(AgentEvent::StepRetrying {
+            next_attempt: 2,
+            max_attempts: 3,
+            reason: "timeout".into(),
+        });
+        assert!(
+            !app.transcript
+                .iter()
+                .any(|e| matches!(e, TranscriptEntry::Assistant { .. })),
+            "partial assistant bubble must be discarded on retry"
+        );
+        assert!(
+            app.transcript
+                .iter()
+                .any(|e| matches!(e, TranscriptEntry::Notice(msg) if msg.contains("2/3")))
+        );
+
+        let mut input = InputState::default();
+        input.insert_str("line1\r\nline2\nline3");
+        assert_eq!(input.buffer(), "line1 line2 line3");
     }
 }

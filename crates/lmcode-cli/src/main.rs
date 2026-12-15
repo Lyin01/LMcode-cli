@@ -9,10 +9,11 @@ mod stream_json;
 mod ui;
 
 use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Parser;
-use lmcode_core::agent::{Agent, wait_for_ctrl_c};
+use lmcode_core::agent::{Agent, ProviderSlot, SwappableProvider, wait_for_ctrl_c};
 use lmcode_core::config::{PermissionMode, load_config, resolve_model};
 use lmcode_core::session::SessionStore;
 use lmcode_core::tools::{
@@ -21,9 +22,216 @@ use lmcode_core::tools::{
     ReadGroupTool, ReadMediaFileTool, ReadTool, SkillTool, TaskListTool, TaskStopTool, TodoList,
     TodoListTool, Tool, WriteTool,
 };
+use lmcode_llm::provider::ChatProvider;
 use lmcode_llm::providers::create_provider;
 use lmcode_memory::MemoStore;
 use ui::TerminalUi;
+
+pub(crate) struct ToolAssemblyInput<'a> {
+    pub cwd: &'a Path,
+    pub session_id: &'a str,
+    pub provider: Arc<dyn ChatProvider>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub image_in: bool,
+    pub video_in: bool,
+    pub max_context_size: Option<u64>,
+    pub max_output_size: Option<u64>,
+    pub skills_dirs: &'a [PathBuf],
+}
+
+pub(crate) struct AssembledTools {
+    pub tools: Vec<Arc<dyn Tool>>,
+    pub skills: Vec<lmcode_core::skill::SkillDefinition>,
+    pub mcp_manager: lmcode_core::mcp_manager::McpManager,
+    pub mcp_log: Vec<(bool, String)>,
+    pub memo_store: Option<Arc<MemoStore>>,
+    pub memo_error: Option<String>,
+    pub plan_handle: lmcode_core::tools::planning::PlanHandle,
+    pub goal_handle: lmcode_core::tools::goal::GoalHandle,
+    pub cron_handle: lmcode_core::tools::cron::CronHandle,
+    pub permission_handle: lmcode_core::agent::PermissionHandle,
+    pub evidence_snapshot: Arc<tokio::sync::Mutex<String>>,
+    pub lsp_registry: Arc<lmcode_core::lsp::LspRegistry>,
+    pub provider_slot: ProviderSlot,
+}
+
+/// Shared tool assembler used by both interactive/prompt CLI and `lm stream-json`.
+///
+/// Builds MCP tools and skills BEFORE `SubagentRunner` so delegated subagents
+/// inherit MCP tools, skills, live permission/plan posture, swappable model
+/// provider, and compaction limits.
+pub(crate) async fn assemble_tools(input: ToolAssemblyInput<'_>) -> AssembledTools {
+    let cwd = input.cwd.to_path_buf();
+    let (swappable, provider_slot) = SwappableProvider::new(Arc::clone(&input.provider));
+    let shared_provider: Arc<dyn ChatProvider> = Arc::new(swappable);
+
+    #[cfg(feature = "local-embeddings")]
+    let embedding_engine: Option<Arc<dyn lmcode_memory::EmbeddingEngine>> =
+        Some(Arc::new(lmcode_memory::LocalEmbeddingEngine::new()));
+    #[cfg(not(feature = "local-embeddings"))]
+    let embedding_engine: Option<Arc<dyn lmcode_memory::EmbeddingEngine>> = Some(Arc::new(
+        lmcode_memory::OpenAiEmbeddingEngine::new(input.base_url, input.api_key, None),
+    ));
+
+    let background = Arc::new(lmcode_core::background::BackgroundTaskManager::new(
+        lmcode_core::config::lmcode_home().join("tasks"),
+    ));
+    let lsp_registry = Arc::new(lmcode_core::lsp::LspRegistry::default());
+    let mut tools: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(ReadTool),
+        Arc::new(BashTool::with_background(Arc::clone(&background))),
+        Arc::new(WriteTool),
+        Arc::new(EditTool),
+        Arc::new(GrepTool),
+        Arc::new(GlobTool),
+        Arc::new(lmcode_core::tools::task_output::TaskOutputTool::new(
+            Arc::clone(&background),
+        )),
+        Arc::new(TaskListTool::new(Arc::clone(&background))),
+        Arc::new(TaskStopTool::new(Arc::clone(&background))),
+        Arc::new(MultiEditTool),
+        Arc::new(ReadGroupTool),
+        Arc::new(TodoListTool::new(TodoList::new())),
+        Arc::new(lmcode_core::tools::web::FetchUrlTool::new()),
+        Arc::new(lmcode_core::tools::lsp::LspTool::new(Arc::clone(
+            &lsp_registry,
+        ))),
+    ];
+    if let Some(media) = ReadMediaFileTool::new(input.image_in, input.video_in) {
+        tools.push(Arc::new(media));
+    }
+
+    let plan_handle: lmcode_core::tools::planning::PlanHandle = Arc::new(tokio::sync::Mutex::new(
+        lmcode_core::plan::PlanMode::default(),
+    ));
+    tools.push(Arc::new(
+        lmcode_core::tools::planning::EnterPlanModeTool::new(Arc::clone(&plan_handle)),
+    ));
+    tools.push(Arc::new(
+        lmcode_core::tools::planning::ExitPlanModeTool::new(Arc::clone(&plan_handle)),
+    ));
+
+    let goal_handle: lmcode_core::tools::goal::GoalHandle = Arc::new(tokio::sync::Mutex::new(
+        lmcode_core::goal::GoalMode::with_path(
+            lmcode_core::config::lmcode_home()
+                .join("goals")
+                .join("current.json"),
+        ),
+    ));
+    tools.push(Arc::new(lmcode_core::tools::goal::CreateGoalTool::new(
+        Arc::clone(&goal_handle),
+    )));
+    tools.push(Arc::new(lmcode_core::tools::goal::GetGoalTool::new(
+        Arc::clone(&goal_handle),
+    )));
+    tools.push(Arc::new(lmcode_core::tools::goal::SetGoalBudgetTool::new(
+        Arc::clone(&goal_handle),
+    )));
+    let evidence_snapshot = Arc::new(tokio::sync::Mutex::new(String::new()));
+    tools.push(Arc::new(
+        lmcode_core::tools::goal::UpdateGoalTool::with_grader(
+            Arc::clone(&goal_handle),
+            lmcode_core::tools::goal::GoalGrader {
+                provider: Arc::clone(&shared_provider),
+                evidence: Arc::clone(&evidence_snapshot),
+            },
+        ),
+    ));
+    tools.push(Arc::new(lmcode_core::tools::goal::WriteGoalNoteTool::new(
+        Arc::clone(&goal_handle),
+    )));
+
+    let cron_handle: lmcode_core::tools::cron::CronHandle = Arc::new(tokio::sync::Mutex::new(
+        lmcode_core::cron::CronStore::with_dir(lmcode_core::config::lmcode_home().join("cron")),
+    ));
+    tools.push(Arc::new(lmcode_core::tools::cron::CronCreateTool::new(
+        Arc::clone(&cron_handle),
+    )));
+    tools.push(Arc::new(lmcode_core::tools::cron::CronDeleteTool::new(
+        Arc::clone(&cron_handle),
+    )));
+    tools.push(Arc::new(lmcode_core::tools::cron::CronListTool::new(
+        Arc::clone(&cron_handle),
+    )));
+    tools.push(Arc::new(AskUserQuestionTool::new()));
+
+    let mut memo_store_out = None;
+    let mut memo_error = None;
+    match MemoStore::open(&MemoStore::default_path()) {
+        Ok(memo_store) => {
+            let memo_store = Arc::new(memo_store);
+            memo_store_out = Some(Arc::clone(&memo_store));
+            tools.push(Arc::new(MemoryLookupTool::new(
+                Arc::clone(&memo_store),
+                cwd.clone(),
+                embedding_engine.clone(),
+            )));
+            tools.push(Arc::new(MemoryWriteTool::new(
+                Arc::clone(&memo_store),
+                cwd.clone(),
+                input.session_id.to_string(),
+                embedding_engine.clone(),
+            )));
+            tools.push(Arc::new(MemoryEditTool::new(Arc::clone(&memo_store))));
+            tools.push(Arc::new(MemoryConsolidatePlanTool::new(Arc::clone(
+                &memo_store,
+            ))));
+            tools.push(Arc::new(MemoryConsolidateApplyTool::new(memo_store)));
+        }
+        Err(error) => memo_error = Some(error.to_string()),
+    }
+
+    let (mcp_manager, mcp_tools, mcp_log) =
+        lmcode_core::mcp_manager::McpManager::start_all(&cwd).await;
+    tools.extend(mcp_tools);
+
+    let skills = if input.skills_dirs.is_empty() {
+        lmcode_core::skill::discover_skills(&cwd)
+    } else {
+        lmcode_core::skill::discover_skills_in(input.skills_dirs)
+    };
+    if !skills.is_empty() {
+        tools.push(Arc::new(SkillTool::new(skills.clone())));
+    }
+
+    let permission_handle: lmcode_core::agent::PermissionHandle = Arc::new(std::sync::RwLock::new(
+        lmcode_core::agent::PermissionRuntime::default(),
+    ));
+    let subagent_runner = Arc::new(
+        lmcode_core::subagent::SubagentRunner::new(shared_provider, tools.clone(), cwd)
+            .with_permissions(
+                Arc::clone(&permission_handle),
+                Some(Arc::clone(&plan_handle)),
+            )
+            .with_compaction_limits(
+                input.max_context_size.unwrap_or(0),
+                input.max_output_size.unwrap_or(8192),
+            ),
+    );
+    tools.push(Arc::new(lmcode_core::tools::collaboration::AgentTool::new(
+        Arc::clone(&subagent_runner),
+    )));
+    tools.push(Arc::new(
+        lmcode_core::tools::collaboration::WolfPackTool::new(Arc::clone(&subagent_runner)),
+    ));
+
+    AssembledTools {
+        tools,
+        skills,
+        mcp_manager,
+        mcp_log,
+        memo_store: memo_store_out,
+        memo_error,
+        plan_handle,
+        goal_handle,
+        cron_handle,
+        permission_handle,
+        evidence_snapshot,
+        lsp_registry,
+        provider_slot,
+    }
+}
 
 const SYSTEM_PROMPT: &str = include_str!("system.md");
 
@@ -352,6 +560,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 stream_json::run_stream_json(stream_json::StreamJsonCommand {
+                    config_path: cli.config.clone(),
                     resume,
                     model,
                     system_prompt,
@@ -380,16 +589,10 @@ async fn main() -> anyhow::Result<()> {
     let display_name = resolved.display_name.clone();
     let max_context_size = resolved.max_context_size;
     let max_output_size = resolved.max_output_size;
-    #[cfg(feature = "local-embeddings")]
-    let embedding_engine: Option<Arc<dyn lmcode_memory::EmbeddingEngine>> =
-        Some(Arc::new(lmcode_memory::LocalEmbeddingEngine::new()));
-    #[cfg(not(feature = "local-embeddings"))]
-    let embedding_engine: Option<Arc<dyn lmcode_memory::EmbeddingEngine>> =
-        Some(Arc::new(lmcode_memory::OpenAiEmbeddingEngine::new(
-            resolved.base_url.clone(),
-            resolved.api_key.clone(),
-            None,
-        )));
+    let image_in = resolved.image_in;
+    let video_in = resolved.video_in;
+    let base_url = resolved.base_url.clone();
+    let api_key = resolved.api_key.clone();
     let provider = create_provider(resolved.into_provider_config())?;
 
     let cwd = std::env::current_dir()?;
@@ -449,139 +652,22 @@ async fn main() -> anyhow::Result<()> {
     };
     let session_id = session.id().to_string();
 
-    // Background tasks: shared between the Bash tool and TaskOutput.
-    let background = Arc::new(lmcode_core::background::BackgroundTaskManager::new(
-        lmcode_core::config::lmcode_home().join("tasks"),
-    ));
-    // LSP: language servers start lazily per workspace + language.
-    let lsp_registry = Arc::new(lmcode_core::lsp::LspRegistry::default());
-    let mut tools: Vec<Arc<dyn Tool>> = vec![
-        Arc::new(ReadTool),
-        Arc::new(BashTool::with_background(Arc::clone(&background))),
-        Arc::new(WriteTool),
-        Arc::new(EditTool),
-        Arc::new(GrepTool),
-        Arc::new(GlobTool),
-        Arc::new(lmcode_core::tools::task_output::TaskOutputTool::new(
-            Arc::clone(&background),
-        )),
-        Arc::new(TaskListTool::new(Arc::clone(&background))),
-        Arc::new(TaskStopTool::new(Arc::clone(&background))),
-        Arc::new(MultiEditTool),
-        Arc::new(ReadGroupTool),
-        Arc::new(TodoListTool::new(TodoList::new())),
-        // FetchURL ships a real fetcher; WebSearch needs a provider and is
-        // registered only when the host supplies one (mirrors the TS
-        // host-injection contract).
-        Arc::new(lmcode_core::tools::web::FetchUrlTool::new()),
-        Arc::new(lmcode_core::tools::lsp::LspTool::new(Arc::clone(
-            &lsp_registry,
-        ))),
-    ];
-    if let Some(media) = ReadMediaFileTool::new(true, false) {
-        tools.push(Arc::new(media));
-    }
-    // Plan mode: the handle is shared between the plan tools and the agent.
-    let plan_handle: lmcode_core::tools::planning::PlanHandle = Arc::new(tokio::sync::Mutex::new(
-        lmcode_core::plan::PlanMode::default(),
-    ));
-    tools.push(Arc::new(
-        lmcode_core::tools::planning::EnterPlanModeTool::new(Arc::clone(&plan_handle)),
-    ));
-    tools.push(Arc::new(
-        lmcode_core::tools::planning::ExitPlanModeTool::new(Arc::clone(&plan_handle)),
-    ));
-    // Goal mode: durable state persisted under the LMcode home.
-    let goal_handle: lmcode_core::tools::goal::GoalHandle = Arc::new(tokio::sync::Mutex::new(
-        lmcode_core::goal::GoalMode::with_path(
-            lmcode_core::config::lmcode_home()
-                .join("goals")
-                .join("current.json"),
-        ),
-    ));
-    tools.push(Arc::new(lmcode_core::tools::goal::CreateGoalTool::new(
-        Arc::clone(&goal_handle),
-    )));
-    tools.push(Arc::new(lmcode_core::tools::goal::GetGoalTool::new(
-        Arc::clone(&goal_handle),
-    )));
-    tools.push(Arc::new(lmcode_core::tools::goal::SetGoalBudgetTool::new(
-        Arc::clone(&goal_handle),
-    )));
-    // The goal grader shares the provider and the agent's evidence snapshot.
-    let evidence_snapshot = Arc::new(tokio::sync::Mutex::new(String::new()));
-    tools.push(Arc::new(
-        lmcode_core::tools::goal::UpdateGoalTool::with_grader(
-            Arc::clone(&goal_handle),
-            lmcode_core::tools::goal::GoalGrader {
-                provider: Arc::clone(&provider),
-                evidence: Arc::clone(&evidence_snapshot),
-            },
-        ),
-    ));
-    tools.push(Arc::new(lmcode_core::tools::goal::WriteGoalNoteTool::new(
-        Arc::clone(&goal_handle),
-    )));
-    // Cron: durable scheduled prompts under the LMcode home.
-    let cron_handle: lmcode_core::tools::cron::CronHandle = Arc::new(tokio::sync::Mutex::new(
-        lmcode_core::cron::CronStore::with_dir(lmcode_core::config::lmcode_home().join("cron")),
-    ));
-    tools.push(Arc::new(lmcode_core::tools::cron::CronCreateTool::new(
-        Arc::clone(&cron_handle),
-    )));
-    tools.push(Arc::new(lmcode_core::tools::cron::CronDeleteTool::new(
-        Arc::clone(&cron_handle),
-    )));
-    tools.push(Arc::new(lmcode_core::tools::cron::CronListTool::new(
-        Arc::clone(&cron_handle),
-    )));
-    // Subagents: `Agent` (one) and `WolfPack` (parallel over items). The
-    // runner shares the parent's live permission posture and plan handle so
-    // sandbox, deny rules, and plan mode cannot be bypassed via delegation.
-    let permission_handle: lmcode_core::agent::PermissionHandle = Arc::new(std::sync::RwLock::new(
-        lmcode_core::agent::PermissionRuntime::default(),
-    ));
-    let subagent_runner = Arc::new(
-        lmcode_core::subagent::SubagentRunner::new(
-            Arc::clone(&provider),
-            tools.clone(),
-            cwd.clone(),
-        )
-        .with_permissions(
-            Arc::clone(&permission_handle),
-            Some(Arc::clone(&plan_handle)),
-        ),
-    );
-    tools.push(Arc::new(lmcode_core::tools::collaboration::AgentTool::new(
-        Arc::clone(&subagent_runner),
-    )));
-    tools.push(Arc::new(
-        lmcode_core::tools::collaboration::WolfPackTool::new(Arc::clone(&subagent_runner)),
-    ));
-    tools.push(Arc::new(AskUserQuestionTool::new()));
-    let mut memo_store_for_agent = None;
-    match MemoStore::open(&MemoStore::default_path()) {
-        Ok(memo_store) => {
-            let memo_store = Arc::new(memo_store);
-            memo_store_for_agent = Some(Arc::clone(&memo_store));
-            tools.push(Arc::new(MemoryLookupTool::new(
-                Arc::clone(&memo_store),
-                cwd.clone(),
-                embedding_engine.clone(),
-            )));
-            tools.push(Arc::new(MemoryWriteTool::new(
-                Arc::clone(&memo_store),
-                cwd.clone(),
-                session_id,
-                embedding_engine.clone(),
-            )));
-            tools.push(Arc::new(MemoryEditTool::new(Arc::clone(&memo_store))));
-            tools.push(Arc::new(MemoryConsolidatePlanTool::new(Arc::clone(
-                &memo_store,
-            ))));
-            tools.push(Arc::new(MemoryConsolidateApplyTool::new(memo_store)));
-        }
-        Err(error) => ui.error(&format!("memory store unavailable: {error}")),
+    let assembled = assemble_tools(ToolAssemblyInput {
+        cwd: &cwd,
+        session_id: &session_id,
+        provider: Arc::clone(&provider),
+        base_url,
+        api_key,
+        image_in,
+        video_in,
+        max_context_size,
+        max_output_size,
+        skills_dirs: &cli.skills_dirs,
+    })
+    .await;
+
+    if let Some(error) = &assembled.memo_error {
+        ui.error(&format!("memory store unavailable: {error}"));
     }
 
     // Dream cadence: count this session and suggest /dream when due.
@@ -596,57 +682,51 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // MCP servers: spawn/handshake at startup, keep the manager for runtime
-    // enable/disable from the TUI `/mcp` panel.
-    let (mcp_manager, mcp_tools, mcp_log) =
-        lmcode_core::mcp_manager::McpManager::start_all(&cwd).await;
-    for (ok, message) in &mcp_log {
+    for (ok, message) in &assembled.mcp_log {
         if *ok {
             ui.info(message);
         } else {
             ui.error(message);
         }
     }
-    tools.extend(mcp_tools);
-
-    // Skills: explicit `--skills-dir` replaces auto-discovery; otherwise
-    // scan project + user directories and expose them to the model.
-    let skills = if cli.skills_dirs.is_empty() {
-        lmcode_core::skill::discover_skills(&cwd)
-    } else {
-        lmcode_core::skill::discover_skills_in(&cli.skills_dirs)
-    };
-    if !skills.is_empty() {
-        ui.info(&format!("skills: {} loaded", skills.len()));
-        tools.push(Arc::new(SkillTool::new(skills.clone())));
+    if !assembled.skills.is_empty() {
+        ui.info(&format!("skills: {} loaded", assembled.skills.len()));
     }
-    let system_prompt = if skills.is_empty() {
+    let system_prompt = if assembled.skills.is_empty() {
         SYSTEM_PROMPT.to_string()
     } else {
         format!(
             "{SYSTEM_PROMPT}\n\n{}",
-            lmcode_core::skill::render_skill_prompt(&skills)
+            lmcode_core::skill::render_skill_prompt(&assembled.skills)
         )
     };
 
-    let mut agent = Agent::new(provider, tools, system_prompt, cwd.clone());
-    agent.attach_permission_handle(permission_handle);
+    let lsp_registry = assembled.lsp_registry;
+    let plan_handle = assembled.plan_handle;
+    let mcp_manager = assembled.mcp_manager;
+    let skills = assembled.skills;
+
+    let mut agent = Agent::new(provider, assembled.tools, system_prompt, cwd.clone());
+    agent.attach_provider_slot(assembled.provider_slot);
+    agent.attach_permission_handle(assembled.permission_handle);
     agent.apply_permission_config(&config);
+    agent.apply_loop_control_config(&config);
+    agent.set_image_in(image_in);
     if cli.yolo_requested() {
         agent.set_permission_mode(PermissionMode::Yolo);
     } else if cli.auto {
         agent.set_permission_mode(PermissionMode::Auto);
     }
     agent.attach_plan(Arc::clone(&plan_handle));
-    agent.attach_goal(goal_handle);
-    agent.attach_cron(cron_handle);
-    agent.attach_evidence_snapshot(evidence_snapshot);
+    agent.attach_goal(assembled.goal_handle);
+    agent.attach_cron(assembled.cron_handle);
+    agent.attach_evidence_snapshot(assembled.evidence_snapshot);
     agent.set_compaction_limits(
         max_context_size.unwrap_or(0),
         max_output_size.unwrap_or(8192),
     );
     agent.attach_session(session);
-    if let Some(store) = memo_store_for_agent {
+    if let Some(store) = assembled.memo_store {
         agent.attach_memo_store(store);
     }
 
@@ -665,6 +745,10 @@ async fn main() -> anyhow::Result<()> {
 
     // Non-interactive one-shot mode.
     if let Some(prompt) = cli.effective_prompt() {
+        let previous_permission = agent.permission_mode();
+        if !cli.yolo_requested() && previous_permission != PermissionMode::Auto {
+            agent.set_permission_mode(PermissionMode::Auto);
+        }
         let turn_result = match cli.output_format.unwrap_or(OutputFormat::Text) {
             OutputFormat::Text => {
                 let outcome = agent.run_turn(&prompt, &mut ui).await;
@@ -673,6 +757,8 @@ async fn main() -> anyhow::Result<()> {
                     Ok(outcome) => {
                         if outcome.interrupted {
                             ui.info("interrupted (history rolled back)");
+                        } else if let Some(id) = agent.session_id() {
+                            eprintln!("恢复此会话：lm -r {id}");
                         }
                         Ok(())
                     }
@@ -685,16 +771,32 @@ async fn main() -> anyhow::Result<()> {
                         && matches!(config.default_permission_mode, Some(PermissionMode::Yolo)));
                 let mut stream_ui = stream_json::StreamJsonUi::new(agent.session_id())
                     .with_headless_approval(allow_headless_approve);
+                let before = agent.usage();
                 let outcome = agent.run_turn(&prompt, &mut stream_ui).await;
+                let after = agent.usage();
+                let usage = (
+                    after
+                        .total
+                        .input_tokens
+                        .saturating_sub(before.total.input_tokens),
+                    after
+                        .total
+                        .output_tokens
+                        .saturating_sub(before.total.output_tokens),
+                );
                 match outcome {
                     Ok(outcome) => {
-                        stream_ui.finish(outcome.interrupted);
+                        stream_ui.finish_with_usage(outcome.interrupted, Some(usage));
+                        if let Some(id) = agent.session_id() {
+                            stream_ui.emit_resume_hint(id);
+                        }
                         Ok(())
                     }
                     Err(error) => Err(error.into()),
                 }
             }
         };
+        agent.set_permission_mode(previous_permission);
         agent.extract_memories_on_exit().await;
         lsp_registry.stop_all().await;
         return turn_result;
@@ -704,8 +806,14 @@ async fn main() -> anyhow::Result<()> {
     if cli.tui {
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             let session_id = agent.session_id().map(str::to_string);
-            let tui_result =
-                lmcode_tui::run(agent, display_name.clone(), session_id, mcp_manager).await;
+            let tui_result = lmcode_tui::run_with_config(
+                agent,
+                display_name.clone(),
+                session_id,
+                mcp_manager,
+                cli.config.clone(),
+            )
+            .await;
             lsp_registry.stop_all().await;
             return tui_result;
         }
@@ -734,15 +842,23 @@ async fn main() -> anyhow::Result<()> {
             }
         };
 
-        match line.trim() {
-            "" => continue,
-            "/exit" | "/quit" => break,
-            "/clear" => {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let head = parts.next().unwrap_or("");
+        let rest = parts.next().unwrap_or("").trim();
+        let cmd_lower = head.to_ascii_lowercase();
+
+        match cmd_lower.as_str() {
+            "/exit" | "/quit" | "/q" => break,
+            "/clear" | "/new" => {
                 agent.clear_history();
                 ui.info("history cleared");
             }
-            "/help" => ui.help(),
-            "/sessions" => match session_store.list(&cwd) {
+            "/help" | "/h" | "/?" => ui.help(),
+            "/sessions" | "/resume" => match session_store.list(&cwd) {
                 Ok(sessions) if sessions.is_empty() => {
                     ui.info("no sessions for this directory");
                 }
@@ -758,7 +874,142 @@ async fn main() -> anyhow::Result<()> {
                 }
                 Err(error) => ui.error(&format!("{error}")),
             },
-            input => match agent.run_turn(input, &mut ui).await {
+            "/plan" => {
+                let home = lmcode_core::config::lmcode_home();
+                let mut plan = plan_handle.lock().await;
+                match rest.to_ascii_lowercase().as_str() {
+                    "" => {
+                        if plan.is_active() {
+                            plan.exit();
+                            let _ = agent.persist_plan_mode(false);
+                            ui.info("plan mode disabled");
+                        } else {
+                            match plan.enter(&home, false) {
+                                Ok(path) => {
+                                    let _ = agent.persist_plan_mode(true);
+                                    ui.info(&format!("plan mode active — {}", path.display()));
+                                }
+                                Err(err) => ui.error(&format!("{err}")),
+                            }
+                        }
+                    }
+                    "on" => match plan.enter(&home, false) {
+                        Ok(path) => {
+                            let _ = agent.persist_plan_mode(true);
+                            ui.info(&format!("plan mode active — {}", path.display()));
+                        }
+                        Err(err) => ui.error(&format!("{err}")),
+                    },
+                    "off" => {
+                        plan.exit();
+                        let _ = agent.persist_plan_mode(false);
+                        ui.info("plan mode disabled");
+                    }
+                    "clear" => {
+                        if let Some(path) = plan.plan_path().map(Path::to_path_buf) {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        plan.exit();
+                        let _ = agent.persist_plan_mode(false);
+                        ui.info("plan cleared and plan mode disabled");
+                    }
+                    other => ui.error(&format!("unknown /plan argument `{other}`")),
+                }
+            }
+            "/compact" => {
+                let instr = (!rest.is_empty()).then_some(rest);
+                match agent.compact_now(instr).await {
+                    Ok(outcome) => ui.info(&format!(
+                        "compacted {} message(s): {} → {} estimated tokens",
+                        outcome.compacted_count, outcome.tokens_before, outcome.tokens_after
+                    )),
+                    Err(error) => ui.error(&format!("{error}")),
+                }
+            }
+            "/revoke" | "/undo" => {
+                let count = if rest.is_empty() {
+                    1usize
+                } else {
+                    rest.parse::<usize>().unwrap_or(0)
+                };
+                if count == 0 {
+                    ui.error("usage: /revoke [positive integer]");
+                } else {
+                    let before = agent.history().len();
+                    agent.undo(count);
+                    let _ = agent.save_session();
+                    if agent.history().len() == before {
+                        ui.info("nothing to revoke");
+                    } else {
+                        ui.info(&format!("revoked last {count} turn(s)"));
+                    }
+                }
+            }
+            "/permission" | "/auto" | "/yolo" | "/yes" | "/manual" => {
+                let target = match cmd_lower.as_str() {
+                    "/auto" => "auto",
+                    "/yolo" | "/yes" => "yolo",
+                    "/manual" => "manual",
+                    _ => rest,
+                };
+                match target.to_ascii_lowercase().as_str() {
+                    "" => {
+                        let cur = match agent.permission_mode() {
+                            PermissionMode::Manual => "manual",
+                            PermissionMode::Auto => "auto",
+                            PermissionMode::Yolo => "yolo",
+                        };
+                        ui.info(&format!("current permission mode: {cur}"));
+                    }
+                    "manual" => {
+                        agent.set_permission_mode(PermissionMode::Manual);
+                        let _ = agent.persist_permission("manual");
+                        ui.info("permission mode set to manual");
+                    }
+                    "auto" => {
+                        agent.set_permission_mode(PermissionMode::Auto);
+                        let _ = agent.persist_permission("auto");
+                        ui.info("permission mode set to auto");
+                    }
+                    "yolo" | "yes" => {
+                        agent.set_permission_mode(PermissionMode::Yolo);
+                        let _ = agent.persist_permission("yolo");
+                        ui.info("permission mode set to yolo");
+                    }
+                    other => ui.error(&format!(
+                        "unknown permission mode `{other}` (use manual, auto, or yolo)"
+                    )),
+                }
+            }
+            "/rename" | "/title" => match agent.rename_session(rest) {
+                Ok(()) => ui.info(&format!("session renamed to \"{}\"", rest.trim())),
+                Err(error) => ui.error(&format!("{error}")),
+            },
+            "/skills" => {
+                if skills.is_empty() {
+                    ui.info("no skills discovered");
+                } else {
+                    for s in &skills {
+                        println!("  /{} — {}", s.name, s.description);
+                    }
+                }
+            }
+            "/dream" => {
+                let prompt = "Run the built-in `dream` skill to consolidate and deduplicate cross-session memories using MemoryConsolidatePlan and MemoryConsolidateApply.";
+                match agent.run_turn(prompt, &mut ui).await {
+                    Ok(outcome) => {
+                        ui.finish_turn();
+                        if outcome.interrupted {
+                            ui.info("interrupted (history rolled back)");
+                        }
+                    }
+                    Err(error) => {
+                        ui.finish_turn();
+                        ui.error(&format!("{error}"));
+                    }
+                }
+            }
+            _ => match agent.run_turn(trimmed, &mut ui).await {
                 Ok(outcome) => {
                     ui.finish_turn();
                     if outcome.interrupted {

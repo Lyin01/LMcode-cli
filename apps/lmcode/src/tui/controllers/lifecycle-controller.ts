@@ -51,9 +51,9 @@ export interface LifecycleControllerHost {
 
 export class LifecycleController {
   private signalCleanupHandlers: Array<() => void> = [];
-  private ccConnectPollTimer: ReturnType<typeof setInterval> | undefined;
-  private ccConnectRefreshTimer: ReturnType<typeof setTimeout> | undefined;
-  private memoryIdleTimer: ReturnType<typeof setTimeout> | undefined;
+  private ccConnectPollTimer: NodeJS.Timeout | undefined;
+  private ccConnectRefreshTimer: NodeJS.Timeout | undefined;
+  private memoryIdleTimer: NodeJS.Timeout | undefined;
   private lastMemoryExtractionTime = 0;
   private terminalFocusTrackingDispose: (() => void) | undefined;
   private terminalThemeTrackingDispose: (() => void) | undefined;
@@ -121,13 +121,18 @@ export class LifecycleController {
   startCcConnectPolling(): void {
     const POLL_INTERVAL_MS = 30_000;
     void checkCcConnectActive().then((active) => {
-      this.host.state.appState.ccConnectActive = active;
+      if (this.host.state.appState.ccConnectActive !== active) {
+        this.host.setAppState({ ccConnectActive: active });
+      }
     });
     this.ccConnectPollTimer = setInterval(() => {
       void checkCcConnectActive().then((active) => {
-        this.host.state.appState.ccConnectActive = active;
+        if (this.host.state.appState.ccConnectActive !== active) {
+          this.host.setAppState({ ccConnectActive: active });
+        }
       });
     }, POLL_INTERVAL_MS);
+    this.ccConnectPollTimer.unref();
   }
 
   stopCcConnectPolling(): void {
@@ -148,9 +153,12 @@ export class LifecycleController {
     this.ccConnectRefreshTimer = setTimeout(() => {
       this.ccConnectRefreshTimer = undefined;
       void checkCcConnectActive().then((active) => {
-        this.host.state.appState.ccConnectActive = active;
+        if (this.host.state.appState.ccConnectActive !== active) {
+          this.host.setAppState({ ccConnectActive: active });
+        }
       });
     }, 3000);
+    this.ccConnectRefreshTimer.unref();
   }
 
   startMemoryIdleTimer(): void {
@@ -158,6 +166,7 @@ export class LifecycleController {
     this.memoryIdleTimer = setTimeout(() => {
       void this.performIdleMemoryExtraction();
     }, LifecycleController.MEMORY_IDLE_MS);
+    this.memoryIdleTimer.unref();
   }
 
   stopMemoryIdleTimer(): void {

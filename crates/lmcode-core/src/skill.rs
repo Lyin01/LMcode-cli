@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 pub enum SkillSource {
     User,
     Project,
+    Builtin,
 }
 
 impl SkillSource {
@@ -19,6 +20,7 @@ impl SkillSource {
         match self {
             Self::Project => "Project",
             Self::User => "User",
+            Self::Builtin => "Builtin",
         }
     }
 }
@@ -28,9 +30,11 @@ impl SkillSource {
 pub struct SkillDefinition {
     pub name: String,
     pub description: String,
-    /// Path of the skill's markdown file.
+    /// Path of the skill's markdown file (or virtual path for built-in skills).
     pub path: PathBuf,
     pub source: SkillSource,
+    /// Optional embedded instructions for built-in skills (takes precedence over `path`).
+    pub inline_body: Option<String>,
 }
 
 const MAX_SKILL_BYTES: u64 = 256 * 1024;
@@ -75,12 +79,39 @@ fn read_skill_file_bounded(path: &Path) -> Result<String, String> {
 impl SkillDefinition {
     /// Load the full instructions (the file body, frontmatter stripped).
     pub fn load_body(&self) -> Result<String, String> {
+        if let Some(body) = &self.inline_body {
+            return Ok(body.clone());
+        }
         let content = read_skill_file_bounded(&self.path)?;
         Ok(strip_frontmatter(&content).to_string())
     }
 }
 
-/// Discover skills from project and user directories.
+const BUILTIN_DREAM_BODY: &str = "\
+# Memory Consolidation (Dream)
+
+Consolidate the cross-session memory store to remove duplicates, merge overlapping memos, and resolve contradictions:
+
+1. Call `MemoryConsolidatePlan` to inspect candidate clusters and stale or conflicting memos.
+2. Review each cluster carefully:
+   - Merge overlapping memos into one concise, high-signal memo retaining the newest accurate details.
+   - Resolve contradictions in favor of the newer/verified behavior.
+   - Leave genuinely distinct memos untouched.
+3. Call `MemoryConsolidateApply` with the replacement memos and obsolete IDs (it creates replacements before deleting old memos).
+4. Summarize concisely what was consolidated, updated, or removed.";
+
+/// Built-in skills shipped with LMcode (can be overridden by project/user skills of the same name).
+pub fn builtin_skills() -> Vec<SkillDefinition> {
+    vec![SkillDefinition {
+        name: "dream".to_string(),
+        description: "Consolidate and deduplicate cross-session memory memos.".to_string(),
+        path: PathBuf::from("<builtin>/dream/SKILL.md"),
+        source: SkillSource::Builtin,
+        inline_body: Some(BUILTIN_DREAM_BODY.to_string()),
+    }]
+}
+
+/// Discover skills from project and user directories, plus built-in skills.
 pub fn discover_skills(cwd: &Path) -> Vec<SkillDefinition> {
     let mut skills: Vec<SkillDefinition> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -97,6 +128,11 @@ pub fn discover_skills(cwd: &Path) -> Vec<SkillDefinition> {
             home.join(".agents").join("skills"),
         ] {
             collect_directory(&directory, SkillSource::User, &mut skills, &mut seen);
+        }
+    }
+    for builtin in builtin_skills() {
+        if seen.insert(builtin.name.clone()) {
+            skills.push(builtin);
         }
     }
 
@@ -164,6 +200,7 @@ fn parse_skill_file(path: &Path, source: SkillSource) -> Option<SkillDefinition>
         description: description.trim().to_string(),
         path: path.to_path_buf(),
         source,
+        inline_body: None,
     })
 }
 
@@ -243,7 +280,11 @@ pub fn render_skill_prompt(skills: &[SkillDefinition]) -> String {
     }
     let mut lines =
         vec!["DISREGARD any earlier skill listings. Current available skills:".to_string()];
-    for source in [SkillSource::Project, SkillSource::User] {
+    for source in [
+        SkillSource::Project,
+        SkillSource::User,
+        SkillSource::Builtin,
+    ] {
         let group: Vec<&SkillDefinition> = skills
             .iter()
             .filter(|skill| skill.source == source)
@@ -355,12 +396,14 @@ mod tests {
                 description: "first".to_string(),
                 path: PathBuf::from("/p/alpha/SKILL.md"),
                 source: SkillSource::Project,
+                inline_body: None,
             },
             SkillDefinition {
                 name: "beta".to_string(),
                 description: "second".to_string(),
                 path: PathBuf::from("/u/beta/SKILL.md"),
                 source: SkillSource::User,
+                inline_body: None,
             },
         ];
         let rendered = render_skill_prompt(&skills);

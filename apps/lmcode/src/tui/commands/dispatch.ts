@@ -119,6 +119,7 @@ export interface SlashCommandHost {
   // Session
   requireSession(): Session;
   switchToSession(session: Session, message: string): Promise<void>;
+  syncRuntimeState?(session?: Session): Promise<void>;
   beginSessionRequest(): void;
   failSessionRequest(message: string): void;
   sendQueuedMessage(session: Session, item: QueuedMessage): void;

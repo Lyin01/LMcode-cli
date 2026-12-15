@@ -76,6 +76,7 @@ fn http_config(port: u16) -> McpServerConfig {
         headers: Default::default(),
         tool_timeout_ms: Some(20_000),
         disabled: None,
+        tool_policy: None,
     }
 }
 

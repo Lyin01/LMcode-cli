@@ -1,11 +1,11 @@
 //! MCP tool adapter — exposes remote MCP tools as local agent tools.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use lmcode_llm::message::{ContentPart, ImageUrl};
-use lmcode_mcp::{McpClient, McpToolDefinition};
+use lmcode_mcp::{McpClient, McpToolDefinition, McpToolPolicy, McpToolPolicyMode};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -17,6 +17,7 @@ pub struct McpToolAdapter {
     server_name: String,
     qualified_name: String,
     tool: McpToolDefinition,
+    policy: Arc<RwLock<Option<McpToolPolicy>>>,
 }
 
 impl McpToolAdapter {
@@ -31,7 +32,14 @@ impl McpToolAdapter {
             server_name,
             qualified_name,
             tool,
+            policy: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Attach a live-updatable per-server `toolPolicy`.
+    pub fn with_policy(mut self, policy: Arc<RwLock<Option<McpToolPolicy>>>) -> Self {
+        self.policy = policy;
+        self
     }
 }
 
@@ -60,6 +68,13 @@ impl Tool for McpToolAdapter {
     // the workspace sandbox and plan mode.
     fn unrestricted(&self) -> bool {
         true
+    }
+
+    fn mcp_tool_policy(&self) -> Option<McpToolPolicyMode> {
+        self.policy
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(|p| p.resolve(&self.tool.name)))
     }
 
     async fn execute(&self, arguments: &serde_json::Value, _cwd: &Path) -> Result<String, String> {

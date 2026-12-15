@@ -132,6 +132,12 @@ describe('resolveSlashCommandInput', () => {
     });
   });
 
+  it('handles case-insensitive built-ins, leading whitespace, and passes POSIX paths through', () => {
+    expect(resolve('/HELP')).toMatchObject({ kind: 'builtin', name: 'help', args: '' });
+    expect(resolve('  /help')).toMatchObject({ kind: 'builtin', name: 'help', args: '' });
+    expect(resolve('/etc/hosts')).toEqual({ kind: 'not-command' });
+  });
+
 });
 
 describe('slash command busy helpers', () => {

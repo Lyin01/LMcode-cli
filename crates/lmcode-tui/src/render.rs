@@ -9,7 +9,7 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::app::{App, PendingApproval, Status, TranscriptEntry};
+use crate::app::{App, PendingApproval, PendingQuestion, Status, TranscriptEntry};
 
 /// Draw one frame.
 pub fn render(frame: &mut Frame, app: &App) {
@@ -35,6 +35,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     if let Some(approval) = &app.pending_approval {
         render_approval(frame, approval, area);
     }
+    if let Some(question) = &app.pending_question {
+        render_question(frame, question, area);
+    }
 }
 
 fn render_transcript(frame: &mut Frame, app: &App, area: Rect) {
@@ -42,6 +45,8 @@ fn render_transcript(frame: &mut Frame, app: &App, area: Rect) {
     let viewport = area.height as usize;
     let total = lines.len();
     let max_scroll = total.saturating_sub(viewport);
+    app.last_max_scroll
+        .set(max_scroll.min(u16::MAX as usize) as u16);
     let offset = max_scroll.saturating_sub(app.scroll as usize);
     let paragraph = Paragraph::new(lines).scroll(((offset.min(u16::MAX as usize)) as u16, 0));
     frame.render_widget(paragraph, area);
@@ -64,6 +69,7 @@ fn entry_fingerprint(entry: &TranscriptEntry) -> u64 {
             name,
             arguments,
             result,
+            ..
         } => {
             2u8.hash(&mut hasher);
             name.hash(&mut hasher);
@@ -119,6 +125,7 @@ fn render_entry(entry: &TranscriptEntry, width: usize) -> Vec<Line<'static>> {
             name,
             arguments,
             result,
+            ..
         } => {
             let clean_name = sanitize_single_line(name);
             let name_width = display_width(&clean_name);
@@ -255,17 +262,17 @@ pub fn visible_input_slice(
 }
 
 fn render_input(frame: &mut Frame, app: &App, area: Rect) {
-    let border_style = if app.status == Status::Generating {
-        Style::default().fg(Color::DarkGray)
+    let (border_style, title) = if app.status == Status::Generating {
+        (
+            Style::default().fg(Color::Yellow),
+            " input (Enter steer · Esc cancel) ",
+        )
     } else {
-        Style::default().fg(Color::Cyan)
+        (Style::default().fg(Color::Cyan), " input ")
     };
     let block = Block::bordered()
         .border_style(border_style)
-        .title(Span::styled(
-            " input ",
-            Style::default().fg(Color::DarkGray),
-        ));
+        .title(Span::styled(title, Style::default().fg(Color::DarkGray)));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -344,13 +351,24 @@ fn render_mcp_panel(frame: &mut Frame, app: &App, area: Rect) {
                     Style::default().fg(Color::Cyan)
                 };
                 let clean_name = sanitize_single_line(&server.name);
+                let policy_badge = server.policy_badge();
+                let policy_color = match policy_badge {
+                    "allow" => Color::Green,
+                    "blocked" => Color::Red,
+                    "ask" => Color::Yellow,
+                    _ => Color::DarkGray,
+                };
                 lines.push(Line::from(vec![
                     Span::styled(pointer, Style::default().fg(Color::Cyan)),
                     Span::styled(format!("{marker} "), Style::default().fg(color)),
                     Span::styled(clean_name, name_style),
                     Span::styled(
-                        format!(" · {} tool(s)", server.tools.len()),
+                        format!(" · {} tool(s) ", server.tools.len()),
                         Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(
+                        format!("[{policy_badge}]"),
+                        Style::default().fg(policy_color),
                     ),
                 ]));
                 if app.mcp_confirm.as_deref() == Some(server.name.as_str()) {
@@ -406,8 +424,19 @@ fn render_mcp_panel(frame: &mut Frame, app: &App, area: Rect) {
     let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(2));
     let popup = centered_rect(70, height, area);
     frame.render_widget(Clear, popup);
-    let block = Block::bordered().title(" MCP · Enter toggle/install · d uninstall · Esc close ");
+    let block = Block::bordered()
+        .title(" MCP · Enter toggle/install · p policy · d uninstall · Esc close ");
     frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+fn format_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M tok", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k tok", tokens as f64 / 1_000.0)
+    } else {
+        format!("{tokens} tok")
+    }
 }
 
 fn render_status(frame: &mut Frame, app: &App, area: Rect) {
@@ -416,7 +445,18 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
         Status::Generating => "generating…",
         Status::Interrupted => "interrupted",
     };
-    let mut text = format!(" lmcode · {} · {status}", app.model);
+    let perm = match app.permission_mode {
+        lmcode_core::config::PermissionMode::Manual => "manual",
+        lmcode_core::config::PermissionMode::Auto => "auto",
+        lmcode_core::config::PermissionMode::Yolo => "yolo",
+    };
+    let mut text = format!(" lmcode · {} · {status} · {perm}", app.model);
+    if app.plan_active {
+        text.push_str(" · [PLAN]");
+    }
+    if app.context_tokens > 0 {
+        text.push_str(&format!(" · {}", format_tokens(app.context_tokens)));
+    }
     if let Some(session) = &app.session_id {
         let short: String = session
             .chars()
@@ -435,6 +475,110 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     };
     let line = truncate_chars(&text, area.width as usize);
     frame.render_widget(Paragraph::new(line).style(style), area);
+}
+
+fn render_question(frame: &mut Frame, pq: &PendingQuestion, area: Rect) {
+    let Some(q) = pq.current_question() else {
+        return;
+    };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let header_title = if q.header.trim().is_empty() {
+        format!(" question {}/{} ", pq.current + 1, pq.questions.len())
+    } else {
+        format!(
+            " {} ({}/{}) ",
+            sanitize_single_line(&q.header),
+            pq.current + 1,
+            pq.questions.len()
+        )
+    };
+    let popup_width = ((u32::from(area.width) * 78) / 100)
+        .min(u32::from(area.width))
+        .max(24.min(u32::from(area.width))) as u16;
+    let inner_width = popup_width.saturating_sub(4).max(12) as usize;
+    for line in wrap_text(&q.question, inner_width) {
+        lines.push(Line::from(Span::styled(
+            line,
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(Line::from(""));
+    for (idx, opt) in q.options.iter().enumerate() {
+        let selected = idx == pq.selected_option;
+        let pointer = if selected { "❯ " } else { "  " };
+        let check = if q.multi_select {
+            if pq.multi_selected.get(idx).copied().unwrap_or(false) {
+                "[x] "
+            } else {
+                "[ ] "
+            }
+        } else {
+            ""
+        };
+        let label_style = if selected {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(pointer, Style::default().fg(Color::Cyan)),
+            Span::styled(check, Style::default().fg(Color::Yellow)),
+            Span::styled(sanitize_single_line(&opt.label), label_style),
+        ]));
+        if !opt.description.trim().is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("    {}", sanitize_single_line(&opt.description)),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+    // Trailing "Other" option
+    let other_selected = pq.is_other_selected();
+    let other_pointer = if other_selected { "❯ " } else { "  " };
+    let other_text = if pq.editing_custom {
+        format!("Other: {}_", sanitize_single_line(&pq.custom_input))
+    } else if pq.custom_input.is_empty() {
+        "Other (custom answer)".to_string()
+    } else {
+        format!("Other: {}", sanitize_single_line(&pq.custom_input))
+    };
+    lines.push(Line::from(vec![
+        Span::styled(other_pointer, Style::default().fg(Color::Cyan)),
+        Span::styled(
+            other_text,
+            if other_selected {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            },
+        ),
+    ]));
+    lines.push(Line::from(""));
+    let hint = if pq.editing_custom {
+        "type answer · Enter confirm · Esc back"
+    } else if q.multi_select {
+        "↑/↓ move · Space toggle · Enter submit · Esc dismiss"
+    } else {
+        "↑/↓ move · Enter select · Esc dismiss"
+    };
+    lines.push(Line::from(Span::styled(
+        hint,
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(2).max(6));
+    let popup = centered_rect(78, height, area);
+    frame.render_widget(Clear, popup);
+    let paragraph = Paragraph::new(lines)
+        .block(Block::bordered().title(header_title))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(paragraph, popup);
 }
 
 fn render_approval(frame: &mut Frame, approval: &PendingApproval, area: Rect) {

@@ -129,6 +129,12 @@ pub struct CompactionPipeline {
     max_context_tokens: u64,
     /// Model output budget, used for turn-growth prediction.
     max_output_tokens: u64,
+    /// Full-compaction trigger ratio (default [`FULL_TRIGGER_RATIO`]).
+    trigger_ratio: f64,
+    /// Optional reserved context headroom from `[loop_control].reserved_context_size`.
+    reserved_context_size: u64,
+    /// Working-set cap for micro compaction.
+    micro_working_set_tokens: u64,
     /// Index before which tool results get truncated by micro compaction.
     micro_cutoff: usize,
     /// Consecutive full-compaction failures (circuit breaker).
@@ -140,8 +146,29 @@ impl CompactionPipeline {
         Self {
             max_context_tokens,
             max_output_tokens,
+            trigger_ratio: FULL_TRIGGER_RATIO,
+            reserved_context_size: 0,
+            micro_working_set_tokens: MICRO_WORKING_SET_TOKENS,
             micro_cutoff: 0,
             consecutive_failures: 0,
+        }
+    }
+
+    /// Apply `[loop_control]` compaction tuning overrides.
+    pub fn apply_loop_control(&mut self, cfg: &crate::config::LoopControlConfig) {
+        if let Some(ratio) = cfg.compaction_trigger_ratio
+            && ratio.is_finite()
+            && (0.1..=0.98).contains(&ratio)
+        {
+            self.trigger_ratio = ratio;
+        }
+        if let Some(reserved) = cfg.reserved_context_size {
+            self.reserved_context_size = reserved;
+        }
+        if let Some(working_set) = cfg.micro_compaction_working_set_tokens
+            && working_set > 0
+        {
+            self.micro_working_set_tokens = working_set;
         }
     }
 
@@ -175,22 +202,27 @@ impl CompactionPipeline {
         self.micro_cutoff = 0;
     }
 
-    /// Micro-compaction trigger: 50% of the window, capped at 200k tokens.
+    /// Micro-compaction trigger: 50% of the window, capped at `micro_working_set_tokens`.
     pub fn should_micro(&self, used: u64) -> bool {
         if self.max_context_tokens == 0 {
             return false;
         }
         let ratio_trigger = (self.max_context_tokens as f64 * MICRO_MIN_USAGE_RATIO) as u64;
-        let trigger = ratio_trigger.min(MICRO_WORKING_SET_TOKENS);
+        let trigger = ratio_trigger.min(self.micro_working_set_tokens);
         used >= trigger
     }
 
-    /// Full-compaction trigger (75%).
+    /// Full-compaction trigger (default 75%, or when `reserved_context_size` headroom is breached).
     pub fn should_compact(&self, used: u64) -> bool {
         if self.max_context_tokens == 0 {
             return false;
         }
-        used as f64 >= self.max_context_tokens as f64 * FULL_TRIGGER_RATIO
+        if self.reserved_context_size > 0
+            && used.saturating_add(self.reserved_context_size) >= self.max_context_tokens
+        {
+            return true;
+        }
+        used as f64 >= self.max_context_tokens as f64 * self.trigger_ratio
     }
 
     /// Blocking threshold (85%): compaction must succeed before continuing.

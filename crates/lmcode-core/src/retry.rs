@@ -102,7 +102,7 @@ pub fn is_retryable_llm_error(error: &LlmError) -> bool {
         return false;
     }
     match error {
-        LlmError::Http(_) => true,
+        LlmError::Http(_) | LlmError::Timeout(_) => true,
         LlmError::Api { status, .. } => matches!(status, 429 | 500 | 502 | 503 | 504 | 529),
         _ => false,
     }

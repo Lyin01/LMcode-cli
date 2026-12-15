@@ -5,7 +5,11 @@ import { pathToFileURL } from 'node:url';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { ClipboardMediaError, readClipboardMedia } from '#/utils/clipboard/clipboard-image';
+import {
+  ClipboardMediaError,
+  readAttachmentsFromPastedText,
+  readClipboardMedia,
+} from '#/utils/clipboard/clipboard-image';
 import type { ClipboardModule } from '#/utils/clipboard/clipboard-native';
 
 function png(width: number, height: number): Uint8Array {
@@ -154,6 +158,130 @@ describe('readClipboardMedia', () => {
           runCommand: noMacOsPaths,
         }),
       ).rejects.toThrow(ClipboardMediaError);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+function exifJpegWithSofPast64Bytes(width: number, height: number): Uint8Array {
+  // SOI (2) + APP1 EXIF segment (2 + 2 + 200 payload) + SOF0 (2 + 11) + EOI (2)
+  const exifPayloadLen = 200;
+  const app1SegmentLen = 2 + exifPayloadLen;
+  const bytes = new Uint8Array(2 + 2 + app1SegmentLen + 2 + 11 + 2);
+  let pos = 0;
+  // SOI
+  bytes[pos++] = 0xff;
+  bytes[pos++] = 0xd8;
+  // APP1
+  bytes[pos++] = 0xff;
+  bytes[pos++] = 0xe1;
+  bytes[pos++] = (app1SegmentLen >>> 8) & 0xff;
+  bytes[pos++] = app1SegmentLen & 0xff;
+  pos += exifPayloadLen;
+  // SOF0
+  bytes[pos++] = 0xff;
+  bytes[pos++] = 0xc0;
+  bytes[pos++] = 0x00;
+  bytes[pos++] = 0x0b; // length 11
+  bytes[pos++] = 0x08; // precision
+  bytes[pos++] = (height >>> 8) & 0xff;
+  bytes[pos++] = height & 0xff;
+  bytes[pos++] = (width >>> 8) & 0xff;
+  bytes[pos++] = width & 0xff;
+  bytes[pos++] = 0x01; // components
+  bytes[pos++] = 0x01;
+  bytes[pos++] = 0x11;
+  bytes[pos++] = 0x00;
+  // EOI
+  bytes[pos++] = 0xff;
+  bytes[pos++] = 0xd9;
+  return bytes;
+}
+
+function minimalStoredDocx(text: string): Buffer {
+  const entryName = Buffer.from('word/document.xml', 'utf8');
+  const xml = Buffer.from(
+    `<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:body></w:document>`,
+    'utf8',
+  );
+  const localHeader = Buffer.alloc(30);
+  localHeader.writeUInt32LE(0x04034b50, 0);
+  localHeader.writeUInt16LE(20, 4);
+  localHeader.writeUInt32LE(xml.length, 18);
+  localHeader.writeUInt32LE(xml.length, 22);
+  localHeader.writeUInt16LE(entryName.length, 26);
+
+  const centralOffset = localHeader.length + entryName.length + xml.length;
+  const centralHeader = Buffer.alloc(46);
+  centralHeader.writeUInt32LE(0x02014b50, 0);
+  centralHeader.writeUInt16LE(20, 4);
+  centralHeader.writeUInt16LE(20, 6);
+  centralHeader.writeUInt32LE(xml.length, 20);
+  centralHeader.writeUInt32LE(xml.length, 24);
+  centralHeader.writeUInt16LE(entryName.length, 28);
+
+  const centralSize = centralHeader.length + entryName.length;
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(centralOffset, 16);
+
+  return Buffer.concat([localHeader, entryName, xml, centralHeader, entryName, eocd]);
+}
+
+describe('readAttachmentsFromPastedText', () => {
+  it('accepts EXIF JPEGs whose SOF0 marker sits past the 64-byte sniff prefix', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lmcode-paste-'));
+    try {
+      const jpegPath = join(dir, 'camera.jpg');
+      const jpegBytes = exifJpegWithSofPast64Bytes(640, 480);
+      writeFileSync(jpegPath, jpegBytes);
+
+      const attachments = await readAttachmentsFromPastedText(`"${jpegPath}"`);
+
+      expect(attachments).toHaveLength(1);
+      expect(attachments?.[0]).toEqual({
+        kind: 'image',
+        bytes: jpegBytes,
+        mimeType: 'image/jpeg',
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('extracts quoted OOXML .docx paths as document attachments', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lmcode-paste-'));
+    try {
+      const docxPath = join(dir, 'brief.docx');
+      writeFileSync(docxPath, minimalStoredDocx('Pasted Spec'));
+
+      const attachments = await readAttachmentsFromPastedText(`'${docxPath}'`);
+
+      expect(attachments).toHaveLength(1);
+      expect(attachments?.[0]).toMatchObject({
+        kind: 'document',
+        sourceFormat: 'docx',
+        filename: 'brief.docx',
+        content: 'Pasted Spec',
+        truncated: false,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects sensitive paths (.env) and remote UNC paths', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lmcode-paste-'));
+    try {
+      const envPath = join(dir, '.env');
+      writeFileSync(envPath, png(4, 4));
+
+      expect(await readAttachmentsFromPastedText(envPath)).toBeNull();
+      expect(await readAttachmentsFromPastedText('\\\\fileserver\\share\\photo.png')).toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

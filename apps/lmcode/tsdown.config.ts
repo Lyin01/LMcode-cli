@@ -27,7 +27,7 @@ export default defineConfig({
   // cannot resolve fastembed's vulnerable tar@6 declaration. Only the native,
   // platform-specific runtimes remain external optional dependencies.
   deps: {
-    neverBundle: ['@anush008/tokenizers', 'onnxruntime-node'],
+    neverBundle: ['@anush008/tokenizers', 'onnxruntime-node', 'pdfjs-dist'],
   },
   alias: {
     '@': resolve(appRoot, 'src'),

@@ -139,11 +139,21 @@ pub trait TurnUi: Send {
     /// A chunk of model reasoning ("think") text.
     async fn think_delta(&mut self, text: &str);
     /// A tool call is about to run.
-    async fn tool_start(&mut self, name: &str, arguments: &str);
+    async fn tool_start(&mut self, id: &str, name: &str, arguments: &str);
     /// A tool call finished; `ok` is false when it failed or was denied.
     /// `result` is a truncated view of the tool output (the model still gets
     /// the full output).
-    async fn tool_end(&mut self, name: &str, ok: bool, result: &str);
+    async fn tool_end(&mut self, id: &str, name: &str, ok: bool, result: &str);
+    /// The current streaming step hit a retryable error before any tool ran
+    /// and is about to retry; UIs should discard uncommitted partial deltas.
+    async fn step_retrying(
+        &mut self,
+        _next_attempt: u32,
+        _max_attempts: u32,
+        _delay_ms: u64,
+        _reason: &str,
+    ) {
+    }
     /// Ask the user to approve a tool call. Returning `false` denies it.
     async fn approve(&mut self, name: &str, arguments: &str) -> bool;
     /// Ask a structured question. The default client cannot show one.
@@ -232,9 +242,50 @@ impl Default for PermissionRuntime {
     }
 }
 
+/// Shared provider slot used by [`SwappableProvider`] so switching models on
+/// the main [`Agent`] also updates `SubagentRunner` and `GoalGrader`.
+pub type ProviderSlot = Arc<std::sync::RwLock<Arc<dyn ChatProvider>>>;
+
+/// Provider wrapper delegating to a [`ProviderSlot`] that can be swapped live.
+pub struct SwappableProvider(ProviderSlot);
+
+impl SwappableProvider {
+    pub fn new(initial: Arc<dyn ChatProvider>) -> (Self, ProviderSlot) {
+        let slot = Arc::new(std::sync::RwLock::new(initial));
+        (Self(Arc::clone(&slot)), slot)
+    }
+}
+
+#[async_trait]
+impl ChatProvider for SwappableProvider {
+    fn name(&self) -> &str {
+        "dynamic"
+    }
+
+    fn model_name(&self) -> &str {
+        "dynamic"
+    }
+
+    async fn generate(
+        &self,
+        system_prompt: &str,
+        tools: &[ToolDefinition],
+        history: &[Message],
+        options: GenerateOptions,
+    ) -> Result<StreamedMessage, LlmError> {
+        let inner = self
+            .0
+            .read()
+            .map(|guard| Arc::clone(&*guard))
+            .map_err(|_| LlmError::Stream("provider lock poisoned".to_string()))?;
+        inner.generate(system_prompt, tools, history, options).await
+    }
+}
+
 /// The agent: conversation history + provider + tools.
 pub struct Agent {
     provider: Arc<dyn ChatProvider>,
+    provider_slot: Option<ProviderSlot>,
     tools: Vec<Arc<dyn Tool>>,
     history: Vec<Message>,
     system_prompt: String,
@@ -275,6 +326,14 @@ pub struct Agent {
     compaction_memo_warning: Option<String>,
     /// Attempts per model call, including the first. Overflow is not retried.
     max_retries: u32,
+    /// Optional first-token stream timeout from `[loop_control]`.
+    stream_first_token_timeout_ms: Option<u64>,
+    /// Optional inter-chunk idle stream timeout from `[loop_control]`.
+    stream_idle_timeout_ms: Option<u64>,
+    /// Saved `[loop_control]` overrides so later `set_compaction_limits` calls preserve them.
+    loop_control: Option<crate::config::LoopControlConfig>,
+    /// Whether the active model accepts image inputs directly.
+    image_in: bool,
     /// Shared with anything that needs to steer while `run_turn` holds `&mut self`.
     steer: Arc<SteerSlot>,
     /// When true, the turn restates the desktop operating contract.
@@ -293,6 +352,7 @@ impl Agent {
     ) -> Self {
         Self {
             provider,
+            provider_slot: None,
             tools,
             history: Vec::new(),
             system_prompt: system_prompt.into(),
@@ -320,6 +380,10 @@ impl Agent {
             active_turn_checkpoint: None,
             compaction_memo_warning: None,
             max_retries: DEFAULT_MAX_RETRY_ATTEMPTS,
+            stream_first_token_timeout_ms: None,
+            stream_idle_timeout_ms: None,
+            loop_control: None,
+            image_in: true,
             steer: Arc::new(SteerSlot::new()),
             computer_use_active: false,
             computer_use_injector: crate::injection::ComputerUseInjector::new(),
@@ -533,6 +597,44 @@ impl Agent {
         self.permission.write().expect("permission lock").mode = mode;
     }
 
+    /// Current permission mode (`manual`, `yolo`, or `auto`).
+    pub fn permission_mode(&self) -> PermissionMode {
+        self.permission.read().expect("permission lock").mode
+    }
+
+    /// Set whether the active model accepts direct image inputs (`image_in`).
+    /// When false, attached images are saved locally and degraded into a text note.
+    pub fn set_image_in(&mut self, image_in: bool) {
+        self.image_in = image_in;
+    }
+
+    /// Apply `[loop_control]` tuning overrides from `config.toml`.
+    pub fn apply_loop_control_config(&mut self, config: &RawConfig) {
+        let Some(lc) = config.loop_control.clone() else {
+            return;
+        };
+        if let Some(max_steps) = lc.max_steps_per_turn
+            && max_steps > 0
+        {
+            self.max_steps = (max_steps as usize).min(500);
+        }
+        if let Some(max_retries) = lc.max_retries_per_step
+            && max_retries > 0
+        {
+            self.max_retries = (max_retries as u32).clamp(1, 10);
+        }
+        self.stream_first_token_timeout_ms = lc.stream_first_token_timeout_ms.filter(|ms| *ms > 0);
+        self.stream_idle_timeout_ms = lc.stream_idle_timeout_ms.filter(|ms| *ms > 0);
+        self.pipeline.apply_loop_control(&lc);
+        self.loop_control = Some(lc);
+    }
+
+    /// Override the first-token and idle stream timeouts in milliseconds (useful in tests).
+    pub fn set_stream_timeouts(&mut self, first_token_ms: Option<u64>, idle_ms: Option<u64>) {
+        self.stream_first_token_timeout_ms = first_token_ms.filter(|ms| *ms > 0);
+        self.stream_idle_timeout_ms = idle_ms.filter(|ms| *ms > 0);
+    }
+
     pub fn set_file_sandbox(&mut self, sandbox: FileSandboxMode) {
         self.permission.write().expect("permission lock").sandbox = sandbox;
     }
@@ -580,7 +682,11 @@ impl Agent {
 
     /// Enable compaction with the model's context window and output budget.
     pub fn set_compaction_limits(&mut self, max_context_tokens: u64, max_output_tokens: u64) {
-        self.pipeline = CompactionPipeline::new(max_context_tokens, max_output_tokens);
+        let mut pipeline = CompactionPipeline::new(max_context_tokens, max_output_tokens);
+        if let Some(lc) = &self.loop_control {
+            pipeline.apply_loop_control(lc);
+        }
+        self.pipeline = pipeline;
     }
 
     /// Attach a persisted session; the history is seeded from it and
@@ -774,9 +880,35 @@ impl Agent {
         self.cancel = Some(cancel);
     }
 
+    /// Attach a shared [`ProviderSlot`] so [`Self::set_provider`] updates
+    /// subagents and goal graders at the same time.
+    pub fn attach_provider_slot(&mut self, slot: ProviderSlot) {
+        self.provider_slot = Some(slot);
+    }
+
     /// Replace the provider (used by model switching).
     pub fn set_provider(&mut self, provider: Arc<dyn ChatProvider>) {
+        if let Some(slot) = &self.provider_slot
+            && let Ok(mut guard) = slot.write()
+        {
+            *guard = Arc::clone(&provider);
+        }
         self.provider = provider;
+    }
+
+    /// Rename the attached session and persist `state.json`.
+    pub fn rename_session(&mut self, title: &str) -> Result<(), CoreError> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Session(
+                "Session title cannot be empty".to_string(),
+            ));
+        }
+        self.persist_with(|state| {
+            state.title = Some(trimmed.to_string());
+            state.is_custom_title = true;
+            Ok(())
+        })
     }
 
     /// Persist the current history to the attached session.
@@ -932,7 +1064,12 @@ impl Agent {
         for injection in injections {
             self.history.push(injection_message(injection));
         }
-        self.history.push(user_prompt_with_images(input, images));
+        if !images.is_empty() && !self.image_in {
+            let degraded = self.degrade_images_for_non_vision(input, images);
+            self.history.push(user_prompt(degraded));
+        } else {
+            self.history.push(user_prompt_with_images(input, images));
+        }
 
         self.cancelled
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1051,10 +1188,15 @@ impl Agent {
                 let mut parts = Vec::new();
                 let mut parts_stream = stream.into_parts();
                 let mut interrupted = false;
-                let mut retry_delay: Option<u64> = None;
+                let mut retry_info: Option<(u64, String)> = None;
                 loop {
+                    let (timeout_ms, timeout_label) = if parts.is_empty() {
+                        (self.stream_first_token_timeout_ms, "stream first-token")
+                    } else {
+                        (self.stream_idle_timeout_ms, "stream idle")
+                    };
                     tokio::select! {
-                        item = parts_stream.next() => match item {
+                        item = next_stream_part(&mut parts_stream, timeout_ms, timeout_label) => match item {
                             None => break,
                             Some(Ok(part)) => {
                                 match &part {
@@ -1069,12 +1211,12 @@ impl Agent {
                                 parts.push(part);
                             }
                             Some(Err(error)) => {
-                                if parts.is_empty()
-                                    && stream_attempt < self.max_retries
+                                if stream_attempt < self.max_retries
                                     && is_retryable_llm_error(&error)
                                 {
                                     let backoff = crate::retry::backoff_delay_ms(stream_attempt);
-                                    retry_delay = Some(crate::retry::retry_delay_ms(&error, backoff));
+                                    let delay = crate::retry::retry_delay_ms(&error, backoff);
+                                    retry_info = Some((delay, error.to_string()));
                                     break;
                                 }
                                 self.session_memory.record_error(&error.to_string());
@@ -1104,8 +1246,10 @@ impl Agent {
                     });
                 }
 
-                if let Some(delay_ms) = retry_delay {
+                if let Some((delay_ms, reason)) = retry_info {
                     stream_attempt += 1;
+                    ui.step_retrying(stream_attempt, self.max_retries, delay_ms, &reason)
+                        .await;
                     if delay_ms > 0 {
                         tokio::select! {
                             biased;
@@ -1203,6 +1347,7 @@ impl Agent {
                             matches_rule: tool
                                 .supports_arg_rule()
                                 .then_some(&arg_matcher as &dyn Fn(&str, bool) -> bool),
+                            mcp_policy: tool.mcp_tool_policy(),
                         },
                         &perm_state,
                     );
@@ -1220,7 +1365,7 @@ impl Agent {
                     for (call_idx, _, arguments, _) in &batch {
                         let call = &tool_calls[*call_idx];
                         self.usage.record_tool_call(&call.name);
-                        ui.tool_start(&call.name, arguments).await;
+                        ui.tool_start(&call.id, &call.name, arguments).await;
                     }
                     let cwd = self.cwd.clone();
                     let batch_fut =
@@ -1234,7 +1379,8 @@ impl Agent {
                         biased;
                         () = self.wait_cancel() => {
                             for (call_idx, _, _, _) in &batch {
-                                ui.tool_end(&tool_calls[*call_idx].name, false, "interrupted")
+                                let call = &tool_calls[*call_idx];
+                                ui.tool_end(&call.id, &call.name, false, "interrupted")
                                     .await;
                             }
                             self.steer.clear();
@@ -1247,7 +1393,8 @@ impl Agent {
                         }
                         () = wait_for_ctrl_c() => {
                             for (call_idx, _, _, _) in &batch {
-                                ui.tool_end(&tool_calls[*call_idx].name, false, "interrupted")
+                                let call = &tool_calls[*call_idx];
+                                ui.tool_end(&call.id, &call.name, false, "interrupted")
                                     .await;
                             }
                             self.steer.clear();
@@ -1268,8 +1415,13 @@ impl Agent {
                             Ok(result) => result,
                             Err(error) => ToolResult::failure(format!("error: {error}")),
                         };
-                        ui.tool_end(&call.name, result.ok, &truncate_for_ui(&result.text))
-                            .await;
+                        ui.tool_end(
+                            &call.id,
+                            &call.name,
+                            result.ok,
+                            &truncate_for_ui(&result.text),
+                        )
+                        .await;
                         let args_summary: String = arguments.chars().take(80).collect();
                         self.session_memory.record_tool_execution(
                             &call.name,
@@ -1286,10 +1438,11 @@ impl Agent {
                     let call = &tool_calls[idx];
                     let arguments = call.arguments.clone().unwrap_or_else(|| "{}".to_string());
                     self.usage.record_tool_call(&call.name);
-                    ui.tool_start(&call.name, &arguments).await;
+                    ui.tool_start(&call.id, &call.name, &arguments).await;
                     match self.execute_tool(call, &arguments, ui).await {
                         ToolExec::Interrupted => {
-                            ui.tool_end(&call.name, false, "interrupted").await;
+                            ui.tool_end(&call.id, &call.name, false, "interrupted")
+                                .await;
                             self.steer.clear();
                             self.rollback_active_turn();
                             return Ok(TurnOutcome {
@@ -1299,8 +1452,13 @@ impl Agent {
                             });
                         }
                         ToolExec::Finished(result) => {
-                            ui.tool_end(&call.name, result.ok, &truncate_for_ui(&result.text))
-                                .await;
+                            ui.tool_end(
+                                &call.id,
+                                &call.name,
+                                result.ok,
+                                &truncate_for_ui(&result.text),
+                            )
+                            .await;
                             // Session running notes (post-compaction context retention).
                             let args_summary: String = arguments.chars().take(80).collect();
                             self.session_memory.record_tool_execution(
@@ -1748,6 +1906,7 @@ impl Agent {
                 matches_rule: tool
                     .supports_arg_rule()
                     .then_some(&arg_matcher as &dyn Fn(&str, bool) -> bool),
+                mcp_policy: tool.mcp_tool_policy(),
             },
             &self.permission_state(plan_active, plan_file, plan_review),
         );
@@ -1819,6 +1978,116 @@ impl Agent {
             ToolExec::Finished(ToolResult::failure(format!("error: {output}")))
         }
     }
+
+    /// When the active model has `image_in = false`, save any inline base64
+    /// image attachments to disk under `<session_dir>/attachments` and return a
+    /// text prompt noting their local paths so a vision MCP (e.g. `visual-mcp`)
+    /// can inspect them instead of triggering an HTTP 400 from a text-only API.
+    fn degrade_images_for_non_vision(&self, input: &str, images: &[String]) -> String {
+        let dir = self
+            .session
+            .as_ref()
+            .map(|session| session.directory().join("attachments"))
+            .unwrap_or_else(|| std::env::temp_dir().join("lmcode-attachments"));
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let mut refs: Vec<String> = Vec::with_capacity(images.len());
+        for (index, item) in images.iter().enumerate() {
+            if let Some(rest) = item.strip_prefix("data:")
+                && let Some((meta, b64)) = rest.split_once(";base64,")
+                && let Some(bytes) = decode_base64(b64)
+            {
+                let ext = match meta.trim().to_ascii_lowercase().as_str() {
+                    "image/png" => "png",
+                    "image/jpeg" | "image/jpg" => "jpg",
+                    "image/gif" => "gif",
+                    "image/webp" => "webp",
+                    "image/bmp" => "bmp",
+                    _ => "bin",
+                };
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    let target = dir.join(format!("image-{ts}-{}.{}", index + 1, ext));
+                    if std::fs::write(&target, &bytes).is_ok() {
+                        refs.push(target.display().to_string());
+                        continue;
+                    }
+                }
+            }
+            refs.push(item.clone());
+        }
+        let mut note = String::from(
+            "<system>The current model does not support direct image input (image_in = false). \
+             The user attached image(s) saved at:\n",
+        );
+        for reference in &refs {
+            note.push_str("- ");
+            note.push_str(reference);
+            note.push('\n');
+        }
+        note.push_str(
+            "Use an available vision MCP tool (such as visual-mcp) to inspect these image files, \
+             or inform the user to switch to a vision-capable model.</system>",
+        );
+        if input.trim().is_empty() {
+            note
+        } else {
+            format!("{input}\n\n{note}")
+        }
+    }
+}
+
+async fn next_stream_part<S>(
+    parts_stream: &mut S,
+    timeout_ms: Option<u64>,
+    label: &'static str,
+) -> Option<Result<StreamedMessagePart, LlmError>>
+where
+    S: futures_util::Stream<Item = Result<StreamedMessagePart, LlmError>> + Unpin,
+{
+    match timeout_ms.filter(|ms| *ms > 0) {
+        Some(ms) => {
+            match tokio::time::timeout(std::time::Duration::from_millis(ms), parts_stream.next())
+                .await
+            {
+                Ok(item) => item,
+                Err(_) => Some(Err(LlmError::Timeout(format!(
+                    "{label} timed out after {ms}ms"
+                )))),
+            }
+        }
+        None => parts_stream.next().await,
+    }
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            break;
+        }
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
 }
 
 fn project_dir_key(path: &std::path::Path) -> String {
@@ -2007,6 +2276,7 @@ mod tests {
         approve_result: bool,
         approvals_requested: usize,
         notices: Vec<String>,
+        retries: Vec<(u32, u32, String)>,
     }
 
     #[async_trait]
@@ -2017,10 +2287,20 @@ mod tests {
         async fn think_delta(&mut self, text: &str) {
             self.think.push_str(text);
         }
-        async fn tool_start(&mut self, name: &str, _arguments: &str) {
+        async fn tool_start(&mut self, _id: &str, name: &str, _arguments: &str) {
             self.tool_starts.push(name.to_string());
         }
-        async fn tool_end(&mut self, _name: &str, _ok: bool, _result: &str) {}
+        async fn tool_end(&mut self, _id: &str, _name: &str, _ok: bool, _result: &str) {}
+        async fn step_retrying(
+            &mut self,
+            next_attempt: u32,
+            max_attempts: u32,
+            _delay_ms: u64,
+            reason: &str,
+        ) {
+            self.retries
+                .push((next_attempt, max_attempts, reason.to_string()));
+        }
         async fn approve(&mut self, _name: &str, _arguments: &str) -> bool {
             self.approvals_requested += 1;
             self.approve_result
@@ -2727,8 +3007,8 @@ mod tests {
     impl TurnUi for QuestionUi {
         async fn text_delta(&mut self, _text: &str) {}
         async fn think_delta(&mut self, _text: &str) {}
-        async fn tool_start(&mut self, _name: &str, _arguments: &str) {}
-        async fn tool_end(&mut self, _name: &str, _ok: bool, _result: &str) {}
+        async fn tool_start(&mut self, _id: &str, _name: &str, _arguments: &str) {}
+        async fn tool_end(&mut self, _id: &str, _name: &str, _ok: bool, _result: &str) {}
         async fn approve(&mut self, _name: &str, _arguments: &str) -> bool {
             self.approvals += 1;
             false
@@ -3589,5 +3869,111 @@ mod tests {
                 .iter()
                 .any(|m| m.text().contains("偏好中文"))
         );
+    }
+
+    #[tokio::test]
+    async fn non_vision_model_degrades_inline_images_to_saved_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = crate::session::SessionStore::with_root(dir.path().join("sessions"));
+        let session = sessions.create(dir.path(), "mock").unwrap();
+        let session_dir = session.directory().to_path_buf();
+
+        let provider = Arc::new(MockProvider {
+            turns: Mutex::new(VecDeque::from(vec![vec![text_part("noted")]])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            Vec::new(),
+            "system",
+            dir.path().to_path_buf(),
+        );
+        agent.attach_session(session);
+        agent.set_image_in(false);
+
+        let data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=".to_string();
+        let mut ui = MockUi::default();
+        agent
+            .run_turn_with_images("look at this", &[data_url], &mut ui)
+            .await
+            .unwrap();
+
+        let seen = provider.seen.lock().unwrap();
+        let user_msg = seen[0].iter().find(|m| m.role == Role::User).unwrap();
+        assert!(
+            !user_msg
+                .content
+                .iter()
+                .any(|p| matches!(p, ContentPart::ImageUrl { .. })),
+            "non-vision model must not receive inline image_url parts"
+        );
+        assert!(user_msg.text().contains("<system>"), "{}", user_msg.text());
+        assert!(
+            session_dir.join("attachments").exists(),
+            "degraded image should be persisted under session attachments dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_token_timeout_retries_and_notifies_step_retrying() {
+        struct SlowThenFastProvider {
+            calls: Arc<std::sync::atomic::AtomicU32>,
+        }
+
+        #[async_trait]
+        impl ChatProvider for SlowThenFastProvider {
+            fn name(&self) -> &str {
+                "slow-then-fast"
+            }
+            fn model_name(&self) -> &str {
+                "slow-model"
+            }
+            async fn generate(
+                &self,
+                _system_prompt: &str,
+                _tools: &[ToolDefinition],
+                _history: &[Message],
+                _options: GenerateOptions,
+            ) -> Result<StreamedMessage, LlmError> {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let stream: BoxStream<Result<StreamedMessagePart, LlmError>> = if n == 0 {
+                    Box::pin(futures_util::stream::once(async {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        Ok(text_part("too late"))
+                    }))
+                } else {
+                    Box::pin(futures_util::stream::iter(vec![Ok(text_part("fast"))]))
+                };
+                Ok(StreamedMessage::new(
+                    stream,
+                    Arc::new(Mutex::new(StreamSummary {
+                        finish_reason: Some(FinishReason::Completed),
+                        ..StreamSummary::default()
+                    })),
+                ))
+            }
+        }
+
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut agent = Agent::new(
+            Arc::new(SlowThenFastProvider {
+                calls: Arc::clone(&calls),
+            }),
+            Vec::new(),
+            "system",
+            PathBuf::from("."),
+        );
+        agent.set_stream_timeouts(Some(40), None);
+        agent.set_max_retries(2);
+
+        let mut ui = MockUi::default();
+        let outcome = agent.run_turn("ping", &mut ui).await.unwrap();
+
+        assert!(!outcome.interrupted);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(ui.text, "fast");
+        assert_eq!(ui.retries.len(), 1);
+        assert_eq!(ui.retries[0].0, 2);
+        assert_eq!(ui.retries[0].1, 2);
     }
 }

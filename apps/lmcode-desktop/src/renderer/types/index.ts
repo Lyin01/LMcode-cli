@@ -61,8 +61,12 @@ export interface UserAttachment {
   readonly sizeBytes?: number
   readonly truncated?: boolean
   readonly previewUrl?: string
-  /** Set when the text was extracted from an Excel/Word/PDF document. */
+  /** Set when content or rasterized pages came from an Excel/Word/PDF document. */
   readonly sourceFormat?: DocumentSourceFormat
+  /** Total page count when a scanned PDF was rasterized into page images. */
+  readonly pageCount?: number
+  /** Rendered page count when a scanned PDF was capped by page/size budget. */
+  readonly renderedPageCount?: number
 }
 
 export interface ToolCallInfo {

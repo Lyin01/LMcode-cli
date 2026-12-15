@@ -1,8 +1,16 @@
 import { execFile } from 'node:child_process';
 
+const MAX_BROWSER_URL_LENGTH = 2048;
+
 function sanitizeBrowserUrl(raw: string): string | undefined {
   const trimmed = raw.trim();
-  if (trimmed.length === 0 || /[\s\p{Cc}]/u.test(trimmed)) return undefined;
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_BROWSER_URL_LENGTH ||
+    /[\s\p{Cc}]/u.test(trimmed)
+  ) {
+    return undefined;
+  }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -10,6 +18,7 @@ function sanitizeBrowserUrl(raw: string): string | undefined {
     return undefined;
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+  if (parsed.username !== '' || parsed.password !== '') return undefined;
   return parsed.href;
 }
 

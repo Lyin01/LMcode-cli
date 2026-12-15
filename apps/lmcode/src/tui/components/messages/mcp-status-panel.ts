@@ -1,7 +1,9 @@
-import type { McpServerInfo } from '@lmcode-cli/lmcode-sdk';
+import { visibleWidth } from '@earendil-works/pi-tui';
+import type { McpServerInfo, McpToolPolicy } from '@lmcode-cli/lmcode-sdk';
 import chalk from 'chalk';
 
 import type { ColorPalette } from '#/tui/theme/colors';
+import { sanitizeTerminalLine } from '#/tui/utils/render-text';
 
 export interface McpStatusReportOptions {
   readonly colors: ColorPalette;
@@ -82,6 +84,24 @@ function buildSummary(servers: readonly McpServerInfo[]): string {
   return parts.join(' · ');
 }
 
+function formatToolPolicy(policy: McpToolPolicy | undefined): string {
+  switch (policy?.default) {
+    case 'allow':
+      return '放行';
+    case 'ask':
+      return '询问';
+    case 'blocked':
+      return '阻止';
+    default:
+      return '跟随全局';
+  }
+}
+
+function padVisible(text: string, targetWidth: number): string {
+  const pad = targetWidth - visibleWidth(text);
+  return pad > 0 ? `${text}${' '.repeat(pad)}` : text;
+}
+
 export function buildMcpStatusReportLines(options: McpStatusReportOptions): string[] {
   const servers = sortedServers(options.servers);
   const colors = options.colors;
@@ -97,31 +117,35 @@ export function buildMcpStatusReportLines(options: McpStatusReportOptions): stri
     return lines;
   }
 
-  const nameWidth = Math.max('名称'.length, ...servers.map((server) => server.name.length));
-  const statusWidth = Math.max(
-    '状态'.length,
-    ...servers.map((server) => STATUS_LABEL[server.status].length),
-  );
+  const rows = servers.map((server) => ({
+    server,
+    name: sanitizeTerminalLine(server.name),
+    status: STATUS_LABEL[server.status],
+    transport: sanitizeTerminalLine(server.transport),
+    policy: formatToolPolicy(server.toolPolicy),
+  }));
+
+  const nameWidth = Math.max(visibleWidth('名称'), ...rows.map((r) => visibleWidth(r.name)));
+  const statusWidth = Math.max(visibleWidth('状态'), ...rows.map((r) => visibleWidth(r.status)));
   const transportWidth = Math.max(
-    '传输方式'.length,
-    ...servers.map((server) => server.transport.length),
+    visibleWidth('传输方式'),
+    ...rows.map((r) => visibleWidth(r.transport)),
   );
+  const policyWidth = Math.max(visibleWidth('策略'), ...rows.map((r) => visibleWidth(r.policy)));
 
   lines.push(
-    `  ${muted('名称'.padEnd(nameWidth))}  ${muted('状态'.padEnd(statusWidth))}  ${muted(
-      '传输方式'.padEnd(transportWidth),
-    )}  ${muted('工具')}`,
+    `  ${muted(padVisible('名称', nameWidth))}  ${muted(padVisible('状态', statusWidth))}  ${muted(
+      padVisible('传输方式', transportWidth),
+    )}  ${muted(padVisible('策略', policyWidth))}  ${muted('工具')}`,
   );
 
-  for (const server of servers) {
-    const status = statusPainter(
-      server.status,
-      colors,
-    )(STATUS_LABEL[server.status].padEnd(statusWidth));
+  for (const row of rows) {
+    const { server } = row;
+    const status = statusPainter(server.status, colors)(padVisible(row.status, statusWidth));
     lines.push(
-      `  ${value(server.name.padEnd(nameWidth))}  ${status}  ${muted(
-        server.transport.padEnd(transportWidth),
-      )}  ${value(formatToolCount(server))}`,
+      `  ${value(padVisible(row.name, nameWidth))}  ${status}  ${muted(
+        padVisible(row.transport, transportWidth),
+      )}  ${muted(padVisible(row.policy, policyWidth))}  ${value(formatToolCount(server))}`,
     );
 
     if (
@@ -129,7 +153,7 @@ export function buildMcpStatusReportLines(options: McpStatusReportOptions): stri
       server.error !== undefined &&
       server.error.trim().length > 0
     ) {
-      lines.push(`    ${muted('错误：')} ${error(server.error.trim())}`);
+      lines.push(`    ${muted('错误：')} ${error(sanitizeTerminalLine(server.error))}`);
     }
     if (server.status === 'needs-auth') {
       lines.push(`    ${muted('操作：')} ${value(`运行 /mcp 管理服务器。`)}`);

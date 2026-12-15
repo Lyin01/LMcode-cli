@@ -16,13 +16,20 @@ pub enum AgentEvent {
     TextDelta(String),
     ThinkDelta(String),
     ToolStart {
+        id: String,
         name: String,
         arguments: String,
     },
     ToolEnd {
+        id: String,
         name: String,
         ok: bool,
         result: String,
+    },
+    StepRetrying {
+        next_attempt: u32,
+        max_attempts: u32,
+        reason: String,
     },
     Notice(String),
     Error(String),
@@ -30,6 +37,10 @@ pub enum AgentEvent {
         name: String,
         arguments: String,
         respond: oneshot::Sender<bool>,
+    },
+    QuestionRequest {
+        questions: Vec<lmcode_core::tools::ask_user::UserQuestion>,
+        respond: oneshot::Sender<lmcode_core::tools::ask_user::AskUserAnswer>,
     },
     /// A turn started (including background cron-triggered turns).
     TurnStarted,
@@ -42,7 +53,22 @@ pub enum AgentEvent {
         model: String,
         session: String,
     },
-    /// MCP server states changed (toggle or reconnect).
+    /// Session or history was replaced (session resume, `/revoke`, `/compact`).
+    SessionReplaced {
+        model: String,
+        session: String,
+        entries: Vec<crate::app::TranscriptEntry>,
+        permission: lmcode_core::config::PermissionMode,
+        plan_active: bool,
+        context_tokens: u64,
+    },
+    /// Live status bar posture update.
+    StatusUpdated {
+        permission: lmcode_core::config::PermissionMode,
+        plan_active: bool,
+        context_tokens: u64,
+    },
+    /// MCP server states changed (toggle, policy update, or reconnect).
     McpUpdated {
         servers: Vec<crate::app::McpServerInfo>,
     },
@@ -59,8 +85,22 @@ pub enum AgentCommand {
     SwitchModel(String),
     /// Resume another session by id.
     SwitchSession(String),
+    /// Toggle or inspect plan mode (`""`, `"on"`, `"off"`, `"clear"`, `"status"`).
+    Plan(String),
+    /// Compact earlier conversation turns with optional instruction.
+    Compact(String),
+    /// Undo the last `N` user turns and rebuild the transcript.
+    Revoke(usize),
+    /// Update permission mode (`manual`, `auto`, `yolo`).
+    SetPermission(lmcode_core::config::PermissionMode),
+    /// Rename the current session.
+    Rename(String),
+    /// List discovered skills.
+    ListSkills,
     /// Enable/disable an MCP server from the `/mcp` panel.
     McpToggle(String),
+    /// Cycle an MCP server's default `toolPolicy` (`inherit → allow → ask → blocked`).
+    McpCyclePolicy(String),
     /// Report the session usage snapshot.
     Usage,
     /// Remove a server definition from its config file.
@@ -92,18 +132,34 @@ impl TurnUi for TuiBridge {
         let _ = self.tx.send(AgentEvent::ThinkDelta(text.to_string()));
     }
 
-    async fn tool_start(&mut self, name: &str, arguments: &str) {
+    async fn tool_start(&mut self, id: &str, name: &str, arguments: &str) {
         let _ = self.tx.send(AgentEvent::ToolStart {
+            id: id.to_string(),
             name: name.to_string(),
             arguments: arguments.to_string(),
         });
     }
 
-    async fn tool_end(&mut self, name: &str, ok: bool, result: &str) {
+    async fn tool_end(&mut self, id: &str, name: &str, ok: bool, result: &str) {
         let _ = self.tx.send(AgentEvent::ToolEnd {
+            id: id.to_string(),
             name: name.to_string(),
             ok,
             result: result.to_string(),
+        });
+    }
+
+    async fn step_retrying(
+        &mut self,
+        next_attempt: u32,
+        max_attempts: u32,
+        _delay_ms: u64,
+        reason: &str,
+    ) {
+        let _ = self.tx.send(AgentEvent::StepRetrying {
+            next_attempt,
+            max_attempts,
+            reason: reason.to_string(),
         });
     }
 
@@ -121,23 +177,54 @@ impl TurnUi for TuiBridge {
         response.await.unwrap_or(false)
     }
 
+    async fn ask_user(
+        &mut self,
+        questions: &[lmcode_core::tools::ask_user::UserQuestion],
+    ) -> lmcode_core::tools::ask_user::AskUserAnswer {
+        let (respond, response) = oneshot::channel();
+        let sent = self.tx.send(AgentEvent::QuestionRequest {
+            questions: questions.to_vec(),
+            respond,
+        });
+        if sent.is_err() {
+            return lmcode_core::tools::ask_user::AskUserAnswer::Unsupported;
+        }
+        response
+            .await
+            .unwrap_or(lmcode_core::tools::ask_user::AskUserAnswer::Payload(
+                serde_json::Value::Null,
+            ))
+    }
+
     async fn notice(&mut self, message: &str) {
         let _ = self.tx.send(AgentEvent::Notice(message.to_string()));
     }
 }
 
+/// Spawn the agent worker task (default config path).
+pub fn spawn_agent_worker(
+    agent: Agent,
+    commands: mpsc::UnboundedReceiver<AgentCommand>,
+    events: mpsc::UnboundedSender<AgentEvent>,
+    display_name: String,
+    mcp: lmcode_core::mcp_manager::McpManager,
+) -> tokio::task::JoinHandle<()> {
+    spawn_agent_worker_with_config(agent, commands, events, display_name, mcp, None)
+}
+
 /// Spawn the agent worker task and return its join handle so the TUI can await
 /// clean shutdown (including exit memory extraction).
-pub fn spawn_agent_worker(
+pub fn spawn_agent_worker_with_config(
     mut agent: Agent,
     mut commands: mpsc::UnboundedReceiver<AgentCommand>,
     events: mpsc::UnboundedSender<AgentEvent>,
     display_name: String,
     mut mcp: lmcode_core::mcp_manager::McpManager,
+    config_path: Option<std::path::PathBuf>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut bridge = TuiBridge::new(events.clone());
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let cwd = agent.cwd().to_path_buf();
         let session_store = lmcode_core::session::SessionStore::new();
         let mut current_model = display_name;
         while let Some(command) = commands.recv().await {
@@ -156,45 +243,260 @@ pub fn spawn_agent_worker(
                         interrupted,
                         hit_step_limit,
                     });
+                    emit_status(&events, &agent).await;
                 }
                 AgentCommand::Clear => {
                     agent.clear_history();
                     let _ = events.send(AgentEvent::Notice("history cleared".to_string()));
+                    emit_status(&events, &agent).await;
                 }
-                AgentCommand::SwitchModel(alias) => match switch_model(&alias) {
-                    Ok(switch) => {
-                        agent.set_provider(switch.provider);
-                        agent.set_compaction_limits(
-                            switch.max_context_size.unwrap_or(0),
-                            switch.max_output_size.unwrap_or(8192),
-                        );
-                        current_model = switch.display_name.clone();
-                        let _ = events.send(AgentEvent::Notice(format!(
-                            "model switched to {}",
-                            switch.display_name
-                        )));
-                        let _ = events.send(AgentEvent::SessionReady {
-                            model: switch.display_name,
-                            session: agent.session_id().unwrap_or_default().to_string(),
-                        });
+                AgentCommand::SwitchModel(alias) => {
+                    match switch_model(&alias, config_path.as_deref()) {
+                        Ok(switch) => {
+                            agent.set_provider(switch.provider);
+                            agent.set_image_in(switch.image_in);
+                            agent.set_compaction_limits(
+                                switch.max_context_size.unwrap_or(0),
+                                switch.max_output_size.unwrap_or(8192),
+                            );
+                            let _ = agent.persist_model(&alias);
+                            current_model = switch.display_name.clone();
+                            let _ = events.send(AgentEvent::Notice(format!(
+                                "model switched to {}",
+                                switch.display_name
+                            )));
+                            let _ = events.send(AgentEvent::SessionReady {
+                                model: switch.display_name,
+                                session: agent.session_id().unwrap_or_default().to_string(),
+                            });
+                            emit_status(&events, &agent).await;
+                        }
+                        Err(error) => {
+                            let _ = events.send(AgentEvent::Error(error.to_string()));
+                        }
                     }
-                    Err(error) => {
-                        let _ = events.send(AgentEvent::Error(error.to_string()));
-                    }
-                },
+                }
                 AgentCommand::SwitchSession(id) => match session_store.load(&cwd, &id) {
                     Ok(session) => {
                         agent.attach_session(session);
-                        let _ = events.send(AgentEvent::Notice(format!("resumed session {id}")));
-                        let _ = events.send(AgentEvent::SessionReady {
+                        let entries = crate::app::replay_messages(agent.history());
+                        let plan_active = agent.plan_handle().lock().await.is_active();
+                        let _ = events.send(AgentEvent::SessionReplaced {
                             model: current_model.clone(),
-                            session: id,
+                            session: id.clone(),
+                            entries,
+                            permission: agent.permission_mode(),
+                            plan_active,
+                            context_tokens: agent.current_context_tokens(),
                         });
+                        let _ = events.send(AgentEvent::Notice(format!("resumed session {id}")));
                     }
                     Err(error) => {
                         let _ = events.send(AgentEvent::Error(error.to_string()));
                     }
                 },
+                AgentCommand::Plan(args) => {
+                    let arg = args.trim().to_ascii_lowercase();
+                    let home = lmcode_core::config::lmcode_home();
+                    let plan_handle = agent.plan_handle();
+                    let mut plan = plan_handle.lock().await;
+                    let msg = match arg.as_str() {
+                        "" => {
+                            if plan.is_active() {
+                                plan.exit();
+                                let _ = agent.persist_plan_mode(false);
+                                Ok("plan mode disabled".to_string())
+                            } else {
+                                plan.enter(&home, false)
+                                    .map(|path| {
+                                        let _ = agent.persist_plan_mode(true);
+                                        format!("plan mode active — {}", path.display())
+                                    })
+                                    .map_err(|e| e.to_string())
+                            }
+                        }
+                        "on" => plan
+                            .enter(&home, false)
+                            .map(|path| {
+                                let _ = agent.persist_plan_mode(true);
+                                format!("plan mode active — {}", path.display())
+                            })
+                            .map_err(|e| e.to_string()),
+                        "off" => {
+                            plan.exit();
+                            let _ = agent.persist_plan_mode(false);
+                            Ok("plan mode disabled".to_string())
+                        }
+                        "clear" => {
+                            if let Some(path) = plan.plan_path().map(std::path::Path::to_path_buf) {
+                                let _ = std::fs::remove_file(path);
+                            }
+                            plan.exit();
+                            let _ = agent.persist_plan_mode(false);
+                            Ok("plan cleared and plan mode disabled".to_string())
+                        }
+                        "status" => {
+                            if plan.is_active() {
+                                Ok(format!(
+                                    "plan mode: active ({})",
+                                    plan.plan_path()
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_default()
+                                ))
+                            } else {
+                                Ok("plan mode: inactive".to_string())
+                            }
+                        }
+                        other => Err(format!(
+                            "unknown /plan argument `{other}` (use on | off | clear | status)"
+                        )),
+                    };
+                    drop(plan);
+                    match msg {
+                        Ok(text) => {
+                            let _ = events.send(AgentEvent::Notice(text));
+                        }
+                        Err(err) => {
+                            let _ = events.send(AgentEvent::Error(err));
+                        }
+                    }
+                    emit_status(&events, &agent).await;
+                }
+                AgentCommand::Compact(instruction) => {
+                    let instr = instruction.trim();
+                    let opt = (!instr.is_empty()).then_some(instr);
+                    match agent.compact_now(opt).await {
+                        Ok(outcome) => {
+                            let entries = crate::app::replay_messages(agent.history());
+                            let plan_active = agent.plan_handle().lock().await.is_active();
+                            let _ = events.send(AgentEvent::SessionReplaced {
+                                model: current_model.clone(),
+                                session: agent.session_id().unwrap_or_default().to_string(),
+                                entries,
+                                permission: agent.permission_mode(),
+                                plan_active,
+                                context_tokens: agent.current_context_tokens(),
+                            });
+                            let _ = events.send(AgentEvent::Notice(format!(
+                                "compacted {} message(s): {} → {} estimated tokens",
+                                outcome.compacted_count,
+                                outcome.tokens_before,
+                                outcome.tokens_after
+                            )));
+                        }
+                        Err(error) => {
+                            let _ = events.send(AgentEvent::Error(error.to_string()));
+                        }
+                    }
+                }
+                AgentCommand::Revoke(count) => {
+                    let before = agent.history().len();
+                    agent.undo(count);
+                    let after = agent.history().len();
+                    let _ = agent.save_session();
+                    if before == after {
+                        let _ = events.send(AgentEvent::Notice("nothing to revoke".to_string()));
+                    } else {
+                        let entries = crate::app::replay_messages(agent.history());
+                        let plan_active = agent.plan_handle().lock().await.is_active();
+                        let _ = events.send(AgentEvent::SessionReplaced {
+                            model: current_model.clone(),
+                            session: agent.session_id().unwrap_or_default().to_string(),
+                            entries,
+                            permission: agent.permission_mode(),
+                            plan_active,
+                            context_tokens: agent.current_context_tokens(),
+                        });
+                        let _ = events
+                            .send(AgentEvent::Notice(format!("revoked last {count} turn(s)")));
+                    }
+                }
+                AgentCommand::SetPermission(mode) => {
+                    agent.set_permission_mode(mode);
+                    let mode_name = match mode {
+                        lmcode_core::config::PermissionMode::Manual => "manual",
+                        lmcode_core::config::PermissionMode::Auto => "auto",
+                        lmcode_core::config::PermissionMode::Yolo => "yolo",
+                    };
+                    let _ = agent.persist_permission(mode_name);
+                    let _ = events.send(AgentEvent::Notice(format!(
+                        "permission mode set to {mode_name}"
+                    )));
+                    emit_status(&events, &agent).await;
+                }
+                AgentCommand::Rename(title) => match agent.rename_session(&title) {
+                    Ok(()) => {
+                        let _ = events.send(AgentEvent::Notice(format!(
+                            "session renamed to \"{}\"",
+                            title.trim()
+                        )));
+                    }
+                    Err(error) => {
+                        let _ = events.send(AgentEvent::Error(error.to_string()));
+                    }
+                },
+                AgentCommand::ListSkills => {
+                    let skills = lmcode_core::skill::discover_skills(&cwd);
+                    if skills.is_empty() {
+                        let _ = events.send(AgentEvent::Notice("no skills discovered".to_string()));
+                    } else {
+                        let summary = skills
+                            .iter()
+                            .map(|s| format!("  /{} — {}", s.name, s.description))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let _ = events.send(AgentEvent::Notice(format!(
+                            "available skills ({}):\n{summary}",
+                            skills.len()
+                        )));
+                    }
+                }
+                AgentCommand::McpCyclePolicy(name) => {
+                    use lmcode_core::mcp_manager::{McpToolPolicy, McpToolPolicyMode};
+                    let current = mcp
+                        .statuses()
+                        .into_iter()
+                        .find(|s| s.name == name)
+                        .and_then(|s| s.tool_policy);
+                    let next_default = match current.as_ref().and_then(|p| p.default) {
+                        None => Some(McpToolPolicyMode::Allow),
+                        Some(McpToolPolicyMode::Allow) => Some(McpToolPolicyMode::Ask),
+                        Some(McpToolPolicyMode::Ask) => Some(McpToolPolicyMode::Blocked),
+                        Some(McpToolPolicyMode::Blocked) => None,
+                    };
+                    let tools = current.map(|p| p.tools).unwrap_or_default();
+                    let next_policy = if next_default.is_none() && tools.is_empty() {
+                        None
+                    } else {
+                        Some(McpToolPolicy {
+                            default: next_default,
+                            tools,
+                        })
+                    };
+                    let label = match next_default {
+                        Some(McpToolPolicyMode::Allow) => "allow",
+                        Some(McpToolPolicyMode::Ask) => "ask",
+                        Some(McpToolPolicyMode::Blocked) => "blocked",
+                        None => "inherit",
+                    };
+                    match mcp.set_tool_policy(&name, next_policy) {
+                        Ok(Some(path)) => {
+                            let _ = events.send(AgentEvent::Notice(format!(
+                                "{name} toolPolicy → {label} (saved to {})",
+                                path.display()
+                            )));
+                        }
+                        Ok(None) => {
+                            let _ = events.send(AgentEvent::Notice(format!(
+                                "{name} toolPolicy → {label} (runtime only)"
+                            )));
+                        }
+                        Err(error) => {
+                            let _ = events.send(AgentEvent::Error(error.to_string()));
+                        }
+                    }
+                    emit_mcp_status(&events, &mcp);
+                }
                 AgentCommand::McpToggle(name) => {
                     let prefix = format!("mcp__{name}__");
                     let connected = agent
@@ -329,12 +631,22 @@ pub fn spawn_agent_worker(
                             interrupted,
                             hit_step_limit,
                         });
+                        emit_status(&events, &agent).await;
                     }
                 }
             }
         }
         agent.extract_memories_on_exit().await;
     })
+}
+
+async fn emit_status(events: &mpsc::UnboundedSender<AgentEvent>, agent: &Agent) {
+    let plan_active = agent.plan_handle().lock().await.is_active();
+    let _ = events.send(AgentEvent::StatusUpdated {
+        permission: agent.permission_mode(),
+        plan_active,
+        context_tokens: agent.current_context_tokens(),
+    });
 }
 
 /// Broadcast the current MCP server snapshot to the UI.
@@ -356,17 +668,19 @@ struct ModelSwitch {
     display_name: String,
     max_context_size: Option<u64>,
     max_output_size: Option<u64>,
+    image_in: bool,
 }
 
 /// Resolve and build a provider for `alias` from config.toml.
-fn switch_model(alias: &str) -> anyhow::Result<ModelSwitch> {
-    let config = lmcode_core::config::load_config(None)?;
+fn switch_model(alias: &str, config_path: Option<&std::path::Path>) -> anyhow::Result<ModelSwitch> {
+    let config = lmcode_core::config::load_config(config_path)?;
     let resolved = lmcode_core::config::resolve_model(&config, Some(alias))?;
     Ok(ModelSwitch {
         provider: lmcode_llm::providers::create_provider(resolved.clone().into_provider_config())?,
         display_name: resolved.display_name.clone(),
         max_context_size: resolved.max_context_size,
         max_output_size: resolved.max_output_size,
+        image_in: resolved.image_in,
     })
 }
 
@@ -385,8 +699,8 @@ mod tests {
         let (mut bridge, mut rx) = bridge();
         bridge.text_delta("hello").await;
         bridge.think_delta("hmm").await;
-        bridge.tool_start("Read", "{\"path\":\"a\"}").await;
-        bridge.tool_end("Read", true, "ok").await;
+        bridge.tool_start("tc1", "Read", "{\"path\":\"a\"}").await;
+        bridge.tool_end("tc1", "Read", true, "ok").await;
         bridge.notice("note").await;
 
         let mut events = Vec::new();
@@ -397,14 +711,25 @@ mod tests {
         assert!(matches!(&events[0], AgentEvent::TextDelta(t) if t == "hello"));
         assert!(matches!(&events[1], AgentEvent::ThinkDelta(t) if t == "hmm"));
         match &events[2] {
-            AgentEvent::ToolStart { name, arguments } => {
+            AgentEvent::ToolStart {
+                id,
+                name,
+                arguments,
+            } => {
+                assert_eq!(id, "tc1");
                 assert_eq!(name, "Read");
                 assert!(arguments.contains("path"));
             }
             other => panic!("expected ToolStart, got {other:?}"),
         }
         match &events[3] {
-            AgentEvent::ToolEnd { name, ok, result } => {
+            AgentEvent::ToolEnd {
+                id,
+                name,
+                ok,
+                result,
+            } => {
+                assert_eq!(id, "tc1");
                 assert_eq!(name, "Read");
                 assert!(*ok);
                 assert_eq!(result, "ok");
@@ -448,5 +773,47 @@ mod tests {
         let (mut bridge, rx) = bridge();
         drop(rx);
         assert!(!bridge.approve("Bash", "{}").await);
+    }
+
+    #[tokio::test]
+    async fn ask_user_round_trips_through_question_request() {
+        use lmcode_core::tools::ask_user::{AskUserAnswer, UserQuestion, UserQuestionOption};
+
+        let (mut bridge, mut rx) = bridge();
+        let questions = vec![UserQuestion {
+            question: "Pick a target?".to_string(),
+            header: "Target".to_string(),
+            options: vec![
+                UserQuestionOption {
+                    label: "Rust".to_string(),
+                    description: "Fast".to_string(),
+                },
+                UserQuestionOption {
+                    label: "TS".to_string(),
+                    description: "Familiar".to_string(),
+                },
+            ],
+            multi_select: false,
+        }];
+
+        let responder = tokio::spawn(async move {
+            match rx.recv().await {
+                Some(AgentEvent::QuestionRequest { questions, respond }) => {
+                    assert_eq!(questions.len(), 1);
+                    assert_eq!(questions[0].header, "Target");
+                    let _ = respond.send(AskUserAnswer::Payload(serde_json::json!({
+                        "answers": { "Target": "Rust" }
+                    })));
+                }
+                other => panic!("expected QuestionRequest, got {other:?}"),
+            }
+        });
+
+        let answer = bridge.ask_user(&questions).await;
+        assert_eq!(
+            answer,
+            AskUserAnswer::Payload(serde_json::json!({ "answers": { "Target": "Rust" } }))
+        );
+        responder.await.unwrap();
     }
 }

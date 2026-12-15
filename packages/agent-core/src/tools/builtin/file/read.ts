@@ -9,6 +9,13 @@ import {
   resolveRealPathAccessPath,
   revalidateRealPathAccessPath,
 } from '../../policies/path-access';
+import {
+  DEFAULT_DOCUMENT_TEXT_BUDGET_BYTES,
+  DOCUMENT_ATTACHMENT_LIMIT_BYTES,
+  detectDocumentFormat,
+  extractDocumentTextFromBuffer,
+  type DocumentSourceFormat,
+} from '../../support/document';
 import { MEDIA_SNIFF_BYTES, detectFileType } from '../../support/file-type';
 import { toInputJsonSchema } from '../../support/input-schema';
 import { literalRulePattern, matchesPathRuleSubject } from '../../support/rule-match';
@@ -245,6 +252,26 @@ export class ReadTool implements BuiltinTool<ReadInput> {
         };
       }
       if (fileType.kind === 'unknown') {
+        const doc = detectDocumentFormat(safePath, header);
+        if (doc !== null) {
+          if (doc.kind === 'legacy') {
+            return {
+              isError: true,
+              output: `"${args.path}" uses a legacy binary Office format (.doc/.xls/.ppt). Convert it to .docx or .xlsx first.`,
+            };
+          }
+          if (doc.kind === 'document') {
+            return await this.readDocument(
+              safePath,
+              args.path,
+              stat.stSize,
+              doc.format,
+              args.line_offset ?? 1,
+              Math.min(args.n_lines ?? MAX_LINES, MAX_LINES),
+              args.n_lines ?? MAX_LINES,
+            );
+          }
+        }
         return {
           isError: true,
           output: notReadableFileOutput(args.path),
@@ -280,6 +307,70 @@ export class ReadTool implements BuiltinTool<ReadInput> {
         output: error instanceof Error ? error.message : String(error),
       };
     }
+  }
+
+  private async readDocument(
+    safePath: string,
+    displayPath: string,
+    sizeBytes: number,
+    format: DocumentSourceFormat,
+    lineOffset: number,
+    effectiveLimit: number,
+    requestedLines: number,
+  ): Promise<ExecutableToolResult> {
+    if (sizeBytes > DOCUMENT_ATTACHMENT_LIMIT_BYTES) {
+      return {
+        isError: true,
+        output: `"${displayPath}" exceeds the ${String(DOCUMENT_ATTACHMENT_LIMIT_BYTES / 1024 / 1024)} MB document read limit.`,
+      };
+    }
+    const rawBytes = await this.jian.readBytes(safePath);
+    const extracted = await extractDocumentTextFromBuffer(
+      Buffer.from(rawBytes),
+      format,
+      DEFAULT_DOCUMENT_TEXT_BUDGET_BYTES,
+    );
+    const lines = extracted.content.split('\n');
+    const totalLines = lines.length;
+    const startIdx =
+      lineOffset < 0 ? Math.max(0, totalLines + lineOffset) : Math.max(0, lineOffset - 1);
+    const selected = lines.slice(startIdx, startIdx + effectiveLimit);
+    const renderedLines: string[] = [];
+    const truncatedLineNumbers: number[] = [];
+    let bytes = 0;
+    let maxBytesReached = false;
+    for (let i = 0; i < selected.length; i += 1) {
+      const entry: ReadLineEntry = {
+        lineNo: startIdx + i + 1,
+        rawContent: selected[i] ?? '',
+      };
+      const rendered = renderLine(entry, 'lf');
+      const lineBytes = renderedLineBytes(rendered.line, renderedLines.length === 0);
+      if (renderedLines.length > 0 && bytes + lineBytes > MAX_BYTES) {
+        maxBytesReached = true;
+        break;
+      }
+      if (rendered.wasTruncated) truncatedLineNumbers.push(entry.lineNo);
+      renderedLines.push(rendered.line);
+      bytes += lineBytes;
+      if (bytes >= MAX_BYTES) {
+        maxBytesReached = true;
+        break;
+      }
+    }
+    const maxLinesReached =
+      extracted.truncated || (effectiveLimit >= MAX_LINES && startIdx + selected.length < totalLines);
+    return this.finishReadResult({
+      renderedLines,
+      truncatedLineNumbers,
+      maxLinesReached,
+      maxBytesReached,
+      lineEndingStyle: 'lf',
+      startLine: renderedLines.length > 0 ? startIdx + 1 : 0,
+      totalLines,
+      requestedLines,
+      anchor: computeAnchor(extracted.content),
+    });
   }
 
   private async readForward(

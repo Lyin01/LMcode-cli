@@ -15,6 +15,8 @@
  * `--resume` wouldn't know how to materialize the files anyway.
  */
 
+import type { DocumentSourceFormat } from '@lmcode-cli/lmcode-sdk';
+
 export interface ImageAttachment {
   readonly id: number;
   readonly kind: 'image';
@@ -37,7 +39,21 @@ export interface VideoAttachment {
   readonly placeholder: string;
 }
 
-export type MediaAttachment = ImageAttachment | VideoAttachment;
+export interface DocumentAttachment {
+  readonly id: number;
+  readonly kind: 'document';
+  readonly sourceFormat: DocumentSourceFormat;
+  readonly filename: string;
+  readonly sourcePath: string;
+  readonly content: string;
+  readonly sizeBytes: number;
+  readonly truncated: boolean;
+  readonly label: string;
+  /** Rendered placeholder string, e.g. `[doc #1 report.pdf]`. */
+  readonly placeholder: string;
+}
+
+export type MediaAttachment = ImageAttachment | VideoAttachment | DocumentAttachment;
 
 export class ImageAttachmentStore {
   private nextId = 1;
@@ -79,6 +95,38 @@ export class ImageAttachmentStore {
     return attachment;
   }
 
+  addDocument(input: {
+    sourceFormat: DocumentSourceFormat;
+    sourcePath: string;
+    filename?: string;
+    content: string;
+    sizeBytes: number;
+    truncated: boolean;
+  }): DocumentAttachment {
+    const id = this.nextId;
+    this.nextId += 1;
+    const normalizedFilename = basenameLike(
+      input.filename !== undefined && input.filename !== '' ? input.filename : input.sourcePath,
+    );
+    const label = sanitizeVideoLabel(
+      normalizedFilename.length > 0 ? normalizedFilename : input.sourceFormat,
+    );
+    const attachment: DocumentAttachment = {
+      id,
+      kind: 'document',
+      sourceFormat: input.sourceFormat,
+      filename: normalizedFilename,
+      sourcePath: input.sourcePath,
+      content: input.content,
+      sizeBytes: input.sizeBytes,
+      truncated: input.truncated,
+      label,
+      placeholder: formatDocumentPlaceholder(id, label),
+    };
+    this.byId.set(id, attachment);
+    return attachment;
+  }
+
   get(id: number): MediaAttachment | undefined {
     return this.byId.get(id);
   }
@@ -99,6 +147,10 @@ export function formatPlaceholder(id: number, width: number, height: number): st
 
 export function formatVideoPlaceholder(id: number, label: string): string {
   return `[video #${String(id)} ${sanitizeVideoLabel(label)}]`;
+}
+
+export function formatDocumentPlaceholder(id: number, label: string): string {
+  return `[doc #${String(id)} ${sanitizeVideoLabel(label)}]`;
 }
 
 function sanitizeVideoLabel(raw: string): string {

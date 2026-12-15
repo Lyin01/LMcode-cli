@@ -39,10 +39,46 @@ interface PdfjsModule {
   getDocument(params: Record<string, unknown>): PdfLoadingTask
 }
 
-interface PdfjsRuntime {
+export interface PdfjsRuntime {
   readonly moduleEntry: string
+  readonly workerEntry: string
   readonly cmaps: string
   readonly standardFonts: string
+  readonly wasm: string
+}
+
+export interface RasterizedPdfPage {
+  readonly pageNumber: number
+  readonly dataUrl: string
+  readonly sizeBytes: number
+}
+
+export interface RasterizedPdfDocument {
+  readonly pageCount: number
+  readonly pages: readonly RasterizedPdfPage[]
+  readonly truncated: boolean
+}
+
+export interface PdfRasterizeOptions {
+  readonly maxPages: number
+  readonly maxDimension: number
+  readonly quality: number
+  readonly maxTotalBytes: number
+}
+
+export type PdfPageRasterizer = (
+  data: Buffer,
+  options: PdfRasterizeOptions,
+) => Promise<RasterizedPdfDocument>
+
+let defaultPdfPageRasterizer: PdfPageRasterizer | null = null
+
+export function setDefaultPdfPageRasterizer(rasterizer: PdfPageRasterizer | null): void {
+  defaultPdfPageRasterizer = rasterizer
+}
+
+export function getDefaultPdfPageRasterizer(): PdfPageRasterizer | null {
+  return defaultPdfPageRasterizer
 }
 
 const moduleDirectory = path.dirname(fileURLToPath(import.meta.url))
@@ -56,11 +92,14 @@ function findVendoredRuntime(): PdfjsRuntime | null {
   ]
   for (const directory of candidates) {
     const moduleEntry = path.join(directory, 'pdf.min.mjs')
-    if (!fs.existsSync(moduleEntry)) continue
+    const workerEntry = path.join(directory, 'pdf.worker.mjs')
+    if (!fs.existsSync(moduleEntry) || !fs.existsSync(workerEntry)) continue
     return {
       moduleEntry,
+      workerEntry,
       cmaps: path.join(directory, 'cmaps'),
       standardFonts: path.join(directory, 'standard_fonts'),
+      wasm: path.join(directory, 'wasm'),
     }
   }
   return null
@@ -71,22 +110,29 @@ function findInstalledRuntime(): PdfjsRuntime | null {
     const requireFromHere = createRequire(import.meta.url)
     const packageDirectory = path.dirname(requireFromHere.resolve('pdfjs-dist/package.json'))
     const moduleEntry = path.join(packageDirectory, 'legacy/build/pdf.min.mjs')
-    if (!fs.existsSync(moduleEntry)) return null
+    const workerEntry = path.join(packageDirectory, 'legacy/build/pdf.worker.min.mjs')
+    if (!fs.existsSync(moduleEntry) || !fs.existsSync(workerEntry)) return null
     return {
       moduleEntry,
+      workerEntry,
       cmaps: path.join(packageDirectory, 'cmaps'),
       standardFonts: path.join(packageDirectory, 'standard_fonts'),
+      wasm: path.join(packageDirectory, 'wasm'),
     }
   } catch {
     return null
   }
 }
 
+export function findPdfjsRuntime(): PdfjsRuntime | null {
+  return findVendoredRuntime() ?? findInstalledRuntime()
+}
+
 let cached: { readonly pdfjs: PdfjsModule; readonly runtime: PdfjsRuntime } | null = null
 
 async function loadPdfjs(): Promise<{ readonly pdfjs: PdfjsModule; readonly runtime: PdfjsRuntime }> {
   if (cached !== null) return cached
-  const runtime = findVendoredRuntime() ?? findInstalledRuntime()
+  const runtime = findPdfjsRuntime()
   if (runtime === null) throw new Error('PDF 解析组件不可用')
   const pdfjs = (await import(pathToFileURL(runtime.moduleEntry).href)) as PdfjsModule
   cached = { pdfjs, runtime }
@@ -119,6 +165,7 @@ export async function extractPdfText(
     cMapUrl: `${runtime.cmaps}/`,
     cMapPacked: true,
     standardFontDataUrl: `${runtime.standardFonts}/`,
+    ...(fs.existsSync(runtime.wasm) ? { wasmUrl: `${runtime.wasm}/` } : {}),
     verbosity: 0,
   })
 

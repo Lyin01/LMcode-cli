@@ -18,12 +18,13 @@
 import type { PromptPart } from '@lmcode-cli/lmcode-sdk';
 
 import type {
+  DocumentAttachment,
   ImageAttachment,
   ImageAttachmentStore,
   VideoAttachment,
 } from './image-attachment-store';
 
-const PLACEHOLDER_REGEX = /\[(image|video) #(\d+) (?:(\(\d+×\d+\))|([^\]]+))\]/g;
+const PLACEHOLDER_REGEX = /\[(image|video|doc) #(\d+) (?:(\(\d+×\d+\))|([^\]]+))\]/g;
 
 export interface ExtractionResult {
   /** Flat list of parts in input order; empty array when no media matched. */
@@ -52,19 +53,22 @@ export function extractMediaAttachments(
   PLACEHOLDER_REGEX.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = PLACEHOLDER_REGEX.exec(text)) !== null) {
-    const [literal, kind, idStr] = match;
-    if (kind !== 'image' && kind !== 'video') continue;
+    const [literal, rawKind, idStr] = match;
+    if (rawKind !== 'image' && rawKind !== 'video' && rawKind !== 'doc') continue;
     if (idStr === undefined) continue;
     const id = Number.parseInt(idStr, 10);
     const attachment = store.get(id);
     if (attachment === undefined) continue; // stale / user-typed — leave as text
-    if (attachment.kind !== kind) continue;
+    const expectedKind = rawKind === 'doc' ? 'document' : rawKind;
+    if (attachment.kind !== expectedKind) continue;
     const before = text.slice(cursor, match.index);
     pushText(parts, before);
     if (attachment.kind === 'video') {
       const mediaText = tagTextForVideo(attachment);
       pushText(parts, mediaText);
       videoAttachmentIds.push(id);
+    } else if (attachment.kind === 'document') {
+      pushText(parts, textForDocument(attachment));
     } else {
       parts.push(imagePartForAttachment(attachment));
       imageAttachmentIds.push(id);
@@ -111,6 +115,16 @@ function imagePartForAttachment(att: ImageAttachment): PromptPart {
 
 function tagTextForVideo(att: VideoAttachment): string {
   return formatMediaTag('video', att.sourcePath);
+}
+
+function textForDocument(att: DocumentAttachment): string {
+  const metadata = JSON.stringify({
+    name: att.filename,
+    sizeBytes: att.sizeBytes,
+    truncated: att.truncated,
+    sourceFormat: att.sourceFormat,
+  });
+  return `<lmcode_text_attachment>${metadata}\n${att.content}`;
 }
 
 function formatMediaTag(tag: 'image' | 'video', path: string): string {

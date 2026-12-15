@@ -52,10 +52,12 @@ fn renders_transcript_status_and_input() {
 fn renders_tool_activity_with_result() {
     let mut app = App::new("m".to_string(), None);
     app.apply_agent_event(AgentEvent::ToolStart {
+        id: "call_1".to_string(),
         name: "Bash".to_string(),
         arguments: "{\"command\":\"echo hi\"}".to_string(),
     });
     app.apply_agent_event(AgentEvent::ToolEnd {
+        id: "call_1".to_string(),
         name: "Bash".to_string(),
         ok: true,
         result: "hi".to_string(),
@@ -71,10 +73,12 @@ fn renders_tool_activity_with_result() {
 fn renders_edit_diff_result_with_signs() {
     let mut app = App::new("m".to_string(), None);
     app.apply_agent_event(AgentEvent::ToolStart {
+        id: "call_2".to_string(),
         name: "Edit".to_string(),
         arguments: "{\"path\":\"src/lib.rs\"}".to_string(),
     });
     app.apply_agent_event(AgentEvent::ToolEnd {
+        id: "call_2".to_string(),
         name: "Edit".to_string(),
         ok: true,
         result: "@@ -1,2 +1,2 @@\n-old line\n+new line".to_string(),
@@ -194,12 +198,14 @@ fn renders_mcp_panel_with_servers() {
             status: "connected".to_string(),
             tools: vec!["mcp__blender__render".to_string()],
             error: None,
+            tool_policy: None,
         },
         McpServerInfo {
             name: "github".to_string(),
             status: "failed".to_string(),
             tools: Vec::new(),
             error: Some("spawn failed".to_string()),
+            tool_policy: None,
         },
     ];
     app.mcp_panel = true;

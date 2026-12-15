@@ -267,9 +267,10 @@ export type BuiltinSlashCommand = (typeof BUILTIN_SLASH_COMMANDS)[number];
 export type BuiltinSlashCommandName = BuiltinSlashCommand['name'];
 
 export function findBuiltInSlashCommand(commandName: string): BuiltinSlashCommand | undefined {
+  const lower = commandName.toLowerCase();
   const commands = BUILTIN_SLASH_COMMANDS as readonly LmcodeSlashCommand<BuiltinSlashCommandName>[];
   return commands.find(
-    (command) => command.name === commandName || command.aliases.includes(commandName),
+    (command) => command.name === lower || command.aliases.includes(lower),
   ) as BuiltinSlashCommand | undefined;
 }
 

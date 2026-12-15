@@ -1,3 +1,4 @@
+import { visibleWidth } from '@earendil-works/pi-tui';
 import chalk, { chalkStderr } from 'chalk';
 import {
   LmcodeHarness,
@@ -212,7 +213,7 @@ function requireConfiguredModel(...models: readonly (string | undefined)[]): str
   const model = configuredModel(...models);
   if (model === undefined) {
     throw new Error(
-      '未配置模型。运行 `lm` 并使用 /login 登录后重试；或在 config.toml 中设置 default_model。',
+      '未配置模型。运行 `lm` 并使用 /config 配置后重试；或在 config.toml 中设置 default_model。',
     );
   }
   return model;
@@ -414,7 +415,10 @@ class PromptTranscriptWriter implements PromptTurnWriter {
   private readonly assistantWriter: PromptBlockWriter;
   private readonly thinkingWriter: PromptBlockWriter;
 
-  constructor(stdout: PromptOutput, stderr: PromptOutput) {
+  constructor(
+    stdout: PromptOutput,
+    private readonly stderr: PromptOutput,
+  ) {
     this.assistantWriter = new PromptBlockWriter(stdout);
     // Thinking shares the terminal with the answer (stderr vs stdout), so
     // dim it — otherwise both render as identical "• " blocks and long
@@ -446,7 +450,11 @@ class PromptTranscriptWriter implements PromptTurnWriter {
 
   flushAssistant(): void {}
 
-  discardAssistant(): void {}
+  discardAssistant(): void {
+    this.thinkingWriter.finish();
+    this.assistantWriter.finish();
+    this.stderr.write(chalkStderr.dim('（网络/模型异常，正在重试…）\n'));
+  }
 
   finish(): void {
     this.thinkingWriter.finish();
@@ -669,7 +677,7 @@ class PromptBlockWriter {
 }
 
 function visibleCharWidth(char: string): number {
-  return char === '\t' ? 4 : 1;
+  return char === '\t' ? 4 : Math.max(1, visibleWidth(char));
 }
 
 function formatHookResultPlain(event: HookResultEvent): string {

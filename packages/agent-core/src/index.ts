@@ -44,6 +44,18 @@ export type {
 } from './tools/background/manager';
 export type { ToolServices } from './tools/support/services';
 export { toInputJsonSchema } from './tools/support/input-schema';
+export {
+  DEFAULT_DOCUMENT_TEXT_BUDGET_BYTES,
+  DOCUMENT_ATTACHMENT_LIMIT_BYTES,
+  detectDocumentFormat,
+  extractDocumentText,
+  extractDocumentTextFromBuffer,
+} from './tools/support/document';
+export type {
+  DocumentDetection,
+  DocumentSourceFormat,
+  ExtractedDocumentText,
+} from './tools/support/document';
 export { normalizeWorkDir } from './session/store/workdir-key';
 export { SingleModelProvider } from './session/provider-manager';
 export type {

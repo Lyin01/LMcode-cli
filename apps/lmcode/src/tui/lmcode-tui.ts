@@ -475,6 +475,8 @@ export class LmcodeTUI implements TranscriptControllerHost, LifecycleControllerH
   }
 
   failSessionRequest(message: string): void {
+    this.deferUserMessages = false;
+    this.streamingUI.clearTurnState();
     this.setAppState({ streamingPhase: 'idle' });
     this.resetLivePane();
     this.showError(message);
@@ -609,8 +611,17 @@ export class LmcodeTUI implements TranscriptControllerHost, LifecycleControllerH
     this.state.ui.requestRender();
   }
 
-  resetLivePane(): void {
-    this.state.livePane = { ...INITIAL_LIVE_PANE };
+  resetLivePane(forceClearModals: boolean = false): void {
+    const { pendingApproval, pendingQuestion } = this.state.livePane;
+    this.state.livePane = forceClearModals
+      ? { ...INITIAL_LIVE_PANE }
+      : {
+          ...INITIAL_LIVE_PANE,
+          pendingApproval,
+          pendingQuestion,
+        };
+    this.state.appState.livePaneMode = this.state.livePane.mode;
+    this.state.footer.setState(this.state.appState);
     this.lifecycleController.updateActivityPane();
     this.state.ui.requestRender();
   }

@@ -8,8 +8,8 @@
  *   4. Print the next command (cc-connect <platform> setup --project default)
  */
 
-import { execSync } from "node:child_process";
-import { createInterface } from "node:readline";
+import { execFileSync } from "node:child_process";
+import { createInterface, type Interface as ReadlineInterface } from "node:readline";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
@@ -112,7 +112,7 @@ const PLATFORMS: PlatformDef[] = [
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
 
-async function question(rl: ReturnType<typeof createInterface>, prompt: string): Promise<string> {
+async function question(rl: ReadlineInterface, prompt: string): Promise<string> {
   return new Promise((resolve) => {
     rl.question(prompt, (answer) => resolve(answer.trim()));
   });
@@ -120,9 +120,11 @@ async function question(rl: ReturnType<typeof createInterface>, prompt: string):
 
 function checkCcConnect(): { installed: boolean; version?: string } {
   try {
-    const out = execSync("cc-connect --version 2>&1", {
+    const out = execFileSync("cc-connect", ["--version"], {
       encoding: "utf-8",
       timeout: 5000,
+      shell: process.platform === "win32",
+      stdio: ["ignore", "pipe", "pipe"],
     });
     const match = out.match(/v(\d+\.\d+\.\d+)/);
     return { installed: true, version: match?.[1] ?? out.trim().split("\n")[0] };
@@ -252,7 +254,7 @@ export async function runChannelSetup(): Promise<void> {
   const configPath = resolveConfigPath();
   const configDir = dirname(configPath);
   if (!existsSync(configDir)) {
-    mkdirSync(configDir, { recursive: true });
+    mkdirSync(configDir, { recursive: true, mode: 0o700 });
   }
 
   const configContent = generateConfig(cliPath, platform.type);
@@ -266,12 +268,12 @@ export async function runChannelSetup(): Promise<void> {
     } else {
       // Append platform to existing config
       const append = `\n[[projects.platforms]]\ntype = "${platform.type}"\n`;
-      writeFileSync(configPath, existing + append, "utf-8");
+      writeFileSync(configPath, existing + append, { encoding: "utf-8", mode: 0o600 });
       console.log(`  ✔ 已追加 ${platform.name} 到现有配置`);
       console.log("");
     }
   } else {
-    writeFileSync(configPath, configContent, "utf-8");
+    writeFileSync(configPath, configContent, { encoding: "utf-8", mode: 0o600 });
     console.log(`  ✔ 配置已写入 ${configPath}`);
     console.log("");
   }

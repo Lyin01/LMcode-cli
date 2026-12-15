@@ -4,12 +4,41 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::McpError;
 
+/// Approval override tier for an MCP server or individual MCP tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpToolPolicyMode {
+    Allow,
+    Ask,
+    Blocked,
+}
+
+/// Per-server approval policy (`toolPolicy` in `mcp.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<McpToolPolicyMode>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub tools: HashMap<String, McpToolPolicyMode>,
+}
+
+impl McpToolPolicy {
+    /// Resolve the effective policy mode for `tool_name` (exact tool override wins over `default`).
+    pub fn resolve(&self, tool_name: &str) -> Option<McpToolPolicyMode> {
+        self.tools.get(tool_name).copied().or(self.default)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.default.is_none() && self.tools.is_empty()
+    }
+}
+
 /// One `mcpServers.<name>` entry (stdio or Streamable HTTP transport).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct McpServerConfig {
     /// stdio transport: the executable to spawn.
     #[serde(default)]
@@ -28,6 +57,9 @@ pub struct McpServerConfig {
     pub tool_timeout_ms: Option<u64>,
     #[serde(default)]
     pub disabled: Option<bool>,
+    /// Per-server / per-tool approval override (`allow` / `ask` / `blocked`).
+    #[serde(default, rename = "toolPolicy")]
+    pub tool_policy: Option<McpToolPolicy>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -229,6 +261,60 @@ pub fn upsert_user_server(
     std::fs::write(&path, format!("{serialized}\n"))
         .map_err(|error| config_error(error.to_string()))?;
     Ok(path)
+}
+
+/// Update (or clear) `toolPolicy` on `name`'s effective MCP config file.
+/// Returns the modified file path, or `Ok(None)` when `name` is not defined in any config file.
+pub fn set_server_tool_policy(
+    cwd: &Path,
+    name: &str,
+    policy: Option<&McpToolPolicy>,
+) -> Result<Option<PathBuf>, McpError> {
+    set_server_tool_policy_with_home(cwd, &lmcode_home(), name, policy)
+}
+
+/// Variant with an explicit home directory (tests avoid env mutation).
+pub fn set_server_tool_policy_with_home(
+    cwd: &Path,
+    home: &Path,
+    name: &str,
+    policy: Option<&McpToolPolicy>,
+) -> Result<Option<PathBuf>, McpError> {
+    let sources = load_effective_sources_with_home(cwd, home)?;
+    let Some(source) = sources.get(name) else {
+        return Ok(None);
+    };
+    let path = source.file_path.clone();
+    let config_error = |message: String| McpError::Config {
+        path: path.display().to_string(),
+        message,
+    };
+    let text = std::fs::read_to_string(&path).map_err(|error| config_error(error.to_string()))?;
+    let mut document: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| config_error(error.to_string()))?;
+    let Some(server_obj) = document
+        .get_mut("mcpServers")
+        .and_then(|value| value.as_object_mut())
+        .and_then(|servers| servers.get_mut(name))
+        .and_then(|entry| entry.as_object_mut())
+    else {
+        return Ok(None);
+    };
+    match policy.filter(|p| !p.is_empty()) {
+        Some(policy) => {
+            let value =
+                serde_json::to_value(policy).map_err(|error| config_error(error.to_string()))?;
+            server_obj.insert("toolPolicy".to_string(), value);
+        }
+        None => {
+            server_obj.remove("toolPolicy");
+        }
+    }
+    let serialized =
+        serde_json::to_string_pretty(&document).map_err(|error| config_error(error.to_string()))?;
+    std::fs::write(&path, format!("{serialized}\n"))
+        .map_err(|error| config_error(error.to_string()))?;
+    Ok(Some(path))
 }
 
 #[cfg(test)]

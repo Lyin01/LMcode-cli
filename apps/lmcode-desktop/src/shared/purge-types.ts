@@ -17,6 +17,23 @@ export interface PurgeSkill {
   readonly path: string
 }
 
+export type PurgePresetCategory = 'main' | 'layer' | 'skeleton' | 'legacy'
+
+export type PurgePresetMode = 'replace' | 'append' | 'rule'
+
+export interface PurgePreset {
+  readonly id: string
+  readonly label: string
+  readonly description: string
+  readonly category: PurgePresetCategory
+  readonly bytes: number
+}
+
+export interface PurgeSyncSkillsResult {
+  readonly synced: readonly string[]
+  readonly status: PurgeStatus
+}
+
 export interface PurgeStatus {
   readonly home: string
   readonly target: string
@@ -36,6 +53,8 @@ export interface PurgeStatus {
   readonly appliedAt: string | null
   readonly backups: readonly string[]
   readonly skillsRoot: string
+  /** 内置 lmd-purge 插件版本（存在时显示）。 */
+  readonly bundledVersion: string | null
 }
 
 export interface PurgeApplyResult {

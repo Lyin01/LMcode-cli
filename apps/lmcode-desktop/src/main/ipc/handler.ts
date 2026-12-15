@@ -36,7 +36,14 @@ import type { RemoteFirewallStatus, RemoteState } from '../../shared/remote-type
 import { getRemoteFirewallStatus, repairRemoteFirewall } from '../remote/firewall.js'
 import { getComputerUseDriverInfo, installComputerUseDriver } from '../computer-use.js'
 import { PurgeService } from '../purge/service.js'
-import type { PurgeApplyResult, PurgeSkill, PurgeStatus } from '../../shared/purge-types.js'
+import type {
+  PurgeApplyResult,
+  PurgePreset,
+  PurgePresetMode,
+  PurgeSkill,
+  PurgeStatus,
+  PurgeSyncSkillsResult,
+} from '../../shared/purge-types.js'
 import type {
   ComputerUseDriverInfo,
   ComputerUseInstallResult,
@@ -122,6 +129,7 @@ import {
   purgeRuleSaveArgsSchema,
   purgeRuleToggleArgsSchema,
   purgeTextArgsSchema,
+  purgeUsePresetArgsSchema,
   renameSessionArgsSchema,
   respondApprovalArgsSchema,
   respondQuestionArgsSchema,
@@ -1529,6 +1537,23 @@ export function registerAllHandlers(
   secureInvoke(
     'lmcode:purgeListSkills',
     async (): Promise<readonly PurgeSkill[]> => purgeService.listSkills(),
+  )
+
+  secureInvoke(
+    'lmcode:purgeListPresets',
+    async (): Promise<readonly PurgePreset[]> => purgeService.listPresets(),
+  )
+
+  secureInvoke(
+    'lmcode:purgeUsePreset',
+    async (_event, id: string, mode: PurgePresetMode): Promise<PurgeStatus> =>
+      purgeService.usePreset(id, mode),
+    purgeUsePresetArgsSchema,
+  )
+
+  secureInvoke(
+    'lmcode:purgeSyncBundledSkills',
+    async (): Promise<PurgeSyncSkillsResult> => purgeService.syncBundledSkills(),
   )
 
   secureInvoke(

@@ -626,7 +626,7 @@ describe('runPrompt', () => {
         stderr: { write: vi.fn(() => true) },
       }),
     ).rejects.toThrow(
-      '未配置模型。运行 `lm` 并使用 /login 登录后重试；或在 config.toml 中设置 default_model。',
+      '未配置模型。运行 `lm` 并使用 /config 配置后重试；或在 config.toml 中设置 default_model。',
     );
 
     expect(mocks.harnessClose).toHaveBeenCalled();

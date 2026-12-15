@@ -128,6 +128,47 @@ export async function upsertUserMcpServer(
   });
 }
 
+export async function updateEffectiveMcpServer(
+  input: McpConfigLocationInput,
+  name: string,
+  updater: (current: Readonly<Record<string, unknown>>) => Readonly<Record<string, unknown>>,
+  expected?: RemoveEffectiveMcpServerExpectation,
+): Promise<EffectiveMcpServerConfig | undefined> {
+  const before = await loadEffectiveMcpServers(input);
+  const current = before.get(name);
+  if (current === undefined) return undefined;
+  if (
+    expected !== undefined &&
+    path.resolve(current.source.filePath) !== path.resolve(expected.filePath)
+  ) {
+    throw new McpConfigFileError(
+      current.source.filePath,
+      `MCP server "${name}" changed configuration source before update`,
+    );
+  }
+  const document = await readMcpConfigDocument(current.source.filePath);
+  if (document === undefined || !Object.hasOwn(document.servers, name)) {
+    throw new McpConfigFileError(
+      current.source.filePath,
+      `MCP server "${name}" changed while it was being updated`,
+    );
+  }
+  const existing = document.servers[name];
+  if (existing === undefined) return undefined;
+  const updated = updater(existing);
+  await writeMcpConfigDocument(current.source.filePath, {
+    ...document.data,
+    mcpServers: {
+      ...document.servers,
+      [name]: updated,
+    },
+  });
+  return {
+    ...current,
+    config: updated,
+  };
+}
+
 export async function removeEffectiveMcpServer(
   input: McpConfigLocationInput,
   name: string,

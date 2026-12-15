@@ -59,9 +59,11 @@ export class StreamingUIController {
   private _thinkingDraft = '';
   private _thinkingEntry: TranscriptEntry | undefined = undefined;
   private _compactionEntry: TranscriptEntry | undefined = undefined;
+  private _lastCanceledCompactionEntry: TranscriptEntry | undefined = undefined;
   private _streamingBlock: { component: AssistantMessageComponent; entry: TranscriptEntry } | null = null;
   private _activeThinkingComponent: ThinkingComponent | undefined = undefined;
   private _activeCompactionBlock: CompactionComponent | undefined = undefined;
+  private _lastCanceledCompactionBlock: CompactionComponent | undefined = undefined;
   private _activeToolCalls = new Map<string, ToolCallBlockData>();
   private _streamingToolCallArguments = new Map<
     string,
@@ -539,6 +541,69 @@ export class StreamingUIController {
     this._pendingReadGroup = null;
   }
 
+  /**
+   * Drop uncommitted tool cards and groups created during a failed LLM step
+   * attempt before re-streaming the retried step so duplicate cards never stay
+   * orphaned in the transcript.
+   */
+  rollbackPendingToolsForRetry(): void {
+    const { state, transcriptController } = this.host;
+    this.pendingToolCallFlushIds.clear();
+    this.clearFlushTimerIfIdle();
+    this._streamingToolCallArguments.clear();
+
+    const removeEntryByToolId = (toolId: string): void => {
+      const idx = state.transcriptEntries.findIndex((e) => e.toolCallData?.id === toolId);
+      if (idx >= 0) state.transcriptEntries.splice(idx, 1);
+    };
+
+    for (const [id, component] of this._pendingToolComponents) {
+      transcriptController.unregisterLiveComponent?.(component);
+      transcriptController.unmarkPending(component);
+      state.transcriptContainer.removeChild(component);
+      if (hasDispose(component)) component.dispose();
+      removeEntryByToolId(id);
+    }
+    this._pendingToolComponents.clear();
+
+    for (const [id, component] of this._pendingReadGroupComponents) {
+      transcriptController.unregisterLiveComponent?.(component);
+      transcriptController.unmarkPending(component);
+      state.transcriptContainer.removeChild(component);
+      if (hasDispose(component)) component.dispose();
+      removeEntryByToolId(id);
+    }
+    this._pendingReadGroupComponents.clear();
+
+    if (this._pendingAgentGroup !== null) {
+      const group = this._pendingAgentGroup.group;
+      if (group !== undefined) {
+        transcriptController.unregisterLiveComponent?.(group);
+        transcriptController.unmarkPending(group);
+        state.transcriptContainer.removeChild(group);
+      }
+      this._pendingAgentGroup = null;
+    }
+    if (this._pendingReadGroup !== null) {
+      const group = this._pendingReadGroup.group;
+      if (group !== undefined) {
+        transcriptController.unregisterLiveComponent?.(group);
+        transcriptController.unmarkPending(group);
+        state.transcriptContainer.removeChild(group);
+      }
+      this._pendingReadGroup = null;
+    }
+
+    this._activeToolCalls.clear();
+    state.transcriptContainer.invalidate();
+    state.ui.requestRender();
+  }
+
+  clearTurnState(): void {
+    this._currentTurnId = undefined;
+    this.resetToolCallState();
+  }
+
   resetToolCallState(): void {
     this._activeToolCalls.clear();
   }
@@ -548,7 +613,10 @@ export class StreamingUIController {
     this.finalizeAssistantStream();
   }
 
-  finalizeTurn(sendQueued: (item: QueuedMessage) => void): void {
+  finalizeTurn(
+    sendQueued: (item: QueuedMessage) => void,
+    reason?: 'completed' | 'cancelled' | 'failed',
+  ): void {
     const { state } = this.host;
     if (state.appState.streamingPhase === 'idle') return;
     this.host.deferUserMessages = false;
@@ -558,7 +626,8 @@ export class StreamingUIController {
     this.resetToolCallState();
     this._currentTurnId = undefined;
 
-    const next = this.host.shiftQueuedMessage();
+    const shouldAutoDrain = reason === undefined || reason === 'completed';
+    const next = shouldAutoDrain ? this.host.shiftQueuedMessage() : undefined;
     if (next !== undefined) {
       this.host.setAppState({ streamingPhase: 'idle' });
       this.host.resetLivePane();
@@ -574,10 +643,12 @@ export class StreamingUIController {
     this.host.resetLivePane();
     this.host.onTurnCompleted();
     this.host.transcriptController.commit();
-    notifyTerminalOnce(state, `turn-complete:${completedTurnKey}`, {
-      title: 'LMcode 任务完成',
-      body: state.appState.sessionTitle ?? undefined,
-    });
+    if (shouldAutoDrain) {
+      notifyTerminalOnce(state, `turn-complete:${completedTurnKey}`, {
+        title: 'LMcode 任务完成',
+        body: state.appState.sessionTitle ?? undefined,
+      });
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -851,6 +922,8 @@ export class StreamingUIController {
     };
     this._activeCompactionBlock = block;
     this._compactionEntry = entry;
+    this._lastCanceledCompactionBlock = undefined;
+    this._lastCanceledCompactionEntry = undefined;
     this.host.pushTranscriptEntry(entry);
     this.host.transcriptController.registerLiveComponent(block, entry);
     this.host.transcriptController.markPending(block);
@@ -866,6 +939,7 @@ export class StreamingUIController {
     this.host.transcriptController.unmarkPending(block);
     if (entry !== undefined) {
       entry.compactionData = {
+        status: 'done',
         tokensBefore,
         tokensAfter,
         instruction: entry.content,
@@ -873,17 +947,55 @@ export class StreamingUIController {
     }
     this._activeCompactionBlock = undefined;
     this._compactionEntry = undefined;
+    this._lastCanceledCompactionBlock = undefined;
+    this._lastCanceledCompactionEntry = undefined;
     this.host.transcriptController.commit();
     this.host.state.ui.requestRender();
   }
 
-  cancelCompaction(): void {
+  cancelCompaction(reason?: string): void {
     const block = this._activeCompactionBlock;
+    const entry = this._compactionEntry;
     if (block === undefined) return;
     block.markCanceled();
     this.host.transcriptController.unmarkPending(block);
+    if (entry !== undefined) {
+      entry.compactionData = {
+        status: 'canceled',
+        instruction: entry.content,
+        reason,
+      };
+    }
+    if (reason === undefined) {
+      this._lastCanceledCompactionBlock = block;
+      this._lastCanceledCompactionEntry = entry;
+    } else {
+      this._lastCanceledCompactionBlock = undefined;
+      this._lastCanceledCompactionEntry = undefined;
+    }
     this._activeCompactionBlock = undefined;
     this._compactionEntry = undefined;
+    this.host.transcriptController.commit();
+    this.host.state.ui.requestRender();
+  }
+
+  failCompaction(reason?: string): void {
+    const block = this._activeCompactionBlock ?? this._lastCanceledCompactionBlock;
+    const entry = this._compactionEntry ?? this._lastCanceledCompactionEntry;
+    if (block === undefined) return;
+    block.markFailed(reason);
+    this.host.transcriptController.unmarkPending(block);
+    if (entry !== undefined) {
+      entry.compactionData = {
+        status: 'failed',
+        instruction: entry.content,
+        reason,
+      };
+    }
+    this._activeCompactionBlock = undefined;
+    this._compactionEntry = undefined;
+    this._lastCanceledCompactionBlock = undefined;
+    this._lastCanceledCompactionEntry = undefined;
     this.host.transcriptController.commit();
     this.host.state.ui.requestRender();
   }
