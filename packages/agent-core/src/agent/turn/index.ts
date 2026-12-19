@@ -31,6 +31,10 @@ import {
   abortable,
   userCancellationReason,
 } from '../../utils/abort';
+import {
+  isHeadlessBrowserBackgroundCommand,
+  reapOrphanedHeadlessBrowsers,
+} from '../../utils/headless-reaper';
 import { USER_PROMPT_ORIGIN, type ContextMessage, type PromptOrigin } from '../context';
 import { GOAL_BUDGET_REACHED_REASON, isGoalResourceBudgetReached } from '../goal';
 import type { UsageRecordScope } from '../usage';
@@ -580,6 +584,8 @@ export class TurnFlow {
     signal: AbortSignal,
     standalone: boolean,
   ): Promise<TurnEndResult> {
+    const turnStartedAt = Date.now();
+    const turnActivity = { ranBash: false, ranRuntimeValidation: false };
     this.currentStep = 0;
     this.agent.workingSet.decay(turnId);
     this.currentStepByTurn.set(turnId, 0);
@@ -610,7 +616,7 @@ export class TurnFlow {
       if (promptHookEnded !== undefined) {
         ended = promptHookEnded;
       } else {
-        const stopReason = await this.runTurn(turnId, signal, input, origin);
+        const stopReason = await this.runTurn(turnId, signal, input, origin, turnActivity);
         completedStopReason = stopReason;
         ended = {
           type: 'turn.ended',
@@ -647,6 +653,12 @@ export class TurnFlow {
         errorEvent = { type: 'error', ...summary };
       }
     }
+
+    // Reclaim any lingering headless browser background tasks before releasing
+    // the turn so completed turns do not leave Chrome trees pinning memory or
+    // blocking idle session reclamation.
+    await this.reclaimTurnHeadlessResources(turnStartedAt, turnActivity);
+
     // Emit the terminal turn.ended and (for a standalone turn) release the active
     // turn in the SAME synchronous frame, so the session is observably idle the
     // instant turn.ended fires. A goal drive keeps the active turn across its
@@ -667,6 +679,38 @@ export class TurnFlow {
       event: ended,
       stopReason: completedStopReason,
     };
+  }
+
+  private async reclaimTurnHeadlessResources(
+    turnStartedAt: number,
+    activity: { readonly ranBash: boolean; readonly ranRuntimeValidation: boolean },
+  ): Promise<void> {
+    const lingeringHeadlessTasks = this.agent.background
+      .list(true)
+      .filter(
+        (task) =>
+          task.taskId.startsWith('bash-') && isHeadlessBrowserBackgroundCommand(task.command),
+      );
+    if (lingeringHeadlessTasks.length > 0) {
+      await Promise.allSettled(
+        lingeringHeadlessTasks.map((task) =>
+          this.agent.background.stopSilently(
+            task.taskId,
+            'Headless browser stopped after turn finished',
+          ),
+        ),
+      );
+    }
+
+    if (
+      this.agent.jian.name === 'local' &&
+      (activity.ranBash || activity.ranRuntimeValidation || lingeringHeadlessTasks.length > 0)
+    ) {
+      void reapOrphanedHeadlessBrowsers({
+        workDirs: [this.agent.config.cwd],
+        sinceMs: turnStartedAt - 2_000,
+      }).catch(() => {});
+    }
   }
 
   private async applyUserPromptHook(
@@ -831,6 +875,7 @@ export class TurnFlow {
     signal: AbortSignal,
     input: readonly ContentPart[],
     origin: PromptOrigin,
+    turnActivity: { ranBash: boolean; ranRuntimeValidation: boolean },
   ): Promise<LoopTurnStopReason> {
     let stopHookContinuationUsed = false;
     // Think-only / truncated-reasoning continuation: one extra step so a
@@ -1177,6 +1222,9 @@ export class TurnFlow {
                   typeof ctx.args === 'object' && ctx.args !== null
                     ? (ctx.args as Record<string, unknown>)
                     : undefined;
+                if (ctx.toolCall.name === 'Bash') {
+                  turnActivity.ranBash = true;
+                }
                 const hasAsynchronousWorkspaceSideEffects =
                   ctx.toolCall.name === 'Agent' ||
                   ctx.toolCall.name === 'WolfPack' ||
@@ -1189,6 +1237,9 @@ export class TurnFlow {
               return authorization;
             },
             finalizeToolResult: async (ctx) => {
+              if (ctx.toolCall.name === 'Bash') {
+                turnActivity.ranBash = true;
+              }
               const sameStepDuplicate = deduper.isSameStepDuplicate(ctx.toolCall.id);
               let finalResult = await deduper.finalizeResult(
                 ctx.toolCall.id,
@@ -1199,7 +1250,13 @@ export class TurnFlow {
               if (sameStepDuplicate) {
                 ctx.signal.throwIfAborted();
               } else {
-                finalResult = await postWriteReview.observe(ctx, finalResult);
+                try {
+                  finalResult = await postWriteReview.observe(ctx, finalResult);
+                } finally {
+                  if (postWriteReview.ranRuntimeValidation) {
+                    turnActivity.ranRuntimeValidation = true;
+                  }
+                }
                 finalResult = polishGuard.observe(ctx.toolCall.name, ctx.args, finalResult);
               }
 

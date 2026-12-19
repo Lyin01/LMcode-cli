@@ -16,7 +16,12 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import updaterPkg from 'electron-updater'
 import type { NsisUpdater } from 'electron-updater'
-import { LmcodeHarness, log } from '@lmcode-cli/lmcode-sdk'
+import {
+  closeAllValidationBrowsers,
+  LmcodeHarness,
+  log,
+  reapOrphanedHeadlessBrowsers,
+} from '@lmcode-cli/lmcode-sdk'
 import type { HarnessCloseOptions } from '@lmcode-cli/lmcode-sdk'
 import { MemoryMemoStore } from '@lmcode/memory'
 import { InteractionHub } from './remote/interaction-hub.js'
@@ -108,6 +113,8 @@ process.on('unhandledRejection', (reason) => {
 process.on('uncaughtException', (error) => {
   log.error('desktop main uncaught exception', error)
 })
+
+const appStartedAt = Date.now()
 
 let mainWindow: BrowserWindow | null = null
 let harness: LmcodeHarness | null = null
@@ -965,7 +972,18 @@ async function cleanupApplication(): Promise<void> {
   // by the idle extractor), but the close is still raced against a fixed
   // budget in case something hangs — the underlying close keeps running in
   // the background and its errors are still logged.
-  const closing = closeRuntime({ extractMemories: false }).catch((error: unknown) => {
+  const closing = (async () => {
+    await closeAllValidationBrowsers().catch((error: unknown) => {
+      log.warn('desktop validation browser close failed', error)
+    })
+    await closeRuntime({ extractMemories: false })
+    await reapOrphanedHeadlessBrowsers({
+      sinceMs: appStartedAt - 2_000,
+      force: true,
+    }).catch((error: unknown) => {
+      log.warn('desktop exit headless browser sweep failed', error)
+    })
+  })().catch((error: unknown) => {
     log.error('desktop runtime close failed', error)
     errors.push(error)
   })

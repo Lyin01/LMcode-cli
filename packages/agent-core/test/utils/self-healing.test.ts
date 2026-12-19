@@ -13,6 +13,7 @@ import {
   validateFileSyntax,
   validateFileSyntaxWithScreenshots,
   resolveChromiumExecutable,
+  closeAllValidationBrowsers,
   RUNTIME_KEYFRAME_TIMES_MS,
   cleanStack,
   extractLineNumber,
@@ -270,6 +271,116 @@ describe('self-healing: syntax validation', () => {
       await Promise.resolve();
 
       expect(close).toHaveBeenCalledOnce();
+    });
+
+    it('still closes and force-kills the browser process when options.signal aborts mid-validation', async () => {
+      const gotoStarted = createControlledPromise<void>();
+      const gotoNever = new Promise<void>(() => {});
+      const kill = vi.fn(() => true);
+      const close = vi.fn().mockRejectedValue(new Error('CDP Target closed'));
+      const fakeBrowser = {
+        process: () => ({
+          pid: -1,
+          exitCode: null,
+          signalCode: null,
+          kill,
+        }),
+        close,
+        newContext: async () => ({
+          newPage: async () => ({
+            on: () => {},
+            goto: () => {
+              gotoStarted.resolve();
+              return gotoNever;
+            },
+          }),
+        }),
+      } as unknown as Browser;
+      const playwright = {
+        chromium: {
+          launch: async () => fakeBrowser,
+        },
+      } as unknown as PlaywrightRuntime;
+
+      const controller = new AbortController();
+      const validation = validateHtmlRuntime('frozen.html', '<html></html>', {
+        loadPlaywright: async () => playwright,
+        signal: controller.signal,
+      });
+
+      await gotoStarted;
+      controller.abort();
+      await expect(validation).rejects.toMatchObject({ name: 'AbortError' });
+
+      expect(close).toHaveBeenCalledOnce();
+      expect(kill).toHaveBeenCalledWith('SIGKILL');
+    });
+
+    it('caps concurrent headless validations at 2 and closes tracked browsers via closeAllValidationBrowsers', async () => {
+      let currentLaunches = 0;
+      let peakLaunches = 0;
+      const gates = [
+        createControlledPromise<void>(),
+        createControlledPromise<void>(),
+        createControlledPromise<void>(),
+      ];
+      const closes = [vi.fn().mockResolvedValue(undefined), vi.fn().mockResolvedValue(undefined), vi.fn().mockResolvedValue(undefined)];
+      let index = 0;
+
+      const playwright = {
+        chromium: {
+          launch: async () => {
+            const myIndex = index++;
+            currentLaunches += 1;
+            peakLaunches = Math.max(peakLaunches, currentLaunches);
+            return {
+              process: () => ({ pid: -1, exitCode: 0, signalCode: null, kill: vi.fn() }),
+              close: async () => {
+                await closes[myIndex]!();
+                currentLaunches = Math.max(0, currentLaunches - 1);
+              },
+              newContext: async () => ({
+                newPage: async () => ({
+                  on: () => {},
+                  goto: async () => {
+                    await gates[myIndex];
+                  },
+                  waitForLoadState: async () => {},
+                }),
+              }),
+            } as unknown as Browser;
+          },
+        },
+      } as unknown as PlaywrightRuntime;
+
+      const run1 = validateHtmlRuntime('a.html', '<html></html>', {
+        loadPlaywright: async () => playwright,
+        captureScreenshots: false,
+      });
+      const run2 = validateHtmlRuntime('b.html', '<html></html>', {
+        loadPlaywright: async () => playwright,
+        captureScreenshots: false,
+      });
+      const run3 = validateHtmlRuntime('c.html', '<html></html>', {
+        loadPlaywright: async () => playwright,
+        captureScreenshots: false,
+      });
+
+      await vi.waitFor(() => {
+        expect(currentLaunches).toBe(2);
+      });
+      expect(peakLaunches).toBe(2);
+
+      // Emergency sweep must close currently active validation browsers immediately.
+      await closeAllValidationBrowsers();
+      expect(closes[0]).toHaveBeenCalledOnce();
+      expect(closes[1]).toHaveBeenCalledOnce();
+
+      gates[0]!.resolve();
+      gates[1]!.resolve();
+      gates[2]!.resolve();
+      await Promise.all([run1, run2, run3]);
+      expect(peakLaunches).toBe(2);
     });
 
     it('does not claim module syntax passed when the parser and browser are unavailable', async () => {

@@ -57,6 +57,23 @@ export type {
   ExtractedDocumentText,
 } from './tools/support/document';
 export { normalizeWorkDir } from './session/store/workdir-key';
+export {
+  closeAllValidationBrowsers,
+  forceCloseBrowser,
+} from './utils/self-healing';
+export {
+  isHeadlessBrowserBackgroundCommand,
+  isHeadlessBrowserCommand,
+  isOrphanedHeadlessProcess,
+  reapOrphanedHeadlessBrowsers,
+  selectOrphanedHeadlessRoots,
+} from './utils/headless-reaper';
+export type {
+  OrphanHeadlessFilterOptions,
+  ProcessSnapshotEntry,
+  ReapHeadlessOptions,
+  ReapHeadlessResult,
+} from './utils/headless-reaper';
 export { SingleModelProvider } from './session/provider-manager';
 export type {
   BearerTokenProvider,

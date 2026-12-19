@@ -8,6 +8,163 @@ import { parseHTML } from 'linkedom';
 import type { Browser, BrowserType } from 'playwright-core';
 
 import { abortable } from './abort';
+import { terminateProcessTreeByPid } from './spawn-command';
+
+const MAX_CONCURRENT_HEADLESS_VALIDATIONS = 2;
+const BROWSER_CLOSE_TIMEOUT_MS = 3_000;
+const BROWSER_EXIT_GRACE_MS = 150;
+
+let activeValidationSlots = 0;
+const validationSlotWaiters: Array<() => void> = [];
+const activeValidationBrowsers = new Set<Browser>();
+
+async function acquireValidationSlot(signal?: AbortSignal): Promise<() => void> {
+  signal?.throwIfAborted();
+  if (activeValidationSlots < MAX_CONCURRENT_HEADLESS_VALIDATIONS) {
+    activeValidationSlots += 1;
+  } else {
+    await new Promise<void>((resolve, reject) => {
+      const onAcquire = (): void => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      const onAbort = (): void => {
+        const index = validationSlotWaiters.indexOf(onAcquire);
+        if (index !== -1) validationSlotWaiters.splice(index, 1);
+        reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+      };
+      validationSlotWaiters.push(onAcquire);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+  let released = false;
+  return (): void => {
+    if (released) return;
+    released = true;
+    const next = validationSlotWaiters.shift();
+    if (next) {
+      next();
+    } else {
+      activeValidationSlots = Math.max(0, activeValidationSlots - 1);
+    }
+  };
+}
+
+interface ClosableBrowserProcess {
+  readonly pid?: number | undefined;
+  readonly exitCode?: number | null | undefined;
+  readonly signalCode?: NodeJS.Signals | null | undefined;
+  kill?(signal?: NodeJS.Signals | number): boolean;
+  once?(event: 'exit' | 'close', listener: () => void): unknown;
+  off?(event: 'exit' | 'close', listener: () => void): unknown;
+}
+
+function isBrowserProcessAlive(proc: ClosableBrowserProcess | null | undefined): boolean {
+  if (!proc) return false;
+  return proc.exitCode === null && proc.signalCode === null;
+}
+
+async function waitForBrowserProcessExit(
+  proc: ClosableBrowserProcess,
+  timeoutMs: number,
+): Promise<boolean> {
+  if (!isBrowserProcessAlive(proc)) return true;
+  if (typeof proc.once !== 'function') return false;
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    const finish = (exited: boolean): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      proc.off?.('exit', onExit);
+      proc.off?.('close', onExit);
+      resolve(exited);
+    };
+    const onExit = (): void => finish(true);
+    proc.once?.('exit', onExit);
+    proc.once?.('close', onExit);
+    timer = setTimeout(() => finish(!isBrowserProcessAlive(proc)), timeoutMs);
+    timer.unref();
+  });
+}
+
+interface BrowserWithOptionalProcess {
+  readonly process?: () => ClosableBrowserProcess | null;
+}
+
+/**
+ * Forcefully close a Playwright Browser instance without tying teardown to an
+ * already-aborted caller AbortSignal. If graceful `browser.close()` fails,
+ * times out, or leaves the Chromium OS process alive, falls back to killing
+ * the entire process tree by PID.
+ */
+export async function forceCloseBrowser(
+  browser: Browser,
+  closeTimeoutMs: number = BROWSER_CLOSE_TIMEOUT_MS,
+): Promise<void> {
+  activeValidationBrowsers.delete(browser);
+  const browserWithProc = browser as unknown as BrowserWithOptionalProcess;
+  const proc =
+    typeof browserWithProc.process === 'function' ? browserWithProc.process() : null;
+  const pid = proc?.pid;
+
+  let closedCleanly = false;
+  let timer: NodeJS.Timeout | undefined;
+  const timeoutPromise = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, closeTimeoutMs);
+    timer.unref();
+  });
+
+  try {
+    await Promise.race([
+      Promise.resolve()
+        .then(() => browser.close())
+        .then(
+          () => {
+            closedCleanly = true;
+          },
+          () => {
+            // Fall through to OS-level process-tree cleanup below.
+          },
+        ),
+      timeoutPromise,
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+
+  // If graceful close succeeded, give the browser child process a brief grace
+  // window to update its exitCode before invoking OS-level tree kill.
+  if (closedCleanly && proc && isBrowserProcessAlive(proc)) {
+    await waitForBrowserProcessExit(proc, BROWSER_EXIT_GRACE_MS);
+  }
+
+  const needsForceKill = !closedCleanly || isBrowserProcessAlive(proc);
+  if (needsForceKill) {
+    if (pid !== undefined && pid > 0) {
+      await terminateProcessTreeByPid(pid).catch(() => false);
+    }
+    if (proc && isBrowserProcessAlive(proc)) {
+      try {
+        proc.kill?.('SIGKILL');
+      } catch {
+        // Best effort: process may already have exited.
+      }
+    }
+  }
+}
+
+/**
+ * Close and force-terminate every Playwright validation browser currently
+ * tracked by self-healing runtime checks. Safe to call during session close
+ * and desktop app shutdown.
+ */
+export async function closeAllValidationBrowsers(): Promise<void> {
+  const browsers = Array.from(activeValidationBrowsers);
+  activeValidationBrowsers.clear();
+  await Promise.allSettled(browsers.map((browser) => forceCloseBrowser(browser)));
+}
 
 export interface TypeScriptRuntime {
   readonly ScriptTarget: { readonly Latest: number };
@@ -677,8 +834,10 @@ export async function validateHtmlRuntime(
       keyframeTimesMs: undefined,
     };
   }
+  const releaseSlot = await acquireValidationSlot(options.signal);
   let browser: Browser | undefined;
   try {
+    options.signal?.throwIfAborted();
     const executablePath = resolveChromiumExecutable();
     const launchPromise = playwright.chromium.launch({
       headless: true,
@@ -686,12 +845,16 @@ export async function validateHtmlRuntime(
     });
     void launchPromise.then(
       (lateBrowser) => {
-        if (options.signal?.aborted === true) void lateBrowser.close().catch(() => {});
+        if (options.signal?.aborted === true && browser !== lateBrowser) {
+          void forceCloseBrowser(lateBrowser);
+        }
       },
       () => {},
     );
     const launchedBrowser = await awaitWithSignal(launchPromise, options.signal);
     browser = launchedBrowser;
+    activeValidationBrowsers.add(launchedBrowser);
+    options.signal?.throwIfAborted();
     const context = await awaitWithSignal(
       launchedBrowser.newContext({ viewport: { width: 1200, height: 800 } }),
       options.signal,
@@ -817,10 +980,9 @@ export async function validateHtmlRuntime(
     };
   } finally {
     if (browser) {
-      try {
-        await awaitWithSignal(browser.close(), options.signal);
-      } catch {}
+      await forceCloseBrowser(browser);
     }
+    releaseSlot();
     if (options.signal?.aborted === true) options.signal.throwIfAborted();
   }
 }

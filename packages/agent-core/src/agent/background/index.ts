@@ -39,6 +39,7 @@ const NOTIFICATION_TAIL_BYTES = 3_000;
 export class BackgroundManager extends BackgroundProcessManager {
   private readonly scheduledNotificationKeys = new Set<string>();
   private readonly deliveredNotificationKeys = new Set<string>();
+  private readonly suppressedNotificationTaskIds = new Set<string>();
   private workspaceSideEffectRevisionValue = 0;
 
   constructor(public readonly agent: Agent) {
@@ -91,9 +92,11 @@ export class BackgroundManager extends BackgroundProcessManager {
   }
 
   private async notifyBackgroundTask(info: BackgroundTaskInfo): Promise<void> {
-    if (this.agent.isClosing) return;
+    if (this.agent.isClosing || this.suppressedNotificationTaskIds.has(info.taskId)) return;
     const context = await this.buildBackgroundTaskNotificationContext(info);
-    if (context === undefined || this.agent.isClosing) return;
+    if (context === undefined || this.agent.isClosing || this.suppressedNotificationTaskIds.has(info.taskId)) {
+      return;
+    }
     this.agent.turn.steer(context.content, context.origin);
     this.fireNotificationHook(context.notification);
   }
@@ -177,11 +180,40 @@ export class BackgroundManager extends BackgroundProcessManager {
     return super.stop(taskId, reason);
   }
 
+  /**
+   * Stop a background task without steering the agent into a follow-up turn.
+   * Used for automatic lifecycle cleanup (session close, subagent exit,
+   * post-turn headless browser reclamation).
+   */
+  async stopSilently(taskId: string, reason?: string): Promise<BackgroundTaskInfo | undefined> {
+    this.suppressedNotificationTaskIds.add(taskId);
+    try {
+      return await this.stop(taskId, reason);
+    } finally {
+      this.suppressedNotificationTaskIds.delete(taskId);
+    }
+  }
+
+  async stopAllSilently(reason?: string): Promise<readonly BackgroundTaskInfo[]> {
+    const active = this.list(true);
+    for (const info of active) {
+      this.suppressedNotificationTaskIds.add(info.taskId);
+    }
+    try {
+      return await this.stopAll(reason);
+    } finally {
+      for (const info of active) {
+        this.suppressedNotificationTaskIds.delete(info.taskId);
+      }
+    }
+  }
+
   override _reset(): void {
     super._reset();
     this.workspaceSideEffectRevisionValue += 1;
     this.scheduledNotificationKeys.clear();
     this.deliveredNotificationKeys.clear();
+    this.suppressedNotificationTaskIds.clear();
   }
 }
 

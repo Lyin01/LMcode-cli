@@ -46,6 +46,7 @@ export class PostWriteReview {
   private readonly limit: number;
   private used = 0;
   private warned = false;
+  private ranRuntimeCheck = false;
 
   constructor(
     private readonly agent: Agent,
@@ -61,6 +62,10 @@ export class PostWriteReview {
 
   get limitations(): ReadonlyMap<string, string> {
     return this.warnings;
+  }
+
+  get ranRuntimeValidation(): boolean {
+    return this.ranRuntimeCheck;
   }
 
   async observe(
@@ -104,6 +109,9 @@ export class PostWriteReview {
           run.key = this.pathKey(resolvedPath);
           const content = await this.agent.jian.readText(resolvedPath);
           signal.throwIfAborted();
+          if (/\.(?:html|htm)$/i.test(resolvedPath)) {
+            this.ranRuntimeCheck = true;
+          }
           const validation = await validateFileSyntaxWithScreenshots(resolvedPath, content, {
             signal,
             captureScreenshots: visualAuditEnabled,

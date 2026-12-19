@@ -143,8 +143,19 @@ impl Tool for BashTool {
             .spawn()
             .map_err(|error| format!("failed to spawn shell: {error}"))?;
         let pid = child.id();
-        // Ensure any future cancellation (Ctrl+C / abort) terminates the entire
-        // spawned process tree rather than stranding child processes.
+        // On Windows, attach the shell to a kill-on-close Job Object so every
+        // descendant (including detached headless browsers whose shell parent
+        // already exited) is atomically terminated when this command returns,
+        // times out, or is cancelled.
+        #[cfg(windows)]
+        let job_guard = pid.and_then(crate::win_job::WinJobGuard::assign);
+        #[cfg(windows)]
+        let has_job_guard = job_guard.is_some();
+        #[cfg(not(windows))]
+        let has_job_guard = false;
+
+        // Ensure future cancellation (Ctrl+C / abort) or surviving POSIX
+        // process-group grandchildren are cleaned up reliably.
         struct ProcessTreeGuard {
             pid: Option<u32>,
         }
@@ -170,7 +181,9 @@ impl Tool for BashTool {
                 }
             }
         }
-        let mut tree_guard = ProcessTreeGuard { pid };
+        let mut tree_guard = ProcessTreeGuard {
+            pid: if has_job_guard { None } else { pid },
+        };
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -187,16 +200,34 @@ impl Tool for BashTool {
         let (out_bytes, err_bytes, status) =
             match tokio::time::timeout(Duration::from_millis(timeout_ms), wait_fut).await {
                 Ok(Ok(res)) => {
-                    tree_guard.disarm();
+                    // On Unix, sweep any backgrounded grandchildren still in
+                    // the shell's process group before returning.
+                    #[cfg(unix)]
+                    if let Some(pid) = pid {
+                        tree_guard.disarm();
+                        unsafe {
+                            libc_kill(-(pid as i32), 9);
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        tree_guard.disarm();
+                        #[cfg(windows)]
+                        drop(job_guard);
+                    }
                     res
                 }
                 Ok(Err(error)) => {
                     tree_guard.disarm();
+                    #[cfg(windows)]
+                    drop(job_guard);
                     return Err(format!("failed to run command: {error}"));
                 }
                 Err(_) => {
                     tree_guard.disarm();
-                    if let Some(pid) = pid {
+                    #[cfg(windows)]
+                    drop(job_guard);
+                    if !has_job_guard && let Some(pid) = pid {
                         let _ = tokio::task::spawn_blocking(move || {
                             crate::background::kill_process_tree(pid);
                         })
@@ -293,6 +324,8 @@ where
 unsafe extern "C" {
     #[link_name = "setpgid"]
     fn libc_setpgid(pid: i32, pgid: i32) -> i32;
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
 }
 
 fn is_wsl_bash_launcher(path: &Path) -> bool {

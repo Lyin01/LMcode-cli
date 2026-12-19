@@ -2,6 +2,10 @@ import { app, ipcMain, BrowserWindow, dialog, Notification, shell } from 'electr
 import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron'
 import { MemoryMemoStore } from '@lmcode/memory'
 import type { MemoryMemoSummary } from '@lmcode/memory'
+import {
+  isHeadlessBrowserBackgroundCommand,
+  reapOrphanedHeadlessBrowsers,
+} from '@lmcode-cli/lmcode-sdk'
 import type {
   Session,
   Event,
@@ -99,7 +103,7 @@ import type {
   TextAttachment,
 } from '../../shared/file-types.js'
 import { resumeScheduledSessions, scheduledSessionIds } from '../scheduled-sessions.js'
-import { IdleSessionReaper } from '../session-reaper.js'
+import { IdleSessionReaper, type ReapReason } from '../session-reaper.js'
 import {
   restoreRedactedConfigPatch,
   sanitizeConfigForRenderer,
@@ -240,6 +244,8 @@ export function registerAllHandlers(
     readonly listener: (event: IpcMainEvent, ...args: unknown[]) => void
   }> = []
   const activeSessions = new Map<string, SessionEntry>()
+  const touchedWorkDirs = new Set<string>()
+  const handlerStartedAt = Date.now()
   const credentialRoots = [harness.homeDir, dirname(harness.configPath)]
 
   // The renderer is the primary interaction surface. Remote clients attach
@@ -391,6 +397,9 @@ export function registerAllHandlers(
     })
 
     hub.bindSession(session)
+    if (typeof session.workDir === 'string' && session.workDir.trim().length > 0) {
+      touchedWorkDirs.add(session.workDir)
+    }
 
     activeSessions.set(session.id, {
       session,
@@ -1621,11 +1630,18 @@ export function registerAllHandlers(
   })
 
   // Sessions pin their MCP servers — and therefore their child process trees
-  // (windows-mcp, cua-driver, …) — for as long as they stay open. The desktop
-  // resumes sessions on demand and has no UI that closes them, so a
-  // long-running app accumulates one tree per conversation it has touched.
-  // Reclaim sessions idle past the TTL; the next interaction resumes them
-  // again through `ensureActiveSession`.
+  // (windows-mcp, cua-driver, chrome-devtools-mcp, …) — for as long as they
+  // stay open. The desktop resumes sessions on demand and has no UI that closes
+  // them, so a long-running app accumulates one tree per conversation it has
+  // touched. Reclaim idle sessions after 10 minutes, cap concurrently live
+  // sessions at 4, and periodically sweep orphaned headless browser trees from
+  // idle workspaces.
+  const DESKTOP_IDLE_SESSION_TTL_MS = 10 * 60_000
+  const DESKTOP_REAP_SCAN_INTERVAL_MS = 30_000
+  const DESKTOP_MAX_LIVE_SESSIONS = 4
+  const CAPACITY_RECLAIM_MIN_IDLE_MS = 60_000
+  const STALE_BACKGROUND_IDLE_TTL_MS = 30 * 60_000
+
   const sessionReaper = new IdleSessionReaper(
     {
       listCandidates: () =>
@@ -1636,19 +1652,49 @@ export function registerAllHandlers(
       reclaim: reclaimIdleSession,
     },
     {
+      idleTtlMs: DESKTOP_IDLE_SESSION_TTL_MS,
+      scanIntervalMs: DESKTOP_REAP_SCAN_INTERVAL_MS,
+      maxLiveSessions: DESKTOP_MAX_LIVE_SESSIONS,
+      onScanComplete: async () => {
+        if (closing || touchedWorkDirs.size === 0) return
+        const busyWorkDirs = new Set<string>()
+        for (const entry of activeSessions.values()) {
+          if (entry.turnActive && entry.session.workDir) {
+            busyWorkDirs.add(entry.session.workDir)
+          }
+        }
+        const idleWorkDirs = [...touchedWorkDirs].filter((dir) => !busyWorkDirs.has(dir))
+        if (idleWorkDirs.length === 0) return
+        const result = await reapOrphanedHeadlessBrowsers({
+          workDirs: idleWorkDirs,
+          sinceMs: handlerStartedAt - 2_000,
+        })
+        if (result.reapedPids.length > 0) {
+          auditLog?.info('desktop reaped orphaned headless browsers', {
+            reapedPids: result.reapedPids,
+            scanned: result.scanned,
+          })
+        }
+      },
       logWarn: (message, error) => {
         auditLog?.warn(message, { errorKind: error instanceof Error ? error.message : typeof error })
       },
     },
   )
 
-  async function canReclaimIdleSession(sessionId: string): Promise<boolean> {
+  async function canReclaimIdleSession(
+    sessionId: string,
+    reason: ReapReason = 'idle-ttl',
+  ): Promise<boolean> {
     if (closing) return false
     const entry = activeSessions.get(sessionId)
     if (entry === undefined || entry.session.isClosed) return false
+    const minIdleMs =
+      reason === 'capacity' ? CAPACITY_RECLAIM_MIN_IDLE_MS : sessionReaper.idleTtlMs
+    const idleMs = Date.now() - entry.lastActivityAt
     // Re-check freshness: IPC may have touched the session after the scan
     // snapshot that produced this candidate.
-    if (Date.now() - entry.lastActivityAt < sessionReaper.idleTtlMs) return false
+    if (idleMs < minIdleMs) return false
     // A turn waiting on a slow, silent tool emits no events for the whole
     // call — never reclaim a session with a turn in flight.
     if (entry.turnActive) return false
@@ -1659,14 +1705,25 @@ export function registerAllHandlers(
     // Cron jobs are timers inside the session process: closing it would
     // silently stop an automation the user configured.
     if ((await entry.session.listCronJobs()).length > 0) return false
-    // Any non-terminal background work (including awaiting approval).
-    if ((await entry.session.listBackgroundTasks({ activeOnly: true })).length > 0) return false
+    // Any non-terminal background work (including awaiting approval) pins the
+    // session during normal idle periods — except forgotten headless browsers
+    // or tasks that have been completely untouched past the hard idle cap.
+    const activeBgTasks = await entry.session.listBackgroundTasks({ activeOnly: true })
+    if (activeBgTasks.length > 0) {
+      const allHeadless = activeBgTasks.every(
+        (task) =>
+          task.taskId.startsWith('bash-') && isHeadlessBrowserBackgroundCommand(task.command),
+      )
+      if (!allHeadless && Date.now() - entry.lastActivityAt < STALE_BACKGROUND_IDLE_TTL_MS) {
+        return false
+      }
+    }
     // Re-check mutable state after awaits to eliminate the TOCTOU window where
     // a new prompt, approval, or terminal started while querying cron/background.
     if (closing) return false
     const current = activeSessions.get(sessionId)
     if (current !== entry || current.session.isClosed) return false
-    if (Date.now() - current.lastActivityAt < sessionReaper.idleTtlMs) return false
+    if (Date.now() - current.lastActivityAt < minIdleMs) return false
     if (current.turnActive) return false
     if (hub.hasPendingForSession(sessionId)) return false
     if (terminalManager.isRunning(sessionId)) return false

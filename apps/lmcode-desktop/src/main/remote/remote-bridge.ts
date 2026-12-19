@@ -6,10 +6,11 @@ import type {
   SessionSummary,
 } from '@lmcode-cli/lmcode-sdk'
 import type { MemoryMemoStore } from '@lmcode/memory'
+import { isHeadlessBrowserBackgroundCommand } from '@lmcode-cli/lmcode-sdk'
 import type { Event } from '@lmcode-cli/lmcode-sdk'
 import { restoreRedactedConfigPatch, sanitizeConfigForRenderer } from '../config-security.js'
 import { createMainEventBatcher, type MainEventBatcher } from '../ipc/main-event-batcher.js'
-import { IdleSessionReaper } from '../session-reaper.js'
+import { IdleSessionReaper, type ReapReason } from '../session-reaper.js'
 import { isPermissionMode } from '../../shared/permission-mode.js'
 import {
   assertRemoteSafeConfigPatch,
@@ -194,14 +195,21 @@ export class RemoteBridge implements InteractionSurface {
     this.eventBatcher = createMainEventBatcher((sessionId, event) => {
       this.broadcast({ type: 'event', sessionId, event })
     })
-    this.sessionReaper = new IdleSessionReaper({
-      listCandidates: () =>
-        [...this.activeSessions.entries()]
-          .filter(([, entry]) => !entry.session.isClosed)
-          .map(([sessionId, entry]) => ({ sessionId, lastActivityAt: entry.lastActivityAt })),
-      canReclaim: (sessionId) => this.canReclaimIdleSession(sessionId),
-      reclaim: (sessionId) => this.reclaimIdleSession(sessionId),
-    })
+    this.sessionReaper = new IdleSessionReaper(
+      {
+        listCandidates: () =>
+          [...this.activeSessions.entries()]
+            .filter(([, entry]) => !entry.session.isClosed)
+            .map(([sessionId, entry]) => ({ sessionId, lastActivityAt: entry.lastActivityAt })),
+        canReclaim: (sessionId, reason) => this.canReclaimIdleSession(sessionId, reason),
+        reclaim: (sessionId) => this.reclaimIdleSession(sessionId),
+      },
+      {
+        idleTtlMs: 10 * 60_000,
+        scanIntervalMs: 30_000,
+        maxLiveSessions: 4,
+      },
+    )
     this.sessionReaper.start()
     hub.attachSurface(this)
   }
@@ -348,19 +356,30 @@ export class RemoteBridge implements InteractionSurface {
     return entry
   }
 
-  private async canReclaimIdleSession(sessionId: string): Promise<boolean> {
+  private async canReclaimIdleSession(
+    sessionId: string,
+    reason: ReapReason = 'idle-ttl',
+  ): Promise<boolean> {
     if (this.closing) return false
     const entry = this.activeSessions.get(sessionId)
     if (entry === undefined || entry.session.isClosed) return false
-    if (Date.now() - entry.lastActivityAt < this.sessionReaper.idleTtlMs) return false
+    const minIdleMs = reason === 'capacity' ? 60_000 : this.sessionReaper.idleTtlMs
+    if (Date.now() - entry.lastActivityAt < minIdleMs) return false
     if (entry.turnActive) return false
     if (this.hub.hasPendingForSession(sessionId)) return false
     if ((await entry.session.listCronJobs()).length > 0) return false
-    if ((await entry.session.listBackgroundTasks({ activeOnly: true })).length > 0) return false
+    const activeBgTasks = await entry.session.listBackgroundTasks({ activeOnly: true })
+    if (activeBgTasks.length > 0) {
+      const allHeadless = activeBgTasks.every(
+        (task) =>
+          task.taskId.startsWith('bash-') && isHeadlessBrowserBackgroundCommand(task.command),
+      )
+      if (!allHeadless && Date.now() - entry.lastActivityAt < 30 * 60_000) return false
+    }
     if (this.closing) return false
     const current = this.activeSessions.get(sessionId)
     if (current !== entry || current.session.isClosed) return false
-    if (Date.now() - current.lastActivityAt < this.sessionReaper.idleTtlMs) return false
+    if (Date.now() - current.lastActivityAt < minIdleMs) return false
     if (current.turnActive) return false
     if (this.hub.hasPendingForSession(sessionId)) return false
     return true

@@ -110,6 +110,47 @@ describe('Session lifecycle hooks', () => {
     await expect(session.close()).resolves.toBeUndefined();
   });
 
+  it('stops background tasks on close by default without steering a follow-up turn', async () => {
+    const { sessionDir, workDir } = await hookFixture();
+    const session = new Session({
+      jian: testJian.withCwd(workDir),
+      id: 'session-bg-default-cleanup',
+      homedir: sessionDir,
+      rpc: createSessionRpc(),
+      skills: { explicitDirs: [join(workDir, 'missing-skills')] },
+    });
+    const agent = await session.createMain();
+    const steerSpy = vi.spyOn(agent.turn, 'steer');
+    const { proc, killSpy } = pendingProcess();
+    const taskId = agent.background.register(proc, 'chrome --headless=new', 'default cleanup');
+
+    await session.close();
+
+    expect(killSpy).toHaveBeenCalledWith('SIGTERM');
+    expect(agent.background.getTask(taskId)?.status).toBe('killed');
+    expect(steerSpy).not.toHaveBeenCalled();
+  });
+
+  it('preserves background tasks on close only when keepAliveOnExit is explicitly true', async () => {
+    const { sessionDir, workDir } = await hookFixture();
+    const session = new Session({
+      jian: testJian.withCwd(workDir),
+      id: 'session-bg-keep-alive',
+      homedir: sessionDir,
+      rpc: createSessionRpc(),
+      skills: { explicitDirs: [join(workDir, 'missing-skills')] },
+      background: { keepAliveOnExit: true },
+    });
+    const agent = await session.createMain();
+    const { proc, killSpy } = pendingProcess();
+    const taskId = agent.background.register(proc, 'sleep 60', 'keep alive opt-in');
+
+    await session.close();
+
+    expect(killSpy).not.toHaveBeenCalled();
+    expect(agent.background.getTask(taskId)?.status).toBe('running');
+  });
+
   it('stops background tasks on close when keepAliveOnExit is false', async () => {
     const { sessionDir, workDir } = await hookFixture();
     const session = new Session({

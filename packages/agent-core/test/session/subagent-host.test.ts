@@ -200,6 +200,56 @@ describe('SessionSubagentHost', () => {
     );
   });
 
+  it('silently stops background processes owned by a subagent when it finishes', async () => {
+    const parent = testAgent();
+    parent.configure();
+    const child = testAgent();
+    const steerSpy = vi.spyOn(child.agent.turn, 'steer');
+
+    let resolveExit!: (code: number) => void;
+    const exitPromise = new Promise<number>((resolve) => {
+      resolveExit = resolve;
+    });
+    const killSpy = vi.fn(async () => {
+      resolveExit(143);
+    });
+    const fakeProc = {
+      stdin: { write: () => false, end: () => {} },
+      stdout: { setEncoding: () => {}, on: () => {} },
+      stderr: { setEncoding: () => {}, on: () => {} },
+      pid: 98765,
+      exitCode: null,
+      wait: () => exitPromise,
+      kill: killSpy,
+    };
+    const taskId = child.agent.background.register(
+      fakeProc as never,
+      'chrome --headless=new --remote-debugging-port=9334',
+      'headless test browser',
+    );
+
+    const summary =
+      'Subagent finished verifying the page and returned a detailed summary for the parent agent without needing any further turns. '.repeat(
+        2,
+      );
+    child.mockNextResponse({ type: 'text', text: summary });
+
+    const session = fakeSession(parent.agent, child.agent);
+    const host = new SessionSubagentHost(session, 'main');
+    const handle = await host.spawn('coder', {
+      parentToolCallId: 'call_sub_bg',
+      prompt: 'Run headless verification',
+      description: 'Verify UI',
+      runInBackground: false,
+      signal,
+    });
+    await handle.completion;
+
+    expect(killSpy).toHaveBeenCalledWith('SIGTERM');
+    expect(child.agent.background.getTask(taskId)?.status).toBe('killed');
+    expect(steerSpy).not.toHaveBeenCalled();
+  });
+
   it('runs a child agent turn and returns the last assistant text', async () => {
     const parent = testAgent();
     parent.configure();

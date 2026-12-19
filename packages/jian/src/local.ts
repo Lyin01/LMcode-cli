@@ -111,6 +111,8 @@ class LocalProcess implements JianProcess {
 
   private readonly _child: ChildProcess;
   private _exitCode: number | null = null;
+  private _streamsClosed = false;
+  private _groupSignaled = false;
   private readonly _exitPromise: Promise<number>;
 
   constructor(child: ChildProcess) {
@@ -123,6 +125,10 @@ class LocalProcess implements JianProcess {
     this.stdout = new BufferedReadable(child.stdout);
     this.stderr = new BufferedReadable(child.stderr);
     this.pid = child.pid ?? -1;
+
+    child.once('close', () => {
+      this._streamsClosed = true;
+    });
 
     if (child.exitCode !== null || child.signalCode !== null) {
       this._exitCode = child.exitCode ?? -1;
@@ -150,15 +156,56 @@ class LocalProcess implements JianProcess {
     return this._exitPromise;
   }
 
+  async killProcessGroup(signal?: NodeJS.Signals): Promise<void> {
+    if (this.pid <= 0) return;
+
+    if (isWindows) {
+      // On Windows, `taskkill /T /PID` can still terminate live children while
+      // the root shell is alive. Once the root PID has exited, higher-level
+      // orphan sweepers handle detached grandchildren.
+      if (
+        this._exitCode === null &&
+        this._child.exitCode === null &&
+        this._child.signalCode === null
+      ) {
+        await this.kill(signal ?? 'SIGKILL');
+      }
+      return;
+    }
+
+    // On POSIX, `detached: true` made this child a process-group leader
+    // (pgid === pid). Signal the group at most once so backgrounded
+    // grandchildren (such as headless browsers) cannot outlive the command
+    // without risking signaling a later recycled PID.
+    if (this._groupSignaled) return;
+    this._groupSignaled = true;
+    try {
+      process.kill(-this.pid, signal ?? 'SIGKILL');
+    } catch (error) {
+      const err = error as NodeJS.ErrnoException;
+      if (err.code === 'ESRCH' || err.code === 'EPERM') return;
+      throw error;
+    }
+  }
+
   async kill(signal?: NodeJS.Signals): Promise<void> {
-    // Reject if the process never actually started (spawn failed) or has
-    // already exited (prevents killing a recycled PID on Windows/POSIX).
-    if (
-      this.pid <= 0 ||
+    if (this.pid <= 0) {
+      return;
+    }
+
+    const directChildExited =
       this._exitCode !== null ||
       this._child.exitCode !== null ||
-      this._child.signalCode !== null
-    ) {
+      this._child.signalCode !== null;
+
+    // On POSIX, a shell can exit while a backgrounded grandchild still holds
+    // stdout/stderr pipes open (`!this._streamsClosed`). Signal the process
+    // group before giving up so leaked grandchildren do not keep the command
+    // hanging until timeout or survive after teardown.
+    if (directChildExited) {
+      if (!isWindows && !this._streamsClosed && !this._groupSignaled) {
+        await this.killProcessGroup(signal ?? 'SIGTERM');
+      }
       return;
     }
 
@@ -208,19 +255,24 @@ class LocalProcess implements JianProcess {
     // direct child, so a shell like `bash -c 'sleep 100 & sleep 100'` leaves
     // grandchildren orphaned. `process.kill(-pid, signal)` signals the group
     // (negative pid = process-group id under POSIX kill(2)).
+    const sig = signal ?? 'SIGTERM';
     try {
-      process.kill(-this.pid, signal ?? 'SIGTERM');
+      process.kill(-this.pid, sig);
+      if (sig === 'SIGKILL') this._groupSignaled = true;
     } catch (error) {
       const err = error as NodeJS.ErrnoException;
       // ESRCH = group already gone (child exited + reaped between
       // `wait()` racing spawn + this call). Treat as successful kill.
-      if (err.code === 'ESRCH') return Promise.resolve();
+      if (err.code === 'ESRCH') {
+        this._groupSignaled = true;
+        return Promise.resolve();
+      }
       // EPERM is typically a misconfiguration (e.g. non-detached
       // spawn earlier in the file); fall back to direct `.kill()` so
       // we at least signal the direct child instead of throwing.
       if (err.code === 'EPERM') {
         try {
-          this._child.kill(signal ?? 'SIGTERM');
+          this._child.kill(sig);
         } catch {
           /* best effort */
         }

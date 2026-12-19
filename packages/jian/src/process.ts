@@ -22,4 +22,10 @@ export interface JianProcess {
   wait(): Promise<number>;
   /** Send a signal to the process (defaults to `SIGTERM`). */
   kill(signal?: NodeJS.Signals): Promise<void>;
+  /**
+   * Best-effort termination of any surviving descendants in the process's
+   * process group (POSIX) or process tree (Windows), even right after the
+   * direct shell process has exited.
+   */
+  killProcessGroup?(signal?: NodeJS.Signals): Promise<void>;
 }

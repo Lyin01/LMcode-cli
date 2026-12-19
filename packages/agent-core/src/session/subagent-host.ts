@@ -273,6 +273,10 @@ export class SessionSubagentHost {
         error: message,
       });
       throw error;
+    } finally {
+      // Stop any background processes started by this subagent so completed,
+      // failed, or cancelled subagents never leak headless browsers or servers.
+      await child.background.stopAllSilently('Subagent finished').catch(() => {});
     }
   }
 

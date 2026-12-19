@@ -74,7 +74,7 @@ describe('IdleSessionReaper', () => {
 
     await reaper.runOnce()
 
-    expect(canReclaim).toHaveBeenCalledWith('vetoed')
+    expect(canReclaim).toHaveBeenCalledWith('vetoed', 'idle-ttl')
     expect(reclaimed).toEqual(['ok'])
   })
 
@@ -180,5 +180,51 @@ describe('IdleSessionReaper', () => {
 
   it('exposes the default TTL constant', () => {
     expect(DEFAULT_IDLE_SESSION_TTL_MS).toBe(30 * 60_000)
+  })
+
+  it('evicts oldest excess sessions when maxLiveSessions is exceeded', async () => {
+    const reclaimed: string[] = []
+    const canReclaim = vi.fn(async (sessionId: string) => sessionId !== 'pinned')
+    const reaper = new IdleSessionReaper(
+      {
+        listCandidates: () => [
+          candidate('s1', NOW - 5 * 60_000),
+          candidate('pinned', NOW - 4 * 60_000),
+          candidate('s3', NOW - 3 * 60_000),
+          candidate('s4', NOW - 2 * 60_000),
+          candidate('most-recent', NOW),
+        ],
+        canReclaim,
+        reclaim: async (sessionId) => {
+          reclaimed.push(sessionId)
+        },
+      },
+      { now: () => NOW, maxLiveSessions: 3 },
+    )
+
+    await reaper.runOnce()
+
+    // 5 live sessions with cap 3 → needs to evict 2 oldest eligible sessions ('s1', 's3'),
+    // skipping 'pinned' via veto and never touching 'most-recent'.
+    expect(reclaimed).toEqual(['s1', 's3'])
+    expect(canReclaim).toHaveBeenCalledWith('s1', 'capacity')
+    expect(canReclaim).toHaveBeenCalledWith('pinned', 'capacity')
+    expect(canReclaim).toHaveBeenCalledWith('s3', 'capacity')
+  })
+
+  it('runs onScanComplete after scanning even when no sessions are live', async () => {
+    const onScanComplete = vi.fn(async () => {})
+    const reaper = new IdleSessionReaper(
+      {
+        listCandidates: () => [],
+        canReclaim: async () => true,
+        reclaim: async () => {},
+      },
+      { now: () => NOW, onScanComplete },
+    )
+
+    await reaper.runOnce()
+
+    expect(onScanComplete).toHaveBeenCalledTimes(1)
   })
 })

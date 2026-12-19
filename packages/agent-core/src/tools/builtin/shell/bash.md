@@ -31,6 +31,7 @@ If `run_in_background=true`, the command will be started as a background task an
 - Always quote file paths containing spaces with double quotes (e.g., cd "/path with spaces/")
 - Compose multi-step logic in a single call with `if` / `case` / `for` / `while` control flows.
 - Prefer `run_in_background=true` for long-running builds, tests, watchers, or servers when you need the conversation to continue before the command finishes.
+- Always close headless browsers (Playwright/Puppeteer/Chrome `--headless`) inside `try/finally` before a script exits, and stop temporary background verification tasks with `TaskStop` once verification finishes; lingering headless processes are reaped automatically after commands/turns end.
 
 **Commands available:**
 The following common command categories are usually available. Availability still depends on the host, so when in doubt use `command -v <command>` plus a small smoke test such as `<command> --version` or `<command> -c ...` before relying on it.

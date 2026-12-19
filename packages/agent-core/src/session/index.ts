@@ -40,6 +40,8 @@ import {
 } from '../skill';
 import { SessionSubagentHost } from './subagent-host';
 import type { ToolServices } from '../tools/support/services';
+import { reapOrphanedHeadlessBrowsers } from '../utils/headless-reaper';
+import { closeAllValidationBrowsers } from '../utils/self-healing';
 
 export interface SessionOptions {
   readonly jian: Jian;
@@ -113,6 +115,7 @@ export class Session {
     custom: {},
   };
   private writeMetadataPromise = Promise.resolve();
+  private readonly createdAtMs = Date.now();
   private closing: Promise<void> | undefined;
   private closed = false;
 
@@ -276,9 +279,26 @@ export class Session {
       await this.flushMetadata();
       await this.triggerSessionEnd('exit');
     } finally {
+      const workDirs = Array.from(
+        new Set([
+          this.options.jian.getcwd(),
+          ...Array.from(this.agents.values(), (agent) => agent.config.cwd),
+        ]),
+      );
+      const hasProcessActivity = Array.from(this.agents.values()).some((agent) => {
+        if (agent.background.list(false).length > 0) return true;
+        const counts = agent.usage.stats().toolCallsByName;
+        return (
+          (counts?.['Bash'] ?? 0) > 0 ||
+          (counts?.['Write'] ?? 0) > 0 ||
+          (counts?.['Edit'] ?? 0) > 0 ||
+          (counts?.['MultiEdit'] ?? 0) > 0
+        );
+      });
       try {
         // Release the computer-use slot before shutting the MCP manager down so
         // a failed teardown cannot leave the registration holding the slot.
+        await closeAllValidationBrowsers().catch(() => {});
         await this.computerUse.dispose();
         await this.mcp.shutdown();
       } finally {
@@ -288,6 +308,13 @@ export class Session {
         await Promise.allSettled(
           Array.from(this.agents.values(), (agent) => agent.close()),
         );
+        if (this.options.jian.name === 'local' && hasProcessActivity) {
+          void reapOrphanedHeadlessBrowsers({
+            workDirs,
+            sinceMs: this.createdAtMs - 2_000,
+            force: true,
+          }).catch(() => {});
+        }
         await this.logHandle?.close();
       }
     }
@@ -298,13 +325,13 @@ export class Session {
       env: process.env,
       envKey: BACKGROUND_KEEP_ALIVE_ON_EXIT_ENV,
       configValue: this.options.background?.keepAliveOnExit,
-      defaultValue: true,
+      defaultValue: false,
       parseEnv: parseBooleanEnv,
     });
     if (keepAliveOnExit) return;
     await Promise.all(
       Array.from(this.agents.values(), (agent) =>
-        agent.background.stopAll('Session closed'),
+        agent.background.stopAllSilently('Session closed'),
       ),
     );
   }

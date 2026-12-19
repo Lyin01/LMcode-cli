@@ -1834,6 +1834,62 @@ describe('Agent turn flow', () => {
     `);
     await ctx.expectResumeMatches();
   });
+
+  it('silently stops lingering headless browser background tasks on turn end while preserving dev servers', async () => {
+    const ctx = testAgent();
+    ctx.configure();
+
+    const makePendingProc = () => {
+      let resolveExit!: (code: number) => void;
+      const exitPromise = new Promise<number>((resolve) => {
+        resolveExit = resolve;
+      });
+      const kill = vi.fn(async () => {
+        resolveExit(143);
+      });
+      return {
+        proc: {
+          stdin: { write: () => false, end: () => {} },
+          stdout: { setEncoding: () => {}, on: () => {} },
+          stderr: { setEncoding: () => {}, on: () => {} },
+          pid: 42424,
+          exitCode: null,
+          wait: () => exitPromise,
+          kill,
+        } as never,
+        kill,
+      };
+    };
+
+    const headless = makePendingProc();
+    const devServer = makePendingProc();
+    const headlessId = ctx.agent.background.register(
+      headless.proc,
+      'chrome.exe --headless=new --remote-debugging-port=9334 about:blank',
+      'headless browser',
+    );
+    const devServerId = ctx.agent.background.register(
+      devServer.proc,
+      'npm run dev',
+      'dev server',
+    );
+
+    ctx.mockNextResponse({ type: 'text', text: 'Done verifying the app.' });
+    await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Finish verification' }] });
+    await ctx.untilTurnEnd();
+
+    // Headless browser task was automatically stopped without steering a second turn.
+    expect(headless.kill).toHaveBeenCalledWith('SIGTERM');
+    expect(ctx.agent.background.getTask(headlessId)?.status).toBe('killed');
+    expect(ctx.llmCalls).toHaveLength(1);
+
+    // Interactive dev server remains running during the session.
+    expect(devServer.kill).not.toHaveBeenCalled();
+    expect(ctx.agent.background.getTask(devServerId)?.status).toBe('running');
+
+    // Clean up dev server task before test ends.
+    await ctx.agent.background.stopSilently(devServerId, 'test cleanup');
+  });
 });
 
 function bashCall(): ToolCall {

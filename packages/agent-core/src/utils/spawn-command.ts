@@ -26,7 +26,16 @@ const WINDOWS_TASKKILL_TIMEOUT_MS = 1_500;
 const WINDOWS_TASKKILL_QUEUE_TIMEOUT_MS = 5_000;
 const WINDOWS_TASKKILL_LOCK_RETRY_MS = 50;
 const WINDOWS_CHILD_CLOSE_TIMEOUT_MS = 250;
+const POSIX_PGREP_TIMEOUT_MS = 1_500;
+const POSIX_DESCENDANT_MAX_DEPTH = 8;
 const WINDOWS_TASKKILL_LOCK_TARGET = join(tmpdir(), 'lmcode-taskkill');
+
+function resolveTaskkillExecutable(): string {
+  const systemRoot = process.env['SystemRoot']?.trim();
+  return systemRoot && systemRoot.length > 0
+    ? `${systemRoot}\\System32\\taskkill.exe`
+    : 'taskkill.exe';
+}
 
 /**
  * Map a Jian `Environment.osKind` ('Windows' | 'Linux' | 'macOS' | raw
@@ -133,28 +142,125 @@ async function runTaskkill(pid: number): Promise<boolean> {
 }
 
 /**
- * Terminate a process tree when only its root PID is known — the owning
- * `ChildProcess` handle lives inside a third-party transport (the MCP SDK
- * stdio client wires it internally). Windows-only: without the handle there
- * is no safe way to signal a process group, and the direct-child kill the
- * caller performs afterwards covers the remaining platforms.
+ * Terminate a process tree when only its root PID is known — for example when
+ * the owning `ChildProcess` handle lives inside a third-party transport (MCP
+ * SDK stdio client) or Playwright's `Browser.process()`.
  *
- * Launcher shims (uv / npm / cmd) keep the real server alive as a grandchild,
- * so a direct-child kill alone orphans the server on every teardown.
+ * Launcher shims (`uv` / `npm` / `cmd` / `npx`) and headless Chromium spawn
+ * multi-process trees (GPU, renderer, utility, crashpad), so killing only the
+ * direct PID orphans descendants on teardown.
+ * - On Windows, runs serialized `taskkill.exe /T /F /PID <pid>`.
+ * - On POSIX, recursively collects descendants via `pgrep -P` and terminates
+ *   descendants bottom-up before signaling the root PID (`SIGTERM` → grace →
+ *   `SIGKILL`).
  */
 export async function terminateProcessTreeByPid(
   pid: number,
   platform: NodeJS.Platform = process.platform,
 ): Promise<boolean> {
-  if (platform !== 'win32') return false;
-  return runTaskkill(pid);
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (platform === 'win32') {
+    return runTaskkill(pid);
+  }
+  return terminatePosixProcessTreeByPid(pid);
+}
+
+async function terminatePosixProcessTreeByPid(rootPid: number): Promise<boolean> {
+  const descendants = await collectPosixDescendants(rootPid);
+  // Signal deepest descendants first so children cannot respawn before parent exits.
+  const targets = [...descendants.reverse(), rootPid];
+  let anySignaled = false;
+  for (const targetPid of targets) {
+    if (signalPid(targetPid, 'SIGTERM')) anySignaled = true;
+  }
+  if (!anySignaled) return false;
+
+  await sleep(KILL_GRACE_MS);
+
+  for (const targetPid of targets) {
+    signalPid(targetPid, 'SIGKILL');
+  }
+  return true;
+}
+
+function signalPid(pid: number, signal: NodeJS.Signals): boolean {
+  try {
+    process.kill(pid, signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function collectPosixDescendants(rootPid: number): Promise<number[]> {
+  const visited = new Set<number>([rootPid]);
+  const ordered: number[] = [];
+  let frontier: number[] = [rootPid];
+
+  for (let depth = 0; depth < POSIX_DESCENDANT_MAX_DEPTH && frontier.length > 0; depth += 1) {
+    const nextFrontier: number[] = [];
+    for (const parentPid of frontier) {
+      const children = await listPosixChildPids(parentPid);
+      for (const childPid of children) {
+        if (childPid > 0 && !visited.has(childPid)) {
+          visited.add(childPid);
+          ordered.push(childPid);
+          nextFrontier.push(childPid);
+        }
+      }
+    }
+    frontier = nextFrontier;
+  }
+  return ordered;
+}
+
+function listPosixChildPids(parentPid: number): Promise<number[]> {
+  return new Promise((resolve) => {
+    let child: ChildProcess;
+    try {
+      child = spawn('pgrep', ['-P', String(parentPid)], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+    } catch {
+      resolve([]);
+      return;
+    }
+
+    let output = '';
+    let settled = false;
+    let timeout: NodeJS.Timeout | undefined;
+    const finish = (pids: number[]): void => {
+      if (settled) return;
+      settled = true;
+      if (timeout !== undefined) clearTimeout(timeout);
+      resolve(pids);
+    };
+
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      output += chunk;
+    });
+    child.once('error', () => finish([]));
+    child.once('close', () => {
+      const pids = output
+        .split(/\s+/)
+        .map((token) => Number.parseInt(token, 10))
+        .filter((pid) => Number.isInteger(pid) && pid > 0);
+      finish(pids);
+    });
+    timeout = setTimeout(() => {
+      killDirectly(child);
+      finish([]);
+    }, POSIX_PGREP_TIMEOUT_MS);
+    timeout.unref();
+  });
 }
 
 function runTaskkillUnlocked(pid: number): Promise<boolean> {
   return new Promise((resolve) => {
     let killer: ChildProcess;
     try {
-      killer = spawn('taskkill.exe', ['/T', '/F', '/PID', String(pid)], {
+      killer = spawn(resolveTaskkillExecutable(), ['/T', '/F', '/PID', String(pid)], {
         stdio: 'ignore',
         windowsHide: true,
       });

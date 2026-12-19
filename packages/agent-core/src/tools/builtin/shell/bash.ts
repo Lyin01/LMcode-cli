@@ -35,6 +35,10 @@ import type { BuiltinTool } from '../../../agent/tool';
 import { ToolAccesses } from '../../../loop/tool-access';
 import type { ExecutableToolResult, ToolExecution } from '../../../loop/types';
 import { isUnrestrictedMode } from '../../../config/unrestricted';
+import {
+  isHeadlessBrowserCommand,
+  reapOrphanedHeadlessBrowsers,
+} from '../../../utils/headless-reaper';
 import { renderPrompt } from '../../../utils/render-prompt';
 import type { BackgroundProcessManager, BackgroundTaskReservation } from '../../background/manager';
 import { toInputJsonSchema } from '../../support/input-schema';
@@ -448,11 +452,12 @@ export class BashTool implements BuiltinTool<BashInput> {
     }
 
     const timeoutMs = normalizeTimeoutMs(args.timeout, false);
+    const commandStartedAt = Date.now();
+    const effectiveCwd = this.resolveEffectiveCwd(args.cwd);
 
     let proc: JianProcess;
     const command = this.isWindowsBash ? rewriteWindowsNullRedirect(args.command) : args.command;
     try {
-      const effectiveCwd = this.resolveEffectiveCwd(args.cwd);
       proc = await this.spawn(effectiveCwd, command);
     } catch (error) {
       return {
@@ -523,6 +528,20 @@ export class BashTool implements BuiltinTool<BashInput> {
     } finally {
       clearTimeout(timeoutHandle);
       signal.removeEventListener('abort', onAbort);
+      // Sweep any backgrounded grandchildren spawned by a foreground shell
+      // command (e.g. `chrome --headless ... &` or an unclosed Playwright test)
+      // so they cannot outlive the completed command and leak memory.
+      if (!this.isWindowsBash) {
+        await proc.killProcessGroup?.('SIGKILL').catch(() => {});
+      } else if (
+        this.jian.name === 'local' &&
+        (stopReason !== undefined || isHeadlessBrowserCommand(args.command))
+      ) {
+        void reapOrphanedHeadlessBrowsers({
+          workDirs: [effectiveCwd, this.cwd],
+          sinceMs: commandStartedAt - 2_000,
+        }).catch(() => {});
+      }
     }
   }
 

@@ -90,5 +90,14 @@ export type {
   ExtractedDocumentText,
 } from '@lmcode-cli/agent-core';
 
+// Headless browser & orphaned process reclamation — shared across CLI and Desktop.
+export {
+  closeAllValidationBrowsers,
+  isHeadlessBrowserBackgroundCommand,
+  isHeadlessBrowserCommand,
+  reapOrphanedHeadlessBrowsers,
+} from '@lmcode-cli/agent-core';
+export type { ReapHeadlessOptions, ReapHeadlessResult } from '@lmcode-cli/agent-core';
+
 export * from './events';
 export type * from './types';

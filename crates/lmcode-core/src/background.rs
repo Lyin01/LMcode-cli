@@ -74,6 +74,8 @@ struct TaskEntry {
     finished_at: Option<u64>,
     pid: Option<u32>,
     stop_reason: Option<String>,
+    #[cfg(windows)]
+    job: Option<crate::win_job::WinJobGuard>,
 }
 
 impl TaskEntry {
@@ -156,6 +158,8 @@ impl BackgroundTaskManager {
             .spawn()
             .map_err(|error| format!("failed to start command: {error}"))?;
         let pid = child.id();
+        #[cfg(windows)]
+        let job = pid.and_then(crate::win_job::WinJobGuard::assign);
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
@@ -170,6 +174,8 @@ impl BackgroundTaskManager {
             finished_at: None,
             pid,
             stop_reason: None,
+            #[cfg(windows)]
+            job,
         };
         self.tasks
             .lock()
@@ -183,25 +189,38 @@ impl BackgroundTaskManager {
         let wait_id = id.clone();
         tokio::spawn(async move {
             let exit = child.wait().await;
-            let mut tasks = manager.tasks.lock().expect("background tasks lock");
-            if let Some(entry) = tasks.get_mut(&wait_id)
-                && entry.status == BackgroundStatus::Running
+            #[cfg(windows)]
+            let mut finished_job = None;
             {
-                match exit {
-                    Ok(status) if status.success() => {
-                        entry.status = BackgroundStatus::Completed;
-                        entry.exit_code = status.code();
+                let mut tasks = manager.tasks.lock().expect("background tasks lock");
+                if let Some(entry) = tasks.get_mut(&wait_id) {
+                    #[cfg(windows)]
+                    {
+                        finished_job = entry.job.take();
                     }
-                    Ok(status) => {
-                        entry.status = BackgroundStatus::Failed;
-                        entry.exit_code = status.code();
-                    }
-                    Err(_) => {
-                        entry.status = BackgroundStatus::Failed;
+                    if entry.status == BackgroundStatus::Running {
+                        match exit {
+                            Ok(status) if status.success() => {
+                                entry.status = BackgroundStatus::Completed;
+                                entry.exit_code = status.code();
+                            }
+                            Ok(status) => {
+                                entry.status = BackgroundStatus::Failed;
+                                entry.exit_code = status.code();
+                            }
+                            Err(_) => {
+                                entry.status = BackgroundStatus::Failed;
+                            }
+                        }
+                        entry.finished_at = Some(now_millis());
                     }
                 }
-                entry.finished_at = Some(now_millis());
             }
+            // Drop the Win32 Job Object after releasing the mutex so any
+            // leaked grandchildren (e.g. headless Chromium) are terminated
+            // immediately when the background command exits.
+            #[cfg(windows)]
+            drop(finished_job);
         });
 
         if let Some(stdout) = stdout {
@@ -239,6 +258,23 @@ impl BackgroundTaskManager {
     /// Stop a running task and record why. Already-terminal tasks are an error;
     /// the caller reports their current state instead.
     pub fn stop(&self, id: &str, reason: &str) -> Result<BackgroundTaskInfo, String> {
+        #[cfg(windows)]
+        let (pid, job, info) = {
+            let mut tasks = self.tasks.lock().expect("background tasks lock");
+            let entry = tasks
+                .get_mut(id)
+                .ok_or_else(|| format!("unknown background task `{id}`"))?;
+            if entry.status != BackgroundStatus::Running {
+                return Err(format!("task `{id}` is not running"));
+            }
+            let pid = entry.pid;
+            let job = entry.job.take();
+            entry.status = BackgroundStatus::Killed;
+            entry.stop_reason = Some(reason.to_string());
+            entry.finished_at = Some(now_millis());
+            (pid, job, entry.info(id))
+        };
+        #[cfg(not(windows))]
         let (pid, info) = {
             let mut tasks = self.tasks.lock().expect("background tasks lock");
             let entry = tasks
@@ -253,7 +289,13 @@ impl BackgroundTaskManager {
             entry.finished_at = Some(now_millis());
             (pid, entry.info(id))
         };
-        if let Some(pid) = pid {
+        #[cfg(windows)]
+        let had_job = job.is_some();
+        #[cfg(not(windows))]
+        let had_job = false;
+        #[cfg(windows)]
+        drop(job);
+        if !had_job && let Some(pid) = pid {
             kill_process_tree(pid);
         }
         Ok(info)
@@ -261,6 +303,22 @@ impl BackgroundTaskManager {
 
     /// Kill a running task (process tree included).
     pub fn kill(&self, id: &str) -> Result<(), String> {
+        #[cfg(windows)]
+        let (pid, job) = {
+            let mut tasks = self.tasks.lock().expect("background tasks lock");
+            let entry = tasks
+                .get_mut(id)
+                .ok_or_else(|| format!("unknown background task `{id}`"))?;
+            if entry.status != BackgroundStatus::Running {
+                return Err(format!("task `{id}` is not running"));
+            }
+            let pid = entry.pid;
+            let job = entry.job.take();
+            entry.status = BackgroundStatus::Killed;
+            entry.finished_at = Some(now_millis());
+            (pid, job)
+        };
+        #[cfg(not(windows))]
         let pid = {
             let mut tasks = self.tasks.lock().expect("background tasks lock");
             let entry = tasks
@@ -274,7 +332,13 @@ impl BackgroundTaskManager {
             entry.finished_at = Some(now_millis());
             pid
         };
-        if let Some(pid) = pid {
+        #[cfg(windows)]
+        let had_job = job.is_some();
+        #[cfg(not(windows))]
+        let had_job = false;
+        #[cfg(windows)]
+        drop(job);
+        if !had_job && let Some(pid) = pid {
             kill_process_tree(pid);
         }
         Ok(())
@@ -282,6 +346,8 @@ impl BackgroundTaskManager {
 
     /// Stop every currently running background task (used on thread delete and server shutdown).
     pub fn stop_all(&self, reason: &str) {
+        #[cfg(windows)]
+        let mut jobs = Vec::new();
         let pids: Vec<u32> = {
             let mut tasks = self.tasks.lock().expect("background tasks lock");
             let now = now_millis();
@@ -291,16 +357,33 @@ impl BackgroundTaskManager {
                     entry.status = BackgroundStatus::Killed;
                     entry.stop_reason = Some(reason.to_string());
                     entry.finished_at = Some(now);
-                    if let Some(pid) = entry.pid {
+                    #[cfg(windows)]
+                    let had_job = if let Some(job) = entry.job.take() {
+                        jobs.push(job);
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(not(windows))]
+                    let had_job = false;
+                    if !had_job && let Some(pid) = entry.pid {
                         pids.push(pid);
                     }
                 }
             }
             pids
         };
+        #[cfg(windows)]
+        drop(jobs);
         for pid in pids {
             kill_process_tree(pid);
         }
+    }
+}
+
+impl Drop for BackgroundTaskManager {
+    fn drop(&mut self) {
+        self.stop_all("BackgroundTaskManager dropped");
     }
 }
 
