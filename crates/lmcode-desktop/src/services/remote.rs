@@ -367,9 +367,10 @@ async fn api_approve(
     if let Err(code) = check_auth(&ctx, &headers, q.token.as_deref()) {
         return code;
     }
-    let _ = ctx
-        .commands
-        .send(RuntimeCommand::RespondApproval { allow: body.allow });
+    let _ = ctx.commands.send(RuntimeCommand::RespondApproval {
+        session_id: None,
+        allow: body.allow,
+    });
     StatusCode::OK
 }
 

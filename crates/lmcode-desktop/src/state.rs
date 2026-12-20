@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use iced::widget::{image, markdown, qr_code, scrollable, text_editor};
 use lmcode_core::background::BackgroundTaskInfo;
@@ -114,6 +115,58 @@ pub enum SettingsTab {
     Updates,
 }
 
+/// Live multitasking status badge shown on sidebar sessions & Tasks panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionActivity {
+    Running,
+    WaitingApproval,
+    WaitingQuestion,
+    CompletedUnread,
+    FailedUnread,
+}
+
+impl SessionActivity {
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Running | Self::WaitingApproval | Self::WaitingQuestion
+        )
+    }
+
+    pub fn sort_rank(self) -> u8 {
+        match self {
+            Self::WaitingApproval => 0,
+            Self::WaitingQuestion => 1,
+            Self::Running => 2,
+            Self::FailedUnread => 3,
+            Self::CompletedUnread => 4,
+        }
+    }
+}
+
+/// Summary row for the sidebar "进行中的任务" strip and Tasks panel.
+#[derive(Debug, Clone)]
+pub struct ParallelSessionSummary {
+    pub session_id: String,
+    pub title: String,
+    pub work_dir: PathBuf,
+    pub model: String,
+    pub activity: SessionActivity,
+    pub is_focused: bool,
+}
+
+/// Live in-memory buffer for a non-focused session running or cached in the background.
+pub struct BackgroundSessionBuffer {
+    pub snapshot: SessionSnapshot,
+    pub messages: Vec<ChatEntry>,
+    pub turn_running: bool,
+    pub retry_banner: Option<String>,
+    pub pending_approval: Option<PendingApproval>,
+    pub pending_question: Option<PendingQuestionState>,
+    pub composer_draft: String,
+    pub activity: Option<SessionActivity>,
+}
+
 #[derive(Debug)]
 pub enum ChatEntry {
     User {
@@ -126,6 +179,9 @@ pub enum ChatEntry {
         markdown: Box<markdown::Content>,
         thinking: String,
         thinking_expanded: bool,
+        thinking_user_toggled: bool,
+        thinking_started_at: Option<Instant>,
+        thinking_duration_ms: Option<u64>,
     },
     ToolCall {
         id: String,
@@ -166,7 +222,29 @@ impl ChatEntry {
                 raw_text: bubble.text,
                 thinking: bubble.thinking,
                 thinking_expanded: false,
+                thinking_user_toggled: false,
+                thinking_started_at: None,
+                thinking_duration_ms: None,
             },
+        }
+    }
+
+    /// Seal thinking timer and auto-collapse (unless the user explicitly toggled it).
+    pub fn finalize_thinking(&mut self) {
+        if let Self::Assistant {
+            thinking_started_at,
+            thinking_duration_ms,
+            thinking_expanded,
+            thinking_user_toggled,
+            ..
+        } = self
+        {
+            if let Some(started) = thinking_started_at.take() {
+                *thinking_duration_ms = Some(started.elapsed().as_millis() as u64);
+            }
+            if !*thinking_user_toggled {
+                *thinking_expanded = false;
+            }
         }
     }
 }
@@ -255,6 +333,8 @@ pub enum Message {
 
     // ── Session lifecycle ───────────────────────────────────────
     NewSession,
+    OpenNewWindow,
+    CancelSessionTurn(String),
     PickProjectDirectory,
     ProjectDirectoryPicked(Option<PathBuf>),
     SelectProjectWorkDir(String),
@@ -429,6 +509,7 @@ pub enum Message {
 pub enum ShortcutAction {
     ToggleSidebar,
     NewSession,
+    NewWindow,
     OpenSettings,
     ToggleGit,
     ToggleTerminal,
@@ -459,11 +540,14 @@ pub struct App {
     pub messages: Vec<ChatEntry>,
     pub composer: text_editor::Content,
     pub chat_stick_to_bottom: bool,
+    pub last_chat_scroll_y: f32,
     pub pending_attachments: Vec<PendingAttachment>,
     pub turn_running: bool,
     pub retry_banner: Option<String>,
     pub pending_approval: Option<PendingApproval>,
     pub pending_question: Option<PendingQuestionState>,
+    /// Live background session buffers (running, waiting, or warm-cached) keyed by `session_id`.
+    pub bg_sessions: HashMap<String, BackgroundSessionBuffer>,
     pub slash_palette_open: bool,
     pub goal_bar_open: bool,
     pub goal_draft: String,
@@ -570,10 +654,106 @@ impl App {
     }
 
     pub fn running_tasks_count(&self) -> usize {
-        self.tasks
+        let bg_shells = self
+            .tasks
             .iter()
             .filter(|t| !t.status.is_terminal())
-            .count()
+            .count();
+        bg_shells + self.parallel_running_count()
+    }
+
+    pub fn focused_session_activity(&self) -> Option<SessionActivity> {
+        if self.pending_approval.is_some() {
+            Some(SessionActivity::WaitingApproval)
+        } else if self.pending_question.is_some() {
+            Some(SessionActivity::WaitingQuestion)
+        } else if self.turn_running {
+            Some(SessionActivity::Running)
+        } else {
+            None
+        }
+    }
+
+    pub fn session_activity(&self, session_id: &str) -> Option<SessionActivity> {
+        if !self.snapshot.session_id.is_empty() && self.snapshot.session_id == session_id {
+            return self.focused_session_activity();
+        }
+        self.bg_sessions.get(session_id).and_then(|bg| {
+            if bg.pending_approval.is_some() {
+                Some(SessionActivity::WaitingApproval)
+            } else if bg.pending_question.is_some() {
+                Some(SessionActivity::WaitingQuestion)
+            } else if bg.turn_running {
+                Some(SessionActivity::Running)
+            } else {
+                bg.activity
+            }
+        })
+    }
+
+    pub fn parallel_running_count(&self) -> usize {
+        let mut n = usize::from(
+            self.focused_session_activity()
+                .is_some_and(SessionActivity::is_active),
+        );
+        for (sid, bg) in &self.bg_sessions {
+            if sid == &self.snapshot.session_id {
+                continue;
+            }
+            if bg.turn_running || bg.pending_approval.is_some() || bg.pending_question.is_some() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    pub fn has_any_running_turn(&self) -> bool {
+        self.turn_running
+            || self.bg_sessions.values().any(|bg| bg.turn_running)
+            || self.terminal_running
+    }
+
+    /// Ordered list of active/waiting/unread parallel sessions for the sidebar strip & Tasks panel.
+    pub fn parallel_sessions_summary(&self) -> Vec<ParallelSessionSummary> {
+        let mut rows = Vec::new();
+        if !self.snapshot.session_id.is_empty()
+            && let Some(act) = self.focused_session_activity()
+        {
+            rows.push(ParallelSessionSummary {
+                session_id: self.snapshot.session_id.clone(),
+                title: self.snapshot.title.clone(),
+                work_dir: self.snapshot.work_dir.clone(),
+                model: self.snapshot.model.clone(),
+                activity: act,
+                is_focused: true,
+            });
+        }
+        for (sid, bg) in &self.bg_sessions {
+            if sid == &self.snapshot.session_id {
+                continue;
+            }
+            let act = if bg.pending_approval.is_some() {
+                Some(SessionActivity::WaitingApproval)
+            } else if bg.pending_question.is_some() {
+                Some(SessionActivity::WaitingQuestion)
+            } else if bg.turn_running {
+                Some(SessionActivity::Running)
+            } else {
+                bg.activity
+            };
+            if let Some(activity) = act {
+                rows.push(ParallelSessionSummary {
+                    session_id: sid.clone(),
+                    title: bg.snapshot.title.clone(),
+                    work_dir: bg.snapshot.work_dir.clone(),
+                    model: bg.snapshot.model.clone(),
+                    activity,
+                    is_focused: false,
+                });
+            }
+        }
+        rows.sort_by_key(|r| (r.activity.sort_rank(), !r.is_focused));
+        rows
     }
 
     pub fn apply_system_actions(&mut self, actions: Vec<SystemAction>) -> iced::Task<Message> {
@@ -601,6 +781,9 @@ impl App {
                         ])
                     }));
                     tasks.push(iced::Task::done(Message::NewSession));
+                }
+                SystemAction::NewWindow => {
+                    tasks.push(iced::Task::done(Message::OpenNewWindow));
                 }
                 SystemAction::OpenSettings => {
                     self.active_panel = Some(RightPanel::Settings);

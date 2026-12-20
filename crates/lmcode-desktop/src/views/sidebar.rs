@@ -14,10 +14,11 @@ use lmcode_core::session::SessionState;
 
 use crate::services::updater::{CURRENT_VERSION, UpdateStatus};
 use crate::services::window_state::normalize_project_key;
-use crate::state::{App, Message, RightPanel, SidebarTab};
+use crate::state::{App, Message, RightPanel, SessionActivity, SidebarTab};
 use crate::theme::{self, ThemeMode};
 use crate::views::{
-    ProjectChoice, icons, relative_time_label, short_dir_name, tab_chip, truncate_display_width,
+    ProjectChoice, icons, relative_time_label, short_dir_name, status_pill, tab_chip,
+    truncate_display_width,
 };
 
 const MAX_RECENT_VISIBLE: usize = 80;
@@ -34,15 +35,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
         icons::MOON
     };
     let brand_bar = row![
-        icons::icon(icons::LOGO_MARK, 18.0, t.text_primary),
+        icons::icon(icons::LOGO_MARK, 18.0, t.claude_accent),
         text("LMCODE").size(14.5).color(t.text_primary),
         space::horizontal(),
+        button(icons::icon(icons::NEW_WINDOW, 14.0, t.text_muted))
+            .padding([5, 6])
+            .style(theme::ghost_button(mode, false))
+            .on_press(Message::OpenNewWindow),
         button(icons::icon(theme_icon, 14.5, t.text_muted))
             .padding([5, 6])
             .style(theme::ghost_button(mode, false))
             .on_press(Message::ToggleTheme),
     ]
-    .spacing(8)
+    .spacing(4)
     .padding([2, 4])
     .align_y(Alignment::Center);
 
@@ -349,20 +354,92 @@ pub fn view(app: &App) -> Element<'_, Message> {
     ]
     .spacing(2);
 
-    let sidebar_content = column![
-        brand_bar,
-        action_row,
-        project_picker,
-        search_box,
-        list_header,
-        sessions_scroll,
-        rule::horizontal(1).style(theme::subtle_rule(mode)),
-        bottom_nav,
-    ]
-    .spacing(8)
-    .padding([10, 10])
-    .width(Length::Fill)
-    .height(Length::Fill);
+    let mut sidebar_content = column![brand_bar, action_row, project_picker, search_box,]
+        .spacing(8)
+        .padding([10, 10])
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    // Claude Desktop style parallel running/waiting/unread tasks quick-switcher
+    let parallel_rows = app.parallel_sessions_summary();
+    if !parallel_rows.is_empty() {
+        let mut active_col = column![
+            row![
+                text(format!("并行任务 ({})", parallel_rows.len()))
+                    .size(11)
+                    .color(t.text_muted),
+                space::horizontal(),
+                button(text("+ 新窗口").size(10.5).color(t.claude_accent))
+                    .padding([1, 5])
+                    .style(theme::ghost_button(mode, false))
+                    .on_press(Message::OpenNewWindow),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(3);
+
+        for item in parallel_rows.into_iter().take(4) {
+            let (badge_txt, bg, fg) = match item.activity {
+                SessionActivity::Running => ("运行中", t.claude_accent_soft, t.claude_accent),
+                SessionActivity::WaitingApproval => ("待审批", t.warning_soft, t.warning),
+                SessionActivity::WaitingQuestion => ("待回复", t.warning_soft, t.warning),
+                SessionActivity::CompletedUnread => ("已完成", t.success_soft, t.success),
+                SessionActivity::FailedUnread => ("失败", t.error_soft, t.error),
+            };
+            let title_disp = truncate_display_width(&item.title, 12);
+            let mut item_row = row![
+                button(
+                    row![
+                        status_pill(badge_txt.to_string(), bg, fg, fg),
+                        text(title_disp)
+                            .size(11.5)
+                            .wrapping(text::Wrapping::None)
+                            .color(if item.is_focused {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            }),
+                        space::horizontal(),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                )
+                .width(Length::Fill)
+                .padding([4, 6])
+                .style(theme::ghost_button(mode, item.is_focused))
+                .on_press(Message::ResumeSession(
+                    item.work_dir.clone(),
+                    item.session_id.clone(),
+                )),
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center);
+
+            if item.activity.is_active() {
+                item_row = item_row.push(
+                    button(icons::icon(icons::SQUARE_STOP, 10.0, t.error))
+                        .padding([4, 5])
+                        .style(theme::ghost_button(mode, false))
+                        .on_press(Message::CancelSessionTurn(item.session_id)),
+                );
+            }
+            active_col = active_col.push(item_row);
+        }
+
+        sidebar_content = sidebar_content.push(
+            container(active_col)
+                .width(Length::Fill)
+                .padding([6, 8])
+                .style(theme::quiet_card(mode, 9.0)),
+        );
+    }
+
+    sidebar_content = sidebar_content
+        .push(list_header)
+        .push(sessions_scroll)
+        .push(rule::horizontal(1).style(theme::subtle_rule(mode)))
+        .push(bottom_nav);
 
     container(sidebar_content)
         .width(Length::Fixed(258.0))
@@ -411,17 +488,36 @@ fn session_row<'a>(app: &'a App, s: &'a SessionState, pinned: bool) -> Element<'
     let display_title = truncate_display_width(raw_title, max_cols);
     let ts = relative_time_label(&s.updated_at);
 
-    let icon_color = if pinned {
-        t.warning
-    } else if active {
-        t.text_primary
-    } else {
-        t.text_muted
+    let activity = app.session_activity(&s.id);
+    let icon_color = match activity {
+        Some(SessionActivity::Running) => t.claude_accent,
+        Some(SessionActivity::WaitingApproval | SessionActivity::WaitingQuestion) => t.warning,
+        Some(SessionActivity::CompletedUnread) => t.success,
+        Some(SessionActivity::FailedUnread) => t.error,
+        None if pinned => t.warning,
+        None if active => t.text_primary,
+        None => t.text_muted,
     };
     let icon_bytes = if pinned {
         icons::PIN
     } else {
         icons::MESSAGE_SQUARE
+    };
+    let right_meta: Element<'a, Message> = match activity {
+        Some(SessionActivity::Running) => text("●").size(11).color(t.claude_accent).into(),
+        Some(SessionActivity::WaitingApproval | SessionActivity::WaitingQuestion) => text("!")
+            .size(11.5)
+            .font(theme::mono_font())
+            .color(t.warning)
+            .into(),
+        Some(SessionActivity::CompletedUnread) => text("✓").size(11).color(t.success).into(),
+        Some(SessionActivity::FailedUnread) => text("!").size(11.5).color(t.error).into(),
+        None => text(ts)
+            .size(10.5)
+            .font(theme::mono_font())
+            .wrapping(text::Wrapping::None)
+            .color(t.text_muted)
+            .into(),
     };
 
     let main_btn = button(
@@ -436,11 +532,7 @@ fn session_row<'a>(app: &'a App, s: &'a SessionState, pinned: bool) -> Element<'
                     t.text_secondary
                 }),
             space::horizontal(),
-            text(ts)
-                .size(10.5)
-                .font(theme::mono_font())
-                .wrapping(text::Wrapping::None)
-                .color(t.text_muted),
+            right_meta,
         ]
         .spacing(6)
         .align_y(Alignment::Center)

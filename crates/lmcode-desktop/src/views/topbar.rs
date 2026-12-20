@@ -69,6 +69,29 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     header_row = header_row.push(space::horizontal());
 
+    // Live parallel sessions pill (always visible even when sidebar is collapsed)
+    let parallel_count = app.parallel_running_count();
+    if parallel_count > 0 {
+        let label = if parallel_count > 1 {
+            format!("● {parallel_count} 并行任务")
+        } else if !app.turn_running {
+            "● 1 后台运行".to_string()
+        } else {
+            "● 运行中".to_string()
+        };
+        header_row = header_row.push(
+            button(status_pill(
+                label,
+                t.claude_accent_soft,
+                t.claude_accent,
+                t.claude_accent,
+            ))
+            .padding([2, 3])
+            .style(theme::ghost_button(mode, false))
+            .on_press(Message::TogglePanel(RightPanel::Tasks)),
+        );
+    }
+
     // Contextual conversation actions only when messages exist
     if has_messages {
         header_row = header_row
@@ -166,6 +189,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 app.goal_bar_open || app.snapshot.goal.is_some(),
             ))
             .on_press(Message::ToggleGoalBar),
+        )
+        .push(
+            button(icons::icon(icons::NEW_WINDOW, 14.0, t.text_muted))
+                .padding([6, 7])
+                .style(theme::ghost_button(mode, false))
+                .on_press(Message::OpenNewWindow),
         )
         .push(
             button(icons::icon(icons::KEYBOARD, 14.5, t.text_muted))

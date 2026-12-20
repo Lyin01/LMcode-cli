@@ -39,6 +39,8 @@ pub struct DesktopState {
     pub last_work_dir: Option<String>,
     #[serde(default)]
     pub last_session_id: Option<String>,
+    #[serde(default)]
+    pub default_thinking: Option<String>,
 }
 
 fn default_width() -> f32 {
@@ -64,6 +66,7 @@ impl Default for DesktopState {
             recent_projects: Vec::new(),
             last_work_dir: None,
             last_session_id: None,
+            default_thinking: None,
         }
     }
 }
@@ -96,9 +99,11 @@ impl DesktopState {
             let _ = std::fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
+            // PID-unique temp file so multiple concurrent desktop windows never collide on write.
+            let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
             if std::fs::write(&tmp, json).is_ok() {
                 let _ = std::fs::rename(&tmp, &path);
+                let _ = std::fs::remove_file(&tmp);
             }
         }
     }

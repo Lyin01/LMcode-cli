@@ -76,6 +76,7 @@ impl ChatProvider for ResponsesProvider {
     ) -> Result<StreamedMessage, LlmError> {
         let body = build_request_body_with_options(
             &self.model,
+            &self.base_url,
             system_prompt,
             tools,
             history,
@@ -377,11 +378,20 @@ fn build_request_body(
     tools: &[Tool],
     history: &[Message],
 ) -> Value {
-    build_request_body_with_options(model, system_prompt, tools, history, None, None)
+    build_request_body_with_options(
+        model,
+        DEFAULT_BASE_URL,
+        system_prompt,
+        tools,
+        history,
+        None,
+        None,
+    )
 }
 
 fn build_request_body_with_options(
     model: &str,
+    base_url: &str,
     system_prompt: &str,
     tools: &[Tool],
     history: &[Message],
@@ -397,20 +407,17 @@ fn build_request_body_with_options(
     if let Some(max_out) = max_output_size.filter(|&v| v > 0) {
         body["max_output_tokens"] = json!(max_out);
     }
-    if let Some(effort) =
-        thinking_effort
-            .map(str::trim)
-            .and_then(|e| match e.to_ascii_lowercase().as_str() {
-                "low" => Some("low"),
-                "medium" | "med" => Some("medium"),
-                "high" | "xhigh" | "max" => Some("high"),
-                _ => None,
-            })
-    {
+    let mut effort = thinking_effort
+        .and_then(|e| super::gateway_aware_reasoning_effort(e, model, Some(base_url)));
+    if effort.is_none() && super::is_glm5_model(model) {
+        effort = Some("low");
+    }
+    if let Some(effort) = effort {
         body["reasoning"] = json!({
             "effort": effort,
             "summary": "auto",
         });
+        body["include"] = json!(["reasoning.encrypted_content"]);
     }
     if !system_prompt.is_empty() {
         body["instructions"] = json!(system_prompt);
@@ -472,6 +479,30 @@ fn build_input(history: &[Message]) -> Vec<Value> {
                 }
             }
             Role::Assistant => {
+                // Round-trip encrypted reasoning items minted by OpenAI Responses API
+                // so stateless (`store: false`) multi-step tool loops keep reasoning continuity.
+                for part in &message.content {
+                    if let ContentPart::Think {
+                        think,
+                        encrypted: Some(enc),
+                        provider,
+                        ..
+                    } = part
+                        && !enc.is_empty()
+                        && provider.as_deref() == Some("openai-responses")
+                    {
+                        let summary = if think.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![json!({ "type": "summary_text", "text": think })]
+                        };
+                        items.push(json!({
+                            "type": "reasoning",
+                            "encrypted_content": enc,
+                            "summary": summary,
+                        }));
+                    }
+                }
                 let text = message.text();
                 if !text.is_empty() {
                     items.push(json!({
@@ -488,8 +519,6 @@ fn build_input(history: &[Message]) -> Vec<Value> {
                         "arguments": call.arguments.clone().unwrap_or_default(),
                     }));
                 }
-                // Think parts are not replayed: reasoning items require
-                // encrypted_content, which is intentionally not persisted.
             }
             Role::Tool => {
                 let has_images = message
@@ -610,5 +639,40 @@ mod tests {
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["name"], "Read");
         assert!(body["tools"][0].get("function").is_none());
+    }
+
+    #[test]
+    fn thinking_requests_encrypted_content_and_replays_reasoning_items() {
+        let history = vec![
+            Message::user("solve"),
+            Message::assistant(
+                vec![
+                    ContentPart::Think {
+                        think: "summary step".to_string(),
+                        encrypted: Some("enc_blob_123".to_string()),
+                        redacted: false,
+                        provider: Some("openai-responses".to_string()),
+                    },
+                    ContentPart::Text {
+                        text: "answer".to_string(),
+                    },
+                ],
+                vec![],
+            ),
+        ];
+        let body = build_request_body_with_options(
+            "gpt-5.6-luna",
+            "https://opencode.ai/zen/go/v1",
+            "",
+            &[],
+            &history,
+            Some(128_000),
+            Some("max"),
+        );
+        assert_eq!(body["reasoning"]["effort"], "max");
+        assert_eq!(body["reasoning"]["summary"], "auto");
+        assert_eq!(body["include"][0], "reasoning.encrypted_content");
+        assert_eq!(body["input"][1]["type"], "reasoning");
+        assert_eq!(body["input"][1]["encrypted_content"], "enc_blob_123");
     }
 }

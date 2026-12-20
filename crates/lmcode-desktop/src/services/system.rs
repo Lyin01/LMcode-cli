@@ -14,6 +14,7 @@ pub enum SystemAction {
     ShowWindow,
     MinimizeWindow,
     NewSession,
+    NewWindow,
     OpenSettings,
     QuitApp,
 }
@@ -27,6 +28,7 @@ pub struct NativeOsHandles {
     pub minimize_hotkey_id: Option<u32>,
     pub menu_show_id: Option<String>,
     pub menu_new_id: Option<String>,
+    pub menu_new_window_id: Option<String>,
     pub menu_settings_id: Option<String>,
     pub menu_quit_id: Option<String>,
 }
@@ -40,6 +42,7 @@ impl NativeOsHandles {
             minimize_hotkey_id: None,
             menu_show_id: None,
             menu_new_id: None,
+            menu_new_window_id: None,
             menu_settings_id: None,
             menu_quit_id: None,
         };
@@ -49,16 +52,19 @@ impl NativeOsHandles {
             let menu = Menu::new();
             let show_item = MenuItem::new("显示 LMCODE", true, None);
             let new_item = MenuItem::new("新建对话", true, None);
+            let new_win_item = MenuItem::new("新建窗口", true, None);
             let settings_item = MenuItem::new("设置", true, None);
             let quit_item = MenuItem::new("退出", true, None);
             let _ = menu.append(&show_item);
             let _ = menu.append(&new_item);
+            let _ = menu.append(&new_win_item);
             let _ = menu.append(&settings_item);
             let _ = menu.append(&PredefinedMenuItem::separator());
             let _ = menu.append(&quit_item);
 
             handles.menu_show_id = Some(show_item.id().0.clone());
             handles.menu_new_id = Some(new_item.id().0.clone());
+            handles.menu_new_window_id = Some(new_win_item.id().0.clone());
             handles.menu_settings_id = Some(settings_item.id().0.clone());
             handles.menu_quit_id = Some(quit_item.id().0.clone());
 
@@ -97,6 +103,8 @@ impl NativeOsHandles {
                 actions.push(SystemAction::ShowWindow);
             } else if self.menu_new_id.as_deref() == Some(id.as_str()) {
                 actions.push(SystemAction::NewSession);
+            } else if self.menu_new_window_id.as_deref() == Some(id.as_str()) {
+                actions.push(SystemAction::NewWindow);
             } else if self.menu_settings_id.as_deref() == Some(id.as_str()) {
                 actions.push(SystemAction::OpenSettings);
             } else if self.menu_quit_id.as_deref() == Some(id.as_str()) {
@@ -222,57 +230,17 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
         .map_err(|err| format!("复制失败: {err}"))
 }
 
-/// Windows per-session single-instance named mutex guard; returns `None` if
-/// another LMCODE Native Desktop instance is already running in this user session.
-#[cfg(windows)]
-pub struct SingleInstanceGuard {
-    handle: isize,
-}
-
-#[cfg(windows)]
-impl SingleInstanceGuard {
-    pub fn acquire() -> Option<Self> {
-        use std::ffi::c_void;
-        const ERROR_ALREADY_EXISTS: u32 = 183;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn CreateMutexW(
-                attrs: *mut c_void,
-                initial_owner: i32,
-                name: *const u16,
-            ) -> *mut c_void;
-            fn GetLastError() -> u32;
-            fn CloseHandle(handle: *mut c_void) -> i32;
-        }
-        let name: Vec<u16> = "Local\\LMcodeNativeDesktopMutex\0".encode_utf16().collect();
-        unsafe {
-            let handle = CreateMutexW(std::ptr::null_mut(), 1, name.as_ptr());
-            if handle.is_null() {
-                return None;
-            }
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                CloseHandle(handle);
-                return None;
-            }
-            Some(Self {
-                handle: handle as isize,
-            })
-        }
+/// Spawn a clean independent LMCODE Native Desktop window (Claude Desktop / VS Code
+/// multi-window workflow), optionally pre-focused on `work_dir`.
+pub fn spawn_new_window(work_dir: Option<&Path>) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|err| format!("无法定位当前程序: {err}"))?;
+    let mut cmd = std::process::Command::new(exe);
+    if let Some(dir) = work_dir
+        && !dir.as_os_str().is_empty()
+    {
+        cmd.arg("--work-dir").arg(dir);
     }
-}
-
-#[cfg(windows)]
-impl Drop for SingleInstanceGuard {
-    fn drop(&mut self) {
-        if self.handle != 0 {
-            #[link(name = "kernel32")]
-            unsafe extern "system" {
-                fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
-            }
-            unsafe {
-                CloseHandle(self.handle as *mut std::ffi::c_void);
-            }
-            self.handle = 0;
-        }
-    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|err| format!("启动新窗口失败: {err}"))
 }

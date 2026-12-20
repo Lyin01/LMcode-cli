@@ -7,6 +7,8 @@ mod theme;
 mod update;
 mod views;
 
+use std::path::PathBuf;
+
 use iced::{Size, Theme};
 
 use services::window_state::DesktopState;
@@ -15,10 +17,18 @@ use theme::{iced_theme, ui_font};
 
 fn app_title(app: &App) -> String {
     let title = app.snapshot.title.trim();
-    if title.is_empty() || title == "新对话" {
+    let base = if title.is_empty() || title == "新对话" {
         "LMCODE".to_string()
     } else {
         format!("{title} — LMCODE")
+    };
+    let active_jobs = app.parallel_running_count();
+    if active_jobs > 1 {
+        format!("({active_jobs} 并行中) {base}")
+    } else if active_jobs == 1 && !app.turn_running {
+        format!("(1 后台运行) {base}")
+    } else {
+        base
     }
 }
 
@@ -52,21 +62,33 @@ fn init_desktop_lmcode_home() {
     }
 }
 
+fn parse_launch_args() -> (Option<PathBuf>, Option<String>) {
+    let mut args = std::env::args_os().skip(1);
+    let mut work_dir = None;
+    let mut session_id = None;
+    while let Some(arg) = args.next() {
+        if arg == "--work-dir" {
+            if let Some(val) = args.next() {
+                work_dir = Some(PathBuf::from(val));
+            }
+        } else if arg == "--session"
+            && let Some(val) = args.next()
+        {
+            session_id = val.to_str().map(str::to_string);
+        }
+    }
+    (work_dir, session_id)
+}
+
 fn main() -> iced::Result {
     // Share Electron LMcode Desktop's userData directory (config.toml, 500+
     // sessions, mcp.json, memory, AGENTS.md) automatically when present.
     init_desktop_lmcode_home();
 
-    // Enforce single desktop instance on Windows unless explicitly bypassed for smoke testing.
-    #[cfg(windows)]
-    let _single_instance = if std::env::var_os("LMCODE_ALLOW_MULTI_INSTANCE").is_some() {
-        None
-    } else {
-        match services::system::SingleInstanceGuard::acquire() {
-            Some(guard) => Some(guard),
-            None => return Ok(()),
-        }
-    };
+    // Multi-window enabled: users can freely launch multiple independent desktop
+    // windows (or use Ctrl+Shift+N / "新建窗口") while also running unlimited
+    // concurrent background sessions inside each window.
+    let (launch_work_dir, launch_session) = parse_launch_args();
 
     let persisted = DesktopState::load();
     let window_settings = iced::window::Settings {
@@ -77,11 +99,15 @@ fn main() -> iced::Result {
         ..Default::default()
     };
 
-    iced::application(update::boot, update::update, views::view)
-        .title(app_title)
-        .subscription(update::subscription)
-        .theme(app_theme)
-        .default_font(ui_font())
-        .window(window_settings)
-        .run()
+    iced::application(
+        move || update::boot_with_args(launch_work_dir.clone(), launch_session.clone()),
+        update::update,
+        views::view,
+    )
+    .title(app_title)
+    .subscription(update::subscription)
+    .theme(app_theme)
+    .default_font(ui_font())
+    .window(window_settings)
+    .run()
 }

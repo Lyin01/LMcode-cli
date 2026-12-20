@@ -2,6 +2,20 @@
 
 纯原生 Rust GPU 桌面客户端（`iced 0.14` + `wgpu` DX12/Vulkan + `tiny-skia` 自动回退），零 Electron、零 WebView2、零 Node.js 运行时，进程内直连 `lmcode-core` / `lmcode-llm` / `lmcode-mcp` / `lmcode-memory`，并与旧版 Electron / CLI / TUI 共享 `~/.lmcode/` 配置、历史会话与记忆库。
 
+## 0.10.4
+
+对标 Claude Desktop 完成多任务真并行、原生多窗口与思考模式全栈修复升级：
+
+- **真·多任务并行与原生多窗口**：
+  - 桌面运行时重构为 `HashMap<String, LiveSession>` 并发会话池与按项目复用的共享 MCP 池，所有事件携带 `session_id`；新建对话或切换历史会话不再取消/杀死运行中的任务与后台进程。
+  - 引入 `bg_sessions` 后台会话实时缓冲，切回运行中会话无缝恢复未落盘流式输出与输入框草稿；后台会话完成或需要审批/提问时自动写入收件箱并弹出提示。
+  - 放开原生多窗口：支持命令行 `--work-dir` / `--session`、快捷键 `Ctrl+Shift+N`、侧栏/顶栏/系统托盘「新建窗口」自由启动多个独立桌面窗口；`desktop-state.json` 改用 PID 隔离临时文件防并发写盘冲突。
+- **思考模式全供应商协议与交互修复**：
+  - `lmcode-llm` 补齐 `gateway_aware_reasoning_effort`（修复 `GLM-5.3/5.4/Flash` 1210 报错与默认耗尽配额、`MiMo-V2.6` 折叠、`opencode-go` 自定义网关透传 `max`、非推理模型跳过与 DeepSeek 显式开关）、Anthropic 显式 `thinking.type = "disabled"` / Claude 4.6+ & 5.x 自适应思考 / `interleaved-thinking` 请求头，以及 OpenAI Responses `include: ["reasoning.encrypted_content"]` 往返重放。
+  - 补齐 5 档思考选择（`关 / 低 / 中 / 高 / 最大`），支持思考的模型默认开启 `思考 · 中` 并持久化用户偏好；流式思考采用固定 2 行滚动预览 + 实时计时器，正文或工具开始时自动封存耗时并折叠为单行手风琴；修复多段思考混入旧回答与滚轮抢占问题。
+- **Claude Desktop 视觉与交互打磨**：
+  - 升级暖炭黑（`#21201E`）/ 暖羊皮纸浅色（`#FAF8F4`）与赤陶暖色点缀（`#D97757`）；新增左侧「并行任务」实时切换与一键停止区、会话列表实时状态标识、顶栏并行任务胶囊与任务面板「并行会话」管理区。
+
 ## 0.10.3
 
 首个纯原生 Rust GPU 重构大版本 + 全栈 RSI 50 项深度修复：

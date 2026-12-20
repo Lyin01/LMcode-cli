@@ -498,10 +498,97 @@ pub fn view_tasks(app: &App) -> Element<'_, Message> {
 
     match app.tasks_tab {
         TasksTab::Background => {
+            let parallel = app.parallel_sessions_summary();
+            if !parallel.is_empty() {
+                list = list.push(
+                    row![
+                        text(format!("并行会话 ({})", parallel.len()))
+                            .size(12)
+                            .color(t.text_secondary),
+                        space::horizontal(),
+                        button(text("+ 新建窗口").size(11.5).color(t.claude_accent))
+                            .padding([2, 8])
+                            .style(theme::ghost_button(mode, false))
+                            .on_press(Message::OpenNewWindow),
+                    ]
+                    .align_y(Alignment::Center),
+                );
+                for ps in parallel {
+                    let (badge, bg, fg) = match ps.activity {
+                        crate::state::SessionActivity::Running => {
+                            ("运行中", t.claude_accent_soft, t.claude_accent)
+                        }
+                        crate::state::SessionActivity::WaitingApproval => {
+                            ("待审批", t.warning_soft, t.warning)
+                        }
+                        crate::state::SessionActivity::WaitingQuestion => {
+                            ("待回复", t.warning_soft, t.warning)
+                        }
+                        crate::state::SessionActivity::CompletedUnread => {
+                            ("已完成", t.success_soft, t.success)
+                        }
+                        crate::state::SessionActivity::FailedUnread => {
+                            ("失败", t.error_soft, t.error)
+                        }
+                    };
+                    let mut action_row = row![
+                        status_pill(badge.to_string(), bg, fg, fg),
+                        text(truncate_chars(&ps.title, 26))
+                            .size(12.5)
+                            .color(t.text_primary),
+                        space::horizontal(),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center);
+
+                    if !ps.is_focused {
+                        action_row = action_row.push(
+                            button(text("切换").size(11.5))
+                                .padding([2, 8])
+                                .style(theme::secondary_button(mode))
+                                .on_press(Message::ResumeSession(
+                                    ps.work_dir.clone(),
+                                    ps.session_id.clone(),
+                                )),
+                        );
+                    }
+                    if ps.activity.is_active() {
+                        action_row = action_row.push(
+                            button(text("停止").size(11.5))
+                                .padding([2, 8])
+                                .style(theme::danger_button(mode))
+                                .on_press(Message::CancelSessionTurn(ps.session_id)),
+                        );
+                    }
+                    list = list.push(
+                        container(
+                            column![
+                                action_row,
+                                text(format!(
+                                    "{} · {}",
+                                    crate::views::short_dir_name(
+                                        &ps.work_dir.display().to_string()
+                                    ),
+                                    ps.model
+                                ))
+                                .size(11)
+                                .font(theme::mono_font())
+                                .color(t.text_muted),
+                            ]
+                            .spacing(4),
+                        )
+                        .width(Length::Fill)
+                        .padding(10)
+                        .style(theme::surface_card(mode, 8.0)),
+                    );
+                }
+                list = list.push(rule::horizontal(1).style(theme::subtle_rule(mode)));
+            }
+
             if app.tasks.is_empty() {
                 list = list.push(
-                    text("暂无后台命令任务（受 Windows Job Object 托管，退出自动回收进程树）。")
-                        .size(12.5)
+                    text("暂无后台 Shell 命令任务（受 Windows Job Object 托管，退出自动回收进程树；支持同窗多会话并行与 Ctrl+Shift+N 多窗口并行）。")
+                        .size(12)
                         .color(t.text_muted),
                 );
             } else {
@@ -804,7 +891,8 @@ pub fn view_shortcuts(app: &App) -> Element<'_, Message> {
         ("Shift + Enter", "输入框内换行"),
         ("Ctrl + Shift + V", "粘贴剪贴板截图作为图片附件"),
         ("Ctrl + B", "显示 / 隐藏左侧边栏"),
-        ("Ctrl + N", "新建对话"),
+        ("Ctrl + N", "新建对话（后台运行中的会话保持并行不中断）"),
+        ("Ctrl + Shift + N", "新建独立桌面窗口（多窗口并行执行任务）"),
         ("Ctrl + ,", "打开设置面板"),
         ("Ctrl + Shift + G", "切换 Git 审查与 Worktrees 面板"),
         ("Ctrl + `", "切换项目内嵌终端"),

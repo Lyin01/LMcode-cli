@@ -1,10 +1,10 @@
 ; LMCODE Desktop (Pure Native Rust GPU) — Windows NSIS Per-User Installer
-; Builds with: makensis /DPRODUCT_VERSION=0.10.3 /DSTAGE_DIR=stage /DOUT_FILE=LMCODE-Setup-0.10.3-x64.exe lmcode-desktop.nsi
+; Builds with: makensis /DPRODUCT_VERSION=0.10.4 /DSTAGE_DIR=stage /DOUT_FILE=LMCODE-Setup-0.10.4-x64.exe lmcode-desktop.nsi
 
 !include "MUI2.nsh"
 
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.10.3"
+  !define PRODUCT_VERSION "0.10.4"
 !endif
 
 !ifndef STAGE_DIR

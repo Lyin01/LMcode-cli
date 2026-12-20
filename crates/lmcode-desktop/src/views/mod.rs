@@ -350,18 +350,20 @@ impl std::fmt::Display for ProjectChoice {
 pub struct ThinkingChoice(pub &'static str);
 
 impl ThinkingChoice {
-    pub const ALL: [ThinkingChoice; 4] = [
+    pub const ALL: [ThinkingChoice; 5] = [
         ThinkingChoice("off"),
         ThinkingChoice("low"),
         ThinkingChoice("medium"),
         ThinkingChoice("high"),
+        ThinkingChoice("max"),
     ];
 
     pub fn from_str(level: &str) -> Self {
         match level.trim().to_ascii_lowercase().as_str() {
-            "low" => Self("low"),
-            "medium" => Self("medium"),
+            "low" | "minimal" => Self("low"),
+            "medium" | "med" => Self("medium"),
             "high" => Self("high"),
+            "max" | "xhigh" => Self("max"),
             _ => Self("off"),
         }
     }
@@ -370,6 +372,7 @@ impl ThinkingChoice {
 impl std::fmt::Display for ThinkingChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0 {
+            "max" => write!(f, "思考 · 最大"),
             "high" => write!(f, "思考 · 高"),
             "medium" => write!(f, "思考 · 中"),
             "low" => write!(f, "思考 · 低"),

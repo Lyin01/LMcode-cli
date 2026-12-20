@@ -156,7 +156,7 @@ fn view_welcome(app: &App) -> Element<'_, Message> {
         view_composer(app),
     ]
     .spacing(18)
-    .max_width(720.0)
+    .max_width(780.0)
     .width(Length::Fill);
 
     // "欢迎回来" recent sessions briefing card (faithful to screenshot!)
@@ -305,6 +305,9 @@ fn view_entry<'a>(app: &'a App, idx: usize, entry: &'a ChatEntry) -> Element<'a,
             markdown: md_content,
             thinking,
             thinking_expanded,
+            thinking_started_at,
+            thinking_duration_ms,
+            ..
         } => {
             let mut col = column![].spacing(10).width(Length::Fill);
 
@@ -322,18 +325,38 @@ fn view_entry<'a>(app: &'a App, idx: usize, entry: &'a ChatEntry) -> Element<'a,
                 } else {
                     format!("{char_count} 字")
                 };
-                let status_title = if is_streaming_think {
-                    "正在思考"
+                let duration_label = if is_streaming_think {
+                    let secs = thinking_started_at
+                        .map(|s| s.elapsed().as_secs_f32())
+                        .unwrap_or(0.0);
+                    format!("正在思考 · {secs:.1}s")
+                } else if let Some(ms) = thinking_duration_ms {
+                    if *ms >= 1000 {
+                        format!("已思考 {:.1} 秒", *ms as f64 / 1000.0)
+                    } else {
+                        "已思考 <1 秒".to_string()
+                    }
                 } else {
-                    "思考完成"
+                    "思考过程".to_string()
+                };
+                let sparkle_color = if is_streaming_think {
+                    t.claude_accent
+                } else {
+                    t.text_muted
                 };
 
                 let mut header_row = row![
                     button(
                         row![
                             icons::icon(chev, 12.0, t.text_muted),
-                            icons::icon(icons::SPARKLES, 12.5, t.text_muted),
-                            text(status_title).size(12).color(t.text_secondary),
+                            icons::icon(icons::SPARKLES, 12.5, sparkle_color),
+                            text(duration_label)
+                                .size(12.5)
+                                .color(if is_streaming_think {
+                                    t.text_primary
+                                } else {
+                                    t.text_secondary
+                                }),
                             text(count_label)
                                 .size(11)
                                 .font(theme::mono_font())
@@ -345,33 +368,17 @@ fn view_entry<'a>(app: &'a App, idx: usize, entry: &'a ChatEntry) -> Element<'a,
                     .padding([4, 8])
                     .style(theme::ghost_button(mode, false))
                     .on_press(Message::ToggleThinkingBlock(idx)),
+                    space::horizontal(),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center);
 
-                if !*thinking_expanded
-                    && is_streaming_think
-                    && let Some(last_line) = thinking
-                        .lines()
-                        .rev()
-                        .map(str::trim)
-                        .find(|l| !l.is_empty())
-                {
-                    header_row = header_row.push(
-                        text(truncate_chars(last_line, 44))
-                            .size(11.5)
-                            .wrapping(text::Wrapping::None)
-                            .color(t.text_muted),
-                    );
-                }
-
-                header_row = header_row.push(space::horizontal());
                 if is_streaming_think {
                     header_row = header_row.push(status_pill(
-                        "实时".to_string(),
-                        t.accent_soft,
-                        t.text_secondary,
-                        t.border,
+                        "思考中".to_string(),
+                        t.claude_accent_soft,
+                        t.claude_accent,
+                        t.claude_accent,
                     ));
                 } else {
                     header_row = header_row.push(
@@ -398,6 +405,27 @@ fn view_entry<'a>(app: &'a App, idx: usize, entry: &'a ChatEntry) -> Element<'a,
                         .padding([10, 12])
                         .style(theme::code_box(mode)),
                     );
+                } else if is_streaming_think {
+                    // Claude Desktop signature: compact fixed 2-line rolling preview while
+                    // streaming thinking — never grows unboundedly or fights the scroll wheel.
+                    let tail_lines: Vec<String> = thinking
+                        .lines()
+                        .rev()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .map(|l| truncate_display_width(l, 72))
+                        .collect();
+                    if !tail_lines.is_empty() {
+                        think_col = think_col.push(
+                            container(text(tail_lines.join("\n")).size(12).color(t.text_muted))
+                                .width(Length::Fill)
+                                .padding([4, 10]),
+                        );
+                    }
                 }
 
                 col = col.push(
@@ -847,6 +875,9 @@ fn view_composer(app: &App) -> Element<'_, Message> {
         .collect();
     let selected_project = Some(ProjectChoice::from_path(current_dir_str));
 
+    let center_w = center_pane_width(app);
+    let compact_composer = center_w < 760.0;
+
     let project_picker = row![
         icons::icon(icons::FOLDER, 12.5, t.text_muted),
         pick_list(project_choices, selected_project, |choice| {
@@ -855,6 +886,7 @@ fn view_composer(app: &App) -> Element<'_, Message> {
         .placeholder("项目")
         .text_size(11.5)
         .padding([3, 5])
+        .width(Length::Fixed(if compact_composer { 118.0 } else { 132.0 }))
         .style(theme::ghost_pick_list_style(mode))
         .menu_style(theme::pick_list_menu_style(mode)),
     ]
@@ -868,6 +900,7 @@ fn view_composer(app: &App) -> Element<'_, Message> {
         .map(|m| ModelChoice {
             alias: m.alias.clone(),
             label: truncate_display_width(&m.label, 34),
+            supports_thinking: m.supports_thinking,
         })
         .collect();
     let selected_model = if app.snapshot.model.is_empty() {
@@ -878,13 +911,11 @@ fn view_composer(app: &App) -> Element<'_, Message> {
         let fallback = ModelChoice {
             alias: app.snapshot.model.clone(),
             label: truncate_display_width(&app.snapshot.model, 34),
+            supports_thinking: crate::runtime::infer_model_supports_thinking(&app.snapshot.model),
         };
         models.insert(0, fallback.clone());
         Some(fallback)
     };
-
-    let center_w = center_pane_width(app);
-    let compact_composer = center_w < 700.0;
 
     let model_picker = row![
         icons::icon(icons::CPU, 12.5, t.text_muted),
@@ -894,18 +925,28 @@ fn view_composer(app: &App) -> Element<'_, Message> {
         .placeholder("模型")
         .text_size(11.5)
         .padding([3, 5])
-        .width(Length::Fixed(if compact_composer { 165.0 } else { 195.0 }))
+        .width(Length::Fixed(if compact_composer { 172.0 } else { 216.0 }))
         .style(theme::ghost_pick_list_style(mode))
         .menu_style(theme::pick_list_menu_style(mode)),
     ]
     .spacing(3)
     .align_y(Alignment::Center);
 
+    let thinking_choice = ThinkingChoice::from_str(&app.snapshot.thinking);
+    let thinking_on = thinking_choice.0 != "off";
     let thinking_picker = row![
-        icons::icon(icons::SPARKLES, 12.5, t.text_muted),
+        icons::icon(
+            icons::SPARKLES,
+            12.5,
+            if thinking_on {
+                t.claude_accent
+            } else {
+                t.text_muted
+            },
+        ),
         pick_list(
             ThinkingChoice::ALL.as_slice(),
-            Some(ThinkingChoice::from_str(&app.snapshot.thinking)),
+            Some(thinking_choice),
             |choice| Message::SwitchThinking(choice.0.to_string()),
         )
         .text_size(11.5)
@@ -985,7 +1026,11 @@ fn view_composer(app: &App) -> Element<'_, Message> {
             container(icons::icon(
                 icons::ARROW_UP,
                 15.0,
-                if has_input { t.accent_fg } else { t.text_muted },
+                if has_input {
+                    iced::Color::WHITE
+                } else {
+                    t.text_muted
+                },
             ))
             .center_x(Length::Fill)
             .center_y(Length::Fill),

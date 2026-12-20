@@ -433,24 +433,50 @@ pub(crate) fn build_request_body_with_options(
             body["max_tokens"] = json!(max_out);
         }
     }
-    if let Some(raw_effort) = thinking_effort.map(str::trim).filter(|s| !s.is_empty()) {
-        let normalized = raw_effort.to_ascii_lowercase();
-        let mapped_effort = match normalized.as_str() {
-            "low" => Some("low"),
-            "medium" | "med" => Some("medium"),
-            "high" | "xhigh" | "max" => Some("high"),
-            _ => None,
+    let raw_effort = thinking_effort.map(str::trim).filter(|s| !s.is_empty());
+    let thinking_disabled = raw_effort.is_some_and(|e| {
+        let lower = e.to_ascii_lowercase();
+        lower == "off" || lower == "none"
+    });
+    let mut resolved_effort =
+        raw_effort.and_then(|e| super::gateway_aware_reasoning_effort(e, model, Some(base_url)));
+
+    // Auto-enable reasoning_effort when history already carries Think parts and thinking
+    // wasn't explicitly turned off (skip non-reasoning gpt-4o/4.1/3.5 models).
+    if !thinking_disabled
+        && resolved_effort.is_none()
+        && !super::is_explicit_non_reasoning_openai_model(model)
+    {
+        let has_think = history.iter().any(|msg| {
+            msg.content
+                .iter()
+                .any(|p| matches!(p, ContentPart::Think { .. }))
+        });
+        if has_think {
+            resolved_effort =
+                super::gateway_aware_reasoning_effort("medium", model, Some(base_url));
+        }
+    }
+
+    // GLM-5.x defaults to `reasoning_effort = max` when omitted, burning the whole
+    // completion budget on thinking before returning text or tool calls. Always send
+    // explicit `low` when thinking is off/unset so responses stay fast and reliable.
+    if resolved_effort.is_none() && super::is_glm5_model(model) {
+        resolved_effort = Some("low");
+    }
+
+    if let Some(effort) = resolved_effort
+        && !super::is_explicit_non_reasoning_openai_model(model)
+    {
+        body["reasoning_effort"] = json!(effort);
+    }
+
+    if base_url.to_ascii_lowercase().contains("deepseek") && raw_effort.is_some() {
+        body["thinking"] = if resolved_effort.is_none() {
+            json!({ "type": "disabled" })
+        } else {
+            json!({ "type": "enabled" })
         };
-        if let Some(effort) = mapped_effort {
-            body["reasoning_effort"] = json!(effort);
-        }
-        if base_url.to_ascii_lowercase().contains("deepseek") {
-            body["thinking"] = if normalized == "off" || normalized == "none" {
-                json!({ "type": "disabled" })
-            } else {
-                json!({ "type": "enabled" })
-            };
-        }
     }
     if !tools.is_empty() {
         body["tools"] = Value::Array(
@@ -1033,5 +1059,97 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(details.reasoning(None).as_deref(), Some("part A part B"));
+    }
+
+    #[test]
+    fn gateway_aware_thinking_handles_glm5_mimo_max_and_non_reasoning_models() {
+        let hist = vec![Message::user("hi")];
+        // GLM-5.3 via opencode-go: medium -> low, off -> low, max -> max
+        let glm_med = build_request_body_with_options(
+            "glm-5.3",
+            "https://opencode.ai/zen/go/v1",
+            "",
+            &[],
+            &hist,
+            None,
+            None,
+            Some("medium"),
+        );
+        assert_eq!(glm_med["reasoning_effort"], "low");
+
+        let glm_off = build_request_body_with_options(
+            "glm-5.3-flash",
+            "https://opencode.ai/zen/go/v1",
+            "",
+            &[],
+            &hist,
+            None,
+            None,
+            Some("off"),
+        );
+        assert_eq!(glm_off["reasoning_effort"], "low");
+
+        let glm_max = build_request_body_with_options(
+            "glm-5.4",
+            "https://opencode.ai/zen/go/v1",
+            "",
+            &[],
+            &hist,
+            None,
+            None,
+            Some("max"),
+        );
+        assert_eq!(glm_max["reasoning_effort"], "max");
+
+        // MiMo folds max -> high
+        let mimo_max = build_request_body_with_options(
+            "mimo-v2.6-pro",
+            "https://opencode.ai/zen/go/v1",
+            "",
+            &[],
+            &hist,
+            None,
+            None,
+            Some("max"),
+        );
+        assert_eq!(mimo_max["reasoning_effort"], "high");
+
+        // Custom gateway passes max natively for DeepSeek/Kimi; official OpenAI maps max -> xhigh
+        let custom_max = build_request_body_with_options(
+            "kimi-k3",
+            "https://opencode.ai/zen/go/v1",
+            "",
+            &[],
+            &hist,
+            None,
+            None,
+            Some("max"),
+        );
+        assert_eq!(custom_max["reasoning_effort"], "max");
+
+        let official_max = build_request_body_with_options(
+            "o3",
+            "https://api.openai.com/v1",
+            "",
+            &[],
+            &hist,
+            None,
+            None,
+            Some("max"),
+        );
+        assert_eq!(official_max["reasoning_effort"], "xhigh");
+
+        // Non-reasoning gpt-4o never sends reasoning_effort
+        let gpt4o = build_request_body_with_options(
+            "gpt-4o",
+            "https://api.openai.com/v1",
+            "",
+            &[],
+            &hist,
+            None,
+            None,
+            Some("high"),
+        );
+        assert!(gpt4o.get("reasoning_effort").is_none());
     }
 }

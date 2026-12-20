@@ -20,13 +20,20 @@ use crate::tool::Tool;
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
 const DEFAULT_MAX_TOKENS: u64 = 8192;
 const EXTENDED_MAX_TOKENS: u64 = 64_000;
 
 fn default_max_tokens(model: &str) -> u64 {
     let lower = model.to_ascii_lowercase();
-    if lower.contains("-4")
+    if lower.contains("opus-4")
+        || lower.contains("sonnet-4")
+        || lower.contains("haiku-4")
         || lower.contains("claude-4")
+        || lower.contains("opus-5")
+        || lower.contains("sonnet-5")
+        || lower.contains("haiku-5")
+        || lower.contains("claude-5")
         || lower.contains("claude-3-7")
         || lower.contains("claude-3.7")
     {
@@ -34,6 +41,51 @@ fn default_max_tokens(model: &str) -> u64 {
     } else {
         DEFAULT_MAX_TOKENS
     }
+}
+
+/// True for Claude Opus/Sonnet/Haiku 4.6+ or 5.x (native adaptive thinking).
+fn supports_adaptive_thinking(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    if !lower.contains("claude") {
+        return false;
+    }
+    for marker in [
+        "opus-4-6",
+        "opus-4.6",
+        "opus-4-7",
+        "opus-4.7",
+        "sonnet-4-6",
+        "sonnet-4.6",
+        "sonnet-4-7",
+        "sonnet-4.7",
+        "haiku-4-6",
+        "haiku-4.6",
+        "opus-5",
+        "sonnet-5",
+        "haiku-5",
+        "claude-5",
+    ] {
+        if lower.contains(marker) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_opus_47(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("opus-4-7") || lower.contains("opus-4.7")
+}
+
+fn should_send_interleaved_beta(model: &str, thinking_effort: Option<&str>) -> bool {
+    let adaptive = supports_adaptive_thinking(model);
+    if adaptive {
+        return false;
+    }
+    let Some(raw) = thinking_effort.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    !matches!(raw.to_ascii_lowercase().as_str(), "off" | "none")
 }
 
 /// Streaming provider for the Anthropic Messages API.
@@ -103,6 +155,9 @@ impl ChatProvider for AnthropicProvider {
             .header("accept", "text/event-stream")
             .header("anthropic-version", ANTHROPIC_VERSION)
             .json(&body);
+        if should_send_interleaved_beta(&self.model, options.thinking_effort.as_deref()) {
+            request = request.header("anthropic-beta", INTERLEAVED_THINKING_BETA);
+        }
         if let Some(api_key) = options.api_key.as_deref().or(self.api_key.as_deref()) {
             request = request.header("x-api-key", api_key);
         }
@@ -412,28 +467,11 @@ fn build_request_body_with_options(
     let mut max_tokens = max_output_size
         .filter(|&v| v > 0)
         .unwrap_or_else(|| default_max_tokens(model));
-    let thinking_budget = thinking_effort.map(str::trim).and_then(|effort| {
-        match effort.to_ascii_lowercase().as_str() {
-            "low" => Some(4_096u64),
-            "medium" | "med" => Some(10_000u64),
-            "high" => Some(24_000u64),
-            "xhigh" | "max" => Some(32_000u64),
-            _ => None,
-        }
-    });
-    let thinking_budget = thinking_budget.map(|desired| {
-        if max_tokens <= desired {
-            let cap = default_max_tokens(model).max(max_tokens);
-            if cap > desired {
-                max_tokens = cap;
-                desired
-            } else {
-                max_tokens.saturating_sub(1024).max(1024)
-            }
-        } else {
-            desired
-        }
-    });
+    let adaptive = supports_adaptive_thinking(model);
+    let normalized_effort = thinking_effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
 
     let mut body = json!({
         "model": model,
@@ -441,13 +479,57 @@ fn build_request_body_with_options(
         "messages": messages,
         "stream": true,
     });
-    if let Some(budget) = thinking_budget
-        && budget < max_tokens
-    {
-        body["thinking"] = json!({
-            "type": "enabled",
-            "budget_tokens": budget,
-        });
+
+    if let Some(effort) = normalized_effort.as_deref() {
+        match effort {
+            "off" | "none" => {
+                body["thinking"] = json!({ "type": "disabled" });
+            }
+            "low" | "medium" | "med" | "high" | "xhigh" | "max" => {
+                let canonical = match effort {
+                    "med" => "medium",
+                    "xhigh" if !is_opus_47(model) => "high",
+                    "max" if !adaptive => "high",
+                    other => other,
+                };
+                if adaptive {
+                    body["thinking"] = json!({
+                        "type": "adaptive",
+                        "display": "summarized",
+                    });
+                    body["output_config"] = json!({ "effort": canonical });
+                } else {
+                    let desired: u64 = match canonical {
+                        "low" => 1_024,
+                        "medium" => 4_096,
+                        _ => 32_000,
+                    };
+                    let budget = if max_tokens <= desired {
+                        let cap = default_max_tokens(model).max(max_tokens);
+                        if cap > desired {
+                            max_tokens = cap;
+                            body["max_tokens"] = json!(max_tokens);
+                            desired
+                        } else {
+                            max_tokens.saturating_sub(1024).max(1024)
+                        }
+                    } else {
+                        desired
+                    };
+                    if budget < max_tokens {
+                        body["thinking"] = json!({
+                            "type": "enabled",
+                            "budget_tokens": budget,
+                        });
+                    }
+                    let lower = model.to_ascii_lowercase();
+                    if lower.contains("opus-4-5") || lower.contains("opus-4.5") {
+                        body["output_config"] = json!({ "effort": canonical });
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     if !system_prompt.is_empty() {
         // Breakpoint 1: static system prompt block.
@@ -841,5 +923,46 @@ mod tests {
         );
         let err = state.pending.pop_front().unwrap().unwrap_err();
         assert!(matches!(err, LlmError::Api { status: 529, .. }));
+    }
+
+    #[test]
+    fn thinking_request_body_handles_off_budget_and_adaptive_models() {
+        let hist = vec![Message::user("hi")];
+        let off =
+            build_request_body_with_options("claude-haiku-5-5", "", &[], &hist, None, Some("off"));
+        assert_eq!(off["thinking"]["type"], "disabled");
+        assert!(off.get("output_config").is_none());
+        assert!(!should_send_interleaved_beta(
+            "claude-haiku-5-5",
+            Some("off")
+        ));
+
+        let adaptive = build_request_body_with_options(
+            "claude-haiku-5-5",
+            "",
+            &[],
+            &hist,
+            Some(128_000),
+            Some("max"),
+        );
+        assert_eq!(adaptive["thinking"]["type"], "adaptive");
+        assert_eq!(adaptive["thinking"]["display"], "summarized");
+        assert_eq!(adaptive["output_config"]["effort"], "max");
+        assert!(!should_send_interleaved_beta(
+            "claude-haiku-5-5",
+            Some("max")
+        ));
+
+        let budget = build_request_body_with_options(
+            "qwen4-max",
+            "",
+            &[],
+            &hist,
+            Some(65_536),
+            Some("medium"),
+        );
+        assert_eq!(budget["thinking"]["type"], "enabled");
+        assert_eq!(budget["thinking"]["budget_tokens"], 4096);
+        assert!(should_send_interleaved_beta("qwen4-max", Some("medium")));
     }
 }

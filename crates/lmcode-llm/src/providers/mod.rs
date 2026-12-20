@@ -78,6 +78,96 @@ pub struct ProviderConfig {
     pub reasoning_key: Option<String>,
 }
 
+/// True when `model` is a GLM / ChatGLM family id (including routed names).
+pub(crate) fn is_glm_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.starts_with("glm")
+        || lower.contains("/glm")
+        || lower.contains("-glm")
+        || lower.contains("_glm")
+        || lower.contains(".glm")
+}
+
+/// True when `model` is GLM-5.x (forced-thinking tiers such as 5.3 / 5.4 / Flash).
+pub(crate) fn is_glm5_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.starts_with("glm-5")
+        || lower.starts_with("glm5")
+        || lower.contains("/glm-5")
+        || lower.contains("/glm5")
+        || lower.contains("-glm-5")
+        || lower.contains("_glm-5")
+}
+
+/// True when `model` is a MiMo (Xiaomi) family id (including routed names).
+pub(crate) fn is_mimo_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.starts_with("mimo")
+        || lower.contains("/mimo")
+        || lower.contains("-mimo")
+        || lower.contains("_mimo")
+        || lower.contains(".mimo")
+}
+
+/// True for explicit non-reasoning OpenAI models that reject `reasoning_effort` with HTTP 400.
+pub(crate) fn is_explicit_non_reasoning_openai_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.starts_with("gpt-4o") || lower.starts_with("gpt-4.1") || lower.starts_with("gpt-3.5")
+}
+
+/// True when `base_url` points to official `api.openai.com` (or is unset/empty).
+pub(crate) fn is_official_openai_base_url(base_url: Option<&str>) -> bool {
+    let Some(raw) = base_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let rest = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw);
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    host == "api.openai.com" || host.ends_with(".api.openai.com")
+}
+
+/// Map normalized thinking effort (`off|low|medium|high|xhigh|max`) to an
+/// OpenAI-compatible `reasoning_effort` value adjusted for gateway quirks
+/// (mirrors `gatewayAwareReasoningEffort` in `packages/liumir/src/providers/openai-common.ts`).
+pub(crate) fn gateway_aware_reasoning_effort(
+    effort: &str,
+    model: &str,
+    base_url: Option<&str>,
+) -> Option<&'static str> {
+    let normalized = effort.trim().to_ascii_lowercase();
+    let mapped = match normalized.as_str() {
+        "off" | "none" | "" => return None,
+        "low" | "minimal" => "low",
+        "medium" | "med" => "medium",
+        "high" => "high",
+        "xhigh" | "max" => "xhigh",
+        _ => return None,
+    };
+    if is_glm_model(model) {
+        return Some(match mapped {
+            "xhigh" => "max",
+            "medium" => "low",
+            other => other,
+        });
+    }
+    if is_mimo_model(model) {
+        return Some(if mapped == "xhigh" { "high" } else { mapped });
+    }
+    if normalized == "max" && !is_official_openai_base_url(base_url) {
+        return Some("max");
+    }
+    Some(mapped)
+}
+
 /// Parse `retry-after-ms` or numeric `retry-after` (seconds) HTTP response
 /// headers into milliseconds for rate-limit / overload backoff.
 pub(crate) fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
