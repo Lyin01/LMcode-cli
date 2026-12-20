@@ -2,6 +2,20 @@
 
 纯原生 Rust GPU 桌面客户端（`iced 0.14` + `wgpu` DX12/Vulkan + `tiny-skia` 自动回退），零 Electron、零 WebView2、零 Node.js 运行时，进程内直连 `lmcode-core` / `lmcode-llm` / `lmcode-mcp` / `lmcode-memory`，并与旧版 Electron / CLI / TUI 共享 `~/.lmcode/` 配置、历史会话与记忆库。
 
+## 0.10.6
+
+全面向 Claude Desktop 视觉与交互品质靠齐，并重构为真·全屏设置中心：
+
+- **真·全屏 Claude Desktop 风格设置中心（12 大完整分区）**：
+  - 点击侧边栏「设置」或按 `Ctrl+,` 切换为全窗口两栏设置页（左侧 248px 可搜索分类导航栏 + 右侧居中编辑画布，`Esc` 随时返回对话）。
+  - **通用与外观**：深/浅双主题可视化微缩预览卡片、对话排版字号缩放（紧凑/标准/舒适）、`Enter` vs `Ctrl+Enter` 发送快捷键切换、欢迎页快捷提示词开关、首轮锚定引导 (`anchored_bootstrap`) 与 5 档默认思考深度卡片。
+  - **模型供应商与模型目录**：供应商实时余额与额度查询、行内启停开关 (`enabled`)、一键预设（Anthropic / OpenAI / DeepSeek / Moonshot / Gemini / Vertex AI）、API 协议下拉选择与端点提示、API Key 显隐切换与清除、`reasoning_key` 与 Vertex AI 配置；模型目录支持实时搜索、供应商下拉选择、展示名称、上下文/输出上限与多模态能力勾选（`thinking` / `image_in` / `video_in`，兼容 `raw_tags` 往返）。
+  - **安全、电脑操作与循环调优**：执行权限与文件沙箱单选卡片、`[[permission.rules]]` 细粒度允许/询问/拒绝规则增删、`[computer_use]` 开关与本机驱动检测及边界策略、`[loop_control]` 步数/重试/压缩阈值/预留上下文/流式超时全量配置；同时全宽内嵌 MCP 与技能、长期记忆库、局域网远程、LMD Purge、全高 `config.toml` 原始编辑器与关于/更新维护页。
+- **Claude Desktop 暖调去重边框视觉重塑**：
+  - 精细校准暖炭黑（`#21201D` / `#191816`）与暖米白（`#FAF9F5` / `#F0EEE6`）层次、同心圆角、柔和投影与原生陶红胶囊开关。
+  - 侧边栏升级为暖陶红「+ 新建对话」主按钮、无边框搜索胶囊与底部设置卡片；欢迎页升级为大号星标问候、20px 悬浮输入框、34×34 圆形发送键与无边框起步胶囊；对话流升级为 18px 无边框暖色用户气泡与可缩放排版。
+  - 所有全局快捷键新增 `physical_key` 匹配，彻底解决中文输入法状态下 `Ctrl+,` / `Ctrl+K` / `Ctrl+B` 等偶发不触发的问题。
+
 ## 0.10.4
 
 对标 Claude Desktop 完成多任务真并行、原生多窗口与思考模式全栈修复升级：

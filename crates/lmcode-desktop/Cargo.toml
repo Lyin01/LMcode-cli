@@ -1,7 +1,7 @@
 [package]
 name = "lmcode-desktop"
 description = "LMcode desktop app — pure native Rust GPU GUI (iced) over lmcode-core"
-version = "0.10.5"
+version = "0.10.6"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

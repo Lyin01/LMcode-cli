@@ -7,7 +7,9 @@ use std::time::Instant;
 
 use iced::widget::{image, markdown, qr_code, scrollable, text_editor};
 use lmcode_core::background::BackgroundTaskInfo;
-use lmcode_core::config::{FileSandboxMode, PermissionMode, RawConfig};
+use lmcode_core::config::{
+    ComputerUsePermissionMode, FileSandboxMode, PermissionMode, RawConfig, RuleDecision,
+};
 use lmcode_core::cron::CronTask;
 use lmcode_core::goal::GoalStatus;
 use lmcode_core::mcp_manager::McpServerStatus;
@@ -129,12 +131,89 @@ pub enum PurgeTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
+    General,
     Providers,
     Models,
     Safety,
+    ComputerUse,
     LoopControl,
+    Extensions,
+    Memory,
+    Remote,
+    Purge,
     RawConfig,
     Updates,
+}
+
+impl SettingsTab {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::General => "通用与外观",
+            Self::Providers => "模型供应商",
+            Self::Models => "模型目录",
+            Self::Safety => "权限与安全",
+            Self::ComputerUse => "电脑操作",
+            Self::LoopControl => "循环与上下文",
+            Self::Extensions => "技能与 MCP",
+            Self::Memory => "长期记忆库",
+            Self::Remote => "局域网远程",
+            Self::Purge => "LMD Purge",
+            Self::RawConfig => "原始配置",
+            Self::Updates => "关于与更新",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::General => "主题外观、字体排版、快捷键与默认推理偏好",
+            Self::Providers => "配置 API 端点、凭据密钥、启停开关与实时额度查询",
+            Self::Models => "管理模型别名、展示名称、上下文窗口与多模态能力声明",
+            Self::Safety => "配置执行审批模式、文件沙箱边界与细粒度权限规则",
+            Self::ComputerUse => "控制桌面操控驱动、授权边界与自定义执行命令",
+            Self::LoopControl => "调优 Agent 单轮步数、重试上限、自动压缩阈值与流式超时",
+            Self::Extensions => "挂载与管理外部 MCP 工具服务器和本地技能 Skills",
+            Self::Memory => "浏览、检索并管理跨会话沉淀的用户偏好与任务经验",
+            Self::Remote => "生成局域网配对二维码，使用手机或平板远程查看与操控",
+            Self::Purge => "管理 AGENTS.md 会话覆盖段、预设模板、规则库与技能包",
+            Self::RawConfig => "直接编辑并校验 ~/.lmcode/config.toml 原始配置文档",
+            Self::Updates => "版本信息、会话维护工具、数据目录入口与自动更新检查",
+        }
+    }
+
+    pub fn matches_query(self, query: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        let haystack = match self {
+            Self::General => {
+                "通用 外观 主题 深色 浅色 字体 快捷键 思考 锚定 general theme appearance font thinking"
+            }
+            Self::Providers => {
+                "供应商 api key base url 端点 密钥 余额 额度 vertex deepseek openai anthropic gemini provider"
+            }
+            Self::Models => {
+                "模型 目录 别名 上下文 输出 能力 思考 视觉 model alias context capability"
+            }
+            Self::Safety => {
+                "权限 安全 审批 沙箱 规则 allow deny ask yolo auto manual sandbox permission"
+            }
+            Self::ComputerUse => {
+                "电脑 操作 桌面 驱动 computer use cua bounded standard unrestricted"
+            }
+            Self::LoopControl => {
+                "循环 上下文 压缩 超时 步数 重试 loop compaction timeout reserved context"
+            }
+            Self::Extensions => "技能 扩展 插件 mcp skills server",
+            Self::Memory => "记忆 偏好 经验 memory memo semantic",
+            Self::Remote => "远程 局域网 二维码 手机 remote lan qr",
+            Self::Purge => "purge 清洗 覆盖 agents 预设 规则",
+            Self::RawConfig => "原始 配置 toml config.toml 源码",
+            Self::Updates => "关于 更新 版本 导出 压缩 目录 about update release version",
+        };
+        self.title().to_ascii_lowercase().contains(query)
+            || self.subtitle().to_ascii_lowercase().contains(query)
+            || haystack.contains(query)
+    }
 }
 
 /// Live multitasking status badge shown on sidebar sessions & Tasks panel.
@@ -587,7 +666,9 @@ pub enum Message {
 
     // ── LMD Purge ───────────────────────────────────────────────
     SetPurgeTab(PurgeTab),
-    RefreshPurge { reload_editor: bool },
+    RefreshPurge {
+        reload_editor: bool,
+    },
     PurgePromptAction(text_editor::Action),
     PurgeSavePrompt,
     PurgeClearPrompt,
@@ -615,26 +696,74 @@ pub enum Message {
 
     // ── Settings & Updater ──────────────────────────────────────
     SetSettingsTab(SettingsTab),
+    OpenSettingsTab(SettingsTab),
+    SettingsSearchChanged(String),
     ReloadSettings,
+    SetThemeMode(ThemeMode),
+    SetFontScale(f32),
+    ToggleSendWithCtrlEnter(bool),
+    ToggleWelcomeStarters(bool),
+    SetDefaultThinkingConfig(String),
+    ToggleAnchoredBootstrap(bool),
+    OpenConfigDir,
     ProviderIdChanged(String),
     ProviderTypeChanged(String),
     ProviderBaseUrlChanged(String),
     ProviderApiKeyChanged(String),
+    ProviderReasoningKeyChanged(String),
+    ProviderVertexProjectChanged(String),
+    ProviderVertexLocationChanged(String),
+    ProviderVertexCredsChanged(String),
+    ToggleProviderApiKeyVisible,
+    ToggleProviderEnabled(String, bool),
+    ClearProviderApiKey(String),
+    ApplyProviderPreset {
+        id: String,
+        provider_type: String,
+        base_url: String,
+    },
+    ResetProviderForm,
     EditProvider(String),
     SaveProvider,
     RemoveProvider(String),
     ModelAliasChanged(String),
+    ModelDisplayNameChanged(String),
     ModelProviderChanged(String),
     ModelWireNameChanged(String),
     ModelContextChanged(String),
+    ModelMaxOutputChanged(String),
+    ModelReasoningKeyChanged(String),
+    ModelCapThinkingToggled(bool),
+    ModelCapImageToggled(bool),
+    ModelCapVideoToggled(bool),
+    ModelSearchChanged(String),
+    ResetModelForm,
     EditModel(String),
     SaveModel,
     RemoveModel(String),
     SetDefaultModelConfig(String),
     SetDefaultPermissionConfig(PermissionMode),
     SetDefaultSandboxConfig(FileSandboxMode),
+    PermRuleDecisionChanged(RuleDecision),
+    PermRulePatternChanged(String),
+    PermRuleReasonChanged(String),
+    AddPermissionRule,
+    RemovePermissionRule(usize),
+    ToggleComputerUse(bool),
+    SetComputerUseMode(ComputerUsePermissionMode),
+    CuCommandChanged(String),
+    CuArgsChanged(String),
+    SaveComputerUseCommand,
+    ProbeComputerUseDriver,
+    ComputerUseDriverProbed(String),
     LoopMaxStepsChanged(String),
     LoopMaxRetriesChanged(String),
+    LoopCompactionRatioChanged(String),
+    LoopReservedCtxChanged(String),
+    LoopFirstTokenMsChanged(String),
+    LoopIdleMsChanged(String),
+    LoopPostWriteReviewsChanged(String),
+    ResetLoopControlDefaults,
     SaveLoopControl,
     RawConfigAction(text_editor::Action),
     SaveRawConfig,
@@ -785,6 +914,7 @@ pub struct App {
 
     // Settings & Updates
     pub settings_tab: SettingsTab,
+    pub settings_search: String,
     pub raw_config: RawConfig,
     pub config_load_error: Option<String>,
     pub raw_config_editor: text_editor::Content,
@@ -792,12 +922,35 @@ pub struct App {
     pub provider_type_input: String,
     pub provider_base_url_input: String,
     pub provider_api_key_input: String,
+    pub provider_show_key: bool,
+    pub provider_reasoning_key_input: String,
+    pub provider_vertex_project_input: String,
+    pub provider_vertex_location_input: String,
+    pub provider_vertex_creds_input: String,
     pub model_alias_input: String,
+    pub model_display_name_input: String,
     pub model_provider_input: String,
     pub model_wire_name_input: String,
     pub model_context_input: String,
+    pub model_max_output_input: String,
+    pub model_reasoning_key_input: String,
+    pub model_cap_thinking: bool,
+    pub model_cap_image_in: bool,
+    pub model_cap_video_in: bool,
+    pub model_search_query: String,
+    pub perm_rule_decision: RuleDecision,
+    pub perm_rule_pattern_input: String,
+    pub perm_rule_reason_input: String,
+    pub cu_command_input: String,
+    pub cu_args_input: String,
+    pub cu_driver_status: Option<String>,
     pub loop_max_steps_input: String,
     pub loop_max_retries_input: String,
+    pub loop_compaction_ratio_input: String,
+    pub loop_reserved_ctx_input: String,
+    pub loop_first_token_ms_input: String,
+    pub loop_idle_ms_input: String,
+    pub loop_post_write_reviews_input: String,
     pub provider_usage: ProviderUsageSnapshot,
     pub update_status: UpdateStatus,
 }
@@ -834,6 +987,16 @@ impl App {
         self.copied_feedback
             .as_ref()
             .is_some_and(|(k, at)| k == key && at.elapsed() < std::time::Duration::from_secs(2))
+    }
+
+    pub fn anchored_bootstrap_enabled(&self) -> bool {
+        self.raw_config
+            .extra
+            .get("anchored_bootstrap")
+            .and_then(|v| v.as_table())
+            .and_then(|t| t.get("enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
     }
 
     pub fn total_artifact_count(&self) -> usize {

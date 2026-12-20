@@ -133,7 +133,31 @@ pub fn view(app: &App) -> Element<'_, Message> {
         mode,
     );
 
+    let cmd_k_btn = icon_tooltip(
+        button(
+            row![
+                icons::icon(icons::SEARCH, 13.0, t.text_muted),
+                text(if cfg!(target_os = "macos") {
+                    "⌘K"
+                } else {
+                    "Ctrl+K"
+                })
+                .size(11)
+                .font(theme::mono_font())
+                .color(t.text_muted),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 9])
+        .style(theme::subtle_chip_button(mode))
+        .on_press(Message::OpenCommandPalette),
+        "命令面板与全局检索 (Ctrl+K)",
+        mode,
+    );
+
     header_row = header_row
+        .push(cmd_k_btn)
         .push(tool_btn(
             app,
             icons::GIT_BRANCH,
@@ -227,7 +251,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     container(header_col)
         .width(Length::Fill)
-        .padding([7, 14])
+        .padding([9, 16])
         .style(theme::topbar_style(mode))
         .into()
 }

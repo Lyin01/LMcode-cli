@@ -10,7 +10,9 @@
 use iced::border::Radius;
 use iced::overlay::menu;
 use iced::theme::Palette;
-use iced::widget::{button, container, pick_list, rule, scrollable, text_editor, text_input};
+use iced::widget::{
+    button, checkbox, container, pick_list, rule, scrollable, text_editor, text_input, toggler,
+};
 use iced::{Background, Border, Color, Font, Shadow, Theme, Vector};
 use serde::{Deserialize, Serialize};
 
@@ -75,24 +77,24 @@ pub struct LmTokens {
 }
 
 pub const DARK_TOKENS: LmTokens = LmTokens {
-    bg_base: rgb(0x21, 0x20, 0x1e),
-    bg_sidebar: rgb(0x1b, 0x1a, 0x18),
+    bg_base: rgb(0x21, 0x20, 0x1d),
+    bg_sidebar: rgb(0x19, 0x18, 0x16),
     bg_surface: rgb(0x2a, 0x29, 0x26),
-    bg_elevated: rgb(0x32, 0x31, 0x2d),
-    bg_hover: rgb(0x31, 0x30, 0x2c),
-    bg_active: rgb(0x3b, 0x39, 0x35),
-    bg_bubble: rgb(0x2d, 0x2c, 0x28),
-    bg_code: rgb(0x1c, 0x1b, 0x19),
-    border: rgba(0xf0, 0xec, 0xe4, 0.12),
-    border_subtle: rgba(0xf0, 0xec, 0xe4, 0.075),
-    border_strong: rgba(0xf0, 0xec, 0xe4, 0.24),
+    bg_elevated: rgb(0x33, 0x31, 0x2d),
+    bg_hover: rgb(0x30, 0x2f, 0x2b),
+    bg_active: rgb(0x3a, 0x38, 0x34),
+    bg_bubble: rgb(0x2f, 0x2e, 0x2a),
+    bg_code: rgb(0x1b, 0x1a, 0x18),
+    border: rgba(0xf0, 0xec, 0xe4, 0.095),
+    border_subtle: rgba(0xf0, 0xec, 0xe4, 0.06),
+    border_strong: rgba(0xf0, 0xec, 0xe4, 0.20),
     text_primary: rgb(0xf2, 0xf0, 0xea),
-    text_secondary: rgb(0xcb, 0xc7, 0xbe),
-    text_muted: rgb(0x90, 0x8c, 0x84),
-    accent: rgb(0xe4, 0xe1, 0xd8),
-    accent_hover: rgb(0xf5, 0xf3, 0xec),
-    accent_fg: rgb(0x1d, 0x1c, 0x1a),
-    accent_soft: rgba(0xf0, 0xec, 0xe4, 0.10),
+    text_secondary: rgb(0xc8, 0xc4, 0xbb),
+    text_muted: rgb(0x8e, 0x8a, 0x82),
+    accent: rgb(0xe8, 0xe5, 0xdc),
+    accent_hover: rgb(0xf7, 0xf5, 0xee),
+    accent_fg: rgb(0x1b, 0x1a, 0x18),
+    accent_soft: rgba(0xf0, 0xec, 0xe4, 0.085),
     link: rgb(0xa8, 0xc4, 0xe7),
     success: rgb(0x6f, 0xbf, 0x8b),
     success_soft: rgba(0x6f, 0xbf, 0x8b, 0.13),
@@ -107,35 +109,35 @@ pub const DARK_TOKENS: LmTokens = LmTokens {
 };
 
 pub const LIGHT_TOKENS: LmTokens = LmTokens {
-    bg_base: rgb(0xfa, 0xf8, 0xf4),
-    bg_sidebar: rgb(0xf1, 0xed, 0xe4),
+    bg_base: rgb(0xfa, 0xf9, 0xf5),
+    bg_sidebar: rgb(0xf0, 0xee, 0xe6),
     bg_surface: rgb(0xff, 0xff, 0xff),
     bg_elevated: rgb(0xff, 0xff, 0xff),
-    bg_hover: rgb(0xe8, 0xe3, 0xd9),
-    bg_active: rgb(0xdf, 0xd9, 0xcd),
-    bg_bubble: rgb(0xef, 0xeb, 0xe2),
-    bg_code: rgb(0xf3, 0xf0, 0xe9),
-    border: rgba(0x28, 0x24, 0x1e, 0.15),
-    border_subtle: rgba(0x28, 0x24, 0x1e, 0.10),
-    border_strong: rgba(0x28, 0x24, 0x1e, 0.28),
-    text_primary: rgb(0x24, 0x21, 0x1d),
-    text_secondary: rgb(0x4b, 0x46, 0x3f),
-    text_muted: rgb(0x72, 0x6c, 0x63),
-    accent: rgb(0x3a, 0x36, 0x30),
-    accent_hover: rgb(0x24, 0x21, 0x1d),
+    bg_hover: rgb(0xe8, 0xe4, 0xda),
+    bg_active: rgb(0xdf, 0xda, 0xce),
+    bg_bubble: rgb(0xed, 0xea, 0xe0),
+    bg_code: rgb(0xf3, 0xf0, 0xe8),
+    border: rgba(0x28, 0x24, 0x1e, 0.105),
+    border_subtle: rgba(0x28, 0x24, 0x1e, 0.065),
+    border_strong: rgba(0x28, 0x24, 0x1e, 0.22),
+    text_primary: rgb(0x1f, 0x1d, 0x1a),
+    text_secondary: rgb(0x4c, 0x47, 0x40),
+    text_muted: rgb(0x75, 0x6f, 0x66),
+    accent: rgb(0x2f, 0x2c, 0x27),
+    accent_hover: rgb(0x1c, 0x1a, 0x17),
     accent_fg: rgb(0xff, 0xff, 0xff),
-    accent_soft: rgba(0x28, 0x24, 0x1e, 0.08),
-    link: rgb(0x31, 0x5d, 0x90),
-    success: rgb(0x2c, 0x78, 0x4f),
-    success_soft: rgba(0x2c, 0x78, 0x4f, 0.11),
-    warning: rgb(0x90, 0x60, 0x1f),
-    warning_soft: rgba(0x90, 0x60, 0x1f, 0.12),
-    error: rgb(0xaa, 0x42, 0x37),
-    error_soft: rgba(0xaa, 0x42, 0x37, 0.11),
+    accent_soft: rgba(0x28, 0x24, 0x1e, 0.065),
+    link: rgb(0x2f, 0x5d, 0x90),
+    success: rgb(0x2b, 0x78, 0x4e),
+    success_soft: rgba(0x2b, 0x78, 0x4e, 0.11),
+    warning: rgb(0x94, 0x62, 0x1e),
+    warning_soft: rgba(0x94, 0x62, 0x1e, 0.11),
+    error: rgb(0xab, 0x42, 0x37),
+    error_soft: rgba(0xab, 0x42, 0x37, 0.10),
     selection: rgba(0xc6, 0x61, 0x3f, 0.26),
     claude_accent: rgb(0xc6, 0x61, 0x3f),
     claude_accent_hover: rgb(0xb3, 0x52, 0x32),
-    claude_accent_soft: rgba(0xc6, 0x61, 0x3f, 0.12),
+    claude_accent_soft: rgba(0xc6, 0x61, 0x3f, 0.115),
 };
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
@@ -246,12 +248,12 @@ pub fn composer_card(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
         border: Border {
             color: t.border,
             width: 1.0,
-            radius: Radius::new(16.0),
+            radius: Radius::new(20.0),
         },
         shadow: Shadow {
-            color: rgba(0, 0, 0, if mode == ThemeMode::Dark { 0.22 } else { 0.05 }),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 16.0,
+            color: rgba(0, 0, 0, if mode == ThemeMode::Dark { 0.28 } else { 0.07 }),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 24.0,
         },
         ..Default::default()
     }
@@ -268,9 +270,65 @@ pub fn surface_card(mode: ThemeMode, radius: f32) -> impl Fn(&Theme) -> containe
             radius: Radius::new(radius),
         },
         shadow: Shadow {
+            color: rgba(0, 0, 0, if mode == ThemeMode::Dark { 0.16 } else { 0.045 }),
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 8.0,
+        },
+        ..Default::default()
+    }
+}
+
+/// Calm editorial container used to group hairline-separated rows inside Full-Screen Settings.
+pub fn settings_group_card(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
+    let t = tokens(mode);
+    move |_| container::Style {
+        background: Some(Background::Color(t.bg_surface)),
+        text_color: Some(t.text_primary),
+        border: Border {
+            color: t.border,
+            width: 1.0,
+            radius: Radius::new(14.0),
+        },
+        shadow: Shadow {
             color: rgba(0, 0, 0, if mode == ThemeMode::Dark { 0.14 } else { 0.04 }),
-            offset: Vector::new(0.0, 1.0),
-            blur_radius: 4.0,
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 10.0,
+        },
+        ..Default::default()
+    }
+}
+
+/// Soft recessed borderless search bar container for sidebar & Settings rail.
+pub fn search_pill_box(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
+    let t = tokens(mode);
+    move |_| container::Style {
+        background: Some(Background::Color(if mode == ThemeMode::Dark {
+            rgba(0xf0, 0xec, 0xe4, 0.055)
+        } else {
+            rgba(0x28, 0x24, 0x1e, 0.05)
+        })),
+        text_color: Some(t.text_primary),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: Radius::new(10.0),
+        },
+        ..Default::default()
+    }
+}
+
+/// Miniature swatch block used for rendering visual Dark/Light theme previews.
+pub fn swatch_box(
+    bg: Color,
+    border_color: Color,
+    radius: f32,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: border_color,
+            width: if border_color.a > 0.0 { 1.0 } else { 0.0 },
+            radius: Radius::new(radius),
         },
         ..Default::default()
     }
@@ -516,9 +574,9 @@ pub fn bubble_card(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
         background: Some(Background::Color(t.bg_bubble)),
         text_color: Some(t.text_primary),
         border: Border {
-            color: t.border_subtle,
-            width: 1.0,
-            radius: Radius::new(14.0),
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: Radius::new(18.0),
         },
         ..Default::default()
     }
@@ -621,9 +679,251 @@ pub fn send_circle_button(
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,
-                radius: Radius::new(16.0),
+                radius: Radius::new(17.0),
             },
             ..Default::default()
+        }
+    }
+}
+
+/// Signature Claude Desktop terracotta primary CTA button (used for Save / Confirm).
+pub fn terracotta_button(mode: ThemeMode) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let t = tokens(mode);
+    move |_, status| {
+        let bg = match status {
+            button::Status::Hovered | button::Status::Pressed => t.claude_accent_hover,
+            button::Status::Disabled => t.bg_active,
+            button::Status::Active => t.claude_accent,
+        };
+        let fg = match status {
+            button::Status::Disabled => t.text_muted,
+            _ => Color::WHITE,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: Radius::new(9.0),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+/// Claude Desktop warm soft-terracotta "New chat" pill button in sidebar.
+pub fn cta_new_chat_button(mode: ThemeMode) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let t = tokens(mode);
+    move |_, status| {
+        let bg = match status {
+            button::Status::Hovered => Color {
+                a: if mode == ThemeMode::Dark { 0.24 } else { 0.18 },
+                ..t.claude_accent
+            },
+            button::Status::Pressed => Color {
+                a: if mode == ThemeMode::Dark { 0.30 } else { 0.24 },
+                ..t.claude_accent
+            },
+            _ => t.claude_accent_soft,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: t.claude_accent,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: Radius::new(10.0),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+/// Borderless warm surface chip for Welcome quick-start prompts and provider presets.
+pub fn subtle_chip_button(mode: ThemeMode) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let t = tokens(mode);
+    move |_, status| {
+        let bg = match status {
+            button::Status::Hovered => t.bg_active,
+            button::Status::Pressed => t.bg_elevated,
+            _ => {
+                if mode == ThemeMode::Dark {
+                    rgba(0xf0, 0xec, 0xe4, 0.06)
+                } else {
+                    rgba(0x28, 0x24, 0x1e, 0.055)
+                }
+            }
+        };
+        let fg = match status {
+            button::Status::Hovered | button::Status::Pressed => t.text_primary,
+            _ => t.text_secondary,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: Radius::new(10.0),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+/// Full-Screen Settings left navigation rail item.
+pub fn settings_nav_button(
+    mode: ThemeMode,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let t = tokens(mode);
+    move |_, status| {
+        let bg = if active {
+            t.claude_accent_soft
+        } else {
+            match status {
+                button::Status::Hovered => t.bg_hover,
+                button::Status::Pressed => t.bg_active,
+                _ => Color::TRANSPARENT,
+            }
+        };
+        let fg = if active {
+            t.text_primary
+        } else {
+            match status {
+                button::Status::Hovered => t.text_primary,
+                _ => t.text_secondary,
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: Radius::new(10.0),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+/// Rich selectable option card (Theme Preview, Thinking Budget, Permission, Sandbox, Computer Use).
+pub fn radio_card_button(
+    mode: ThemeMode,
+    selected: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let t = tokens(mode);
+    move |_, status| {
+        let bg = if selected {
+            t.claude_accent_soft
+        } else {
+            match status {
+                button::Status::Hovered => t.bg_hover,
+                button::Status::Pressed => t.bg_active,
+                _ => t.bg_surface,
+            }
+        };
+        let border_color = if selected {
+            t.claude_accent
+        } else {
+            match status {
+                button::Status::Hovered => t.border_strong,
+                _ => t.border,
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: t.text_primary,
+            border: Border {
+                color: border_color,
+                width: if selected { 1.5 } else { 1.0 },
+                radius: Radius::new(12.0),
+            },
+            shadow: Shadow {
+                color: rgba(0, 0, 0, if mode == ThemeMode::Dark { 0.12 } else { 0.03 }),
+                offset: Vector::new(0.0, 1.0),
+                blur_radius: 4.0,
+            },
+            ..Default::default()
+        }
+    }
+}
+
+/// Native pill toggle switch styled with Claude terracotta active track and crisp white knob.
+pub fn claude_toggler(mode: ThemeMode) -> impl Fn(&Theme, toggler::Status) -> toggler::Style {
+    let t = tokens(mode);
+    move |_, status| {
+        let (is_on, hovered, disabled) = match status {
+            toggler::Status::Active { is_toggled } => (is_toggled, false, false),
+            toggler::Status::Hovered { is_toggled } => (is_toggled, true, false),
+            toggler::Status::Disabled { is_toggled } => (is_toggled, false, true),
+        };
+        let bg = if disabled {
+            t.bg_hover
+        } else if is_on {
+            if hovered {
+                t.claude_accent_hover
+            } else {
+                t.claude_accent
+            }
+        } else if hovered {
+            t.border_strong
+        } else if mode == ThemeMode::Dark {
+            rgb(0x46, 0x44, 0x3f)
+        } else {
+            rgb(0xd4, 0xce, 0xc2)
+        };
+        toggler::Style {
+            background: Background::Color(bg),
+            background_border_width: 0.0,
+            background_border_color: Color::TRANSPARENT,
+            foreground: Background::Color(Color::WHITE),
+            foreground_border_width: 0.0,
+            foreground_border_color: Color::TRANSPARENT,
+            text_color: Some(t.text_primary),
+            border_radius: None,
+            padding_ratio: 0.13,
+        }
+    }
+}
+
+/// Warm terracotta-accented checkbox matching Settings & Extension forms.
+pub fn claude_checkbox(mode: ThemeMode) -> impl Fn(&Theme, checkbox::Status) -> checkbox::Style {
+    let t = tokens(mode);
+    move |_, status| {
+        let (checked, hovered) = match status {
+            checkbox::Status::Active { is_checked } => (is_checked, false),
+            checkbox::Status::Hovered { is_checked } => (is_checked, true),
+            checkbox::Status::Disabled { is_checked } => (is_checked, false),
+        };
+        let bg = if checked {
+            if hovered {
+                t.claude_accent_hover
+            } else {
+                t.claude_accent
+            }
+        } else if hovered {
+            t.bg_hover
+        } else {
+            t.bg_code
+        };
+        checkbox::Style {
+            background: Background::Color(bg),
+            icon_color: Color::WHITE,
+            border: Border {
+                color: if checked {
+                    t.claude_accent
+                } else if hovered {
+                    t.border_strong
+                } else {
+                    t.border
+                },
+                width: 1.0,
+                radius: Radius::new(5.0),
+            },
+            text_color: Some(t.text_primary),
         }
     }
 }
@@ -704,7 +1004,7 @@ pub fn stop_circle_button(mode: ThemeMode) -> impl Fn(&Theme, button::Status) ->
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,
-                radius: Radius::new(16.0),
+                radius: Radius::new(17.0),
             },
             ..Default::default()
         }
@@ -843,6 +1143,30 @@ pub fn editor_style(mode: ThemeMode) -> impl Fn(&Theme, text_editor::Status) -> 
             placeholder: t.text_muted,
             value: t.text_primary,
             selection: t.selection,
+        }
+    }
+}
+
+/// Clean styled dropdown for Settings forms (matching `input_style` geometry).
+pub fn form_pick_list_style(
+    mode: ThemeMode,
+) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
+    let t = tokens(mode);
+    move |_, status| {
+        let border_color = match status {
+            pick_list::Status::Hovered | pick_list::Status::Opened { .. } => t.border_strong,
+            _ => t.border,
+        };
+        pick_list::Style {
+            text_color: t.text_primary,
+            placeholder_color: t.text_muted,
+            handle_color: t.text_muted,
+            background: Background::Color(t.bg_code),
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: Radius::new(8.0),
+            },
         }
     }
 }

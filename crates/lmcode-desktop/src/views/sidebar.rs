@@ -63,19 +63,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .padding([2, 4])
     .align_y(Alignment::Center);
 
-    // 2. Primary action row: [+ 新建对话] [打开项目]
+    // 2. Primary action row: Claude Desktop warm terracotta [+ 新建对话] + calm [打开项目]
     let action_row = row![
         button(
             row![
-                icons::icon(icons::PLUS, 13.5, t.text_primary),
-                text("新建对话").size(12.5).color(t.text_primary),
+                icons::icon(icons::PLUS, 14.0, t.claude_accent),
+                text("新建对话").size(12.5).color(t.claude_accent),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
         )
         .width(Length::FillPortion(1))
-        .padding([7, 10])
-        .style(theme::secondary_button(mode))
+        .padding([8, 11])
+        .style(theme::cta_new_chat_button(mode))
         .on_press(Message::NewSession),
         button(
             row![
@@ -86,19 +86,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .align_y(Alignment::Center),
         )
         .width(Length::FillPortion(1))
-        .padding([7, 10])
+        .padding([8, 10])
         .style(theme::ghost_button(mode, false))
         .on_press(Message::PickProjectDirectory),
     ]
     .spacing(6);
 
-    // 3. Clean search pill (with Ctrl+K quick-palette trigger)
+    // 3. Soft borderless search pill (with Ctrl+K quick-palette trigger)
     let search_box = container(
         row![
             icons::icon(icons::SEARCH, 13.0, t.text_muted),
             text_input("搜索会话或项目...", &app.sidebar_search)
                 .on_input(Message::SidebarSearchChanged)
-                .padding([5, 2])
+                .padding([6, 2])
                 .size(12.5)
                 .style(theme::borderless_input_style(mode))
                 .width(Length::Fill),
@@ -120,8 +120,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .padding([2, 8])
-    .style(theme::code_box(mode));
+    .padding([2, 10])
+    .style(theme::search_pill_box(mode));
 
     // 4. Session list header + segmented [最近 | 项目] toggle
     let segmented = container(
@@ -327,24 +327,58 @@ pub fn view(app: &App) -> Element<'_, Message> {
         "设置"
     };
 
+    let settings_footer_btn = button(
+        row![
+            container(icons::icon(icons::SETTINGS, 14.5, t.claude_accent))
+                .padding(5)
+                .style(theme::badge_style(
+                    t.claude_accent_soft,
+                    t.claude_accent,
+                    iced::Color::TRANSPARENT,
+                )),
+            column![
+                row![
+                    text(settings_label).size(12.5).color(t.text_primary),
+                    if has_update {
+                        text("●").size(8.5).color(t.success)
+                    } else {
+                        text("").size(8.5)
+                    },
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+                text(format!("v{CURRENT_VERSION} · {} 会话", app.sessions.len()))
+                    .size(10.5)
+                    .font(theme::mono_font())
+                    .color(t.text_muted),
+            ]
+            .spacing(1)
+            .width(Length::Fill),
+            text("Ctrl+,")
+                .size(10)
+                .font(theme::mono_font())
+                .color(t.text_muted),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding([7, 8])
+    .style(theme::subtle_chip_button(mode))
+    .on_press(Message::TogglePanel(RightPanel::Settings));
+
     let bottom_nav = column![
         nav_item(app, icons::BLOCKS, "技能与 MCP", RightPanel::Extensions),
         nav_item(app, icons::BOOK_OPEN, "记忆库", RightPanel::Memory),
         nav_item(app, icons::FLASK, "LMD Purge", RightPanel::Purge),
         nav_item(app, icons::QR_CODE, "远程连接", RightPanel::Remote),
-        nav_item(app, icons::SETTINGS, settings_label, RightPanel::Settings),
-        row![
-            text(format!("v{CURRENT_VERSION} · Rust"))
-                .size(10.5)
-                .font(theme::mono_font())
-                .color(t.text_muted),
-            space::horizontal(),
-            text(format!("{} 会话", app.sessions.len()))
-                .size(10.5)
-                .font(theme::mono_font())
-                .color(t.text_muted),
-        ]
-        .padding([4, 8]),
+        container(settings_footer_btn).padding(Padding {
+            top: 4.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        }),
     ]
     .spacing(2);
 
@@ -569,7 +603,7 @@ fn session_row<'a>(app: &'a App, s: &'a SessionState, pinned: bool) -> Element<'
         .width(Length::Fill),
     )
     .width(Length::Fill)
-    .padding([6, 8])
+    .padding([7, 9])
     .style(theme::ghost_button(mode, active))
     .on_press(Message::ResumeSession(work_dir.clone(), s.id.clone()));
 

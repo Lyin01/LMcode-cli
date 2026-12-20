@@ -56,119 +56,128 @@ pub fn center_pane_width(app: &App) -> f32 {
 pub fn view(app: &App) -> Element<'_, Message> {
     let mode = app.theme_mode;
     let t = theme::tokens(mode);
+    let is_fullscreen_settings = app.active_panel == Some(RightPanel::Settings);
     let (show_sidebar, drawer_width, _center_w) = layout_metrics(app);
 
-    let mut main_row = row![].width(Length::Fill).height(Length::Fill);
-
-    if show_sidebar {
-        main_row = main_row
-            .push(sidebar::view(app))
-            .push(rule::vertical(1).style(theme::subtle_rule(mode)));
-    }
-
-    let mut center_col = column![
-        topbar::view(app),
-        rule::horizontal(1).style(theme::subtle_rule(mode)),
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill);
-
-    if app.goal_bar_open {
-        let goal_bar = container(
-            row![
-                icons::icon(icons::TARGET, 15.0, t.warning),
-                text("目标模式").size(12.5).color(t.warning),
-                text_input("输入本会话要持续达成的目标...", &app.goal_draft)
-                    .on_input(Message::GoalDraftChanged)
-                    .on_submit(Message::CreateGoal)
-                    .padding([6, 10])
-                    .size(13)
-                    .style(theme::input_style(mode))
-                    .width(Length::Fill),
-                button(text("启动目标").size(12.5))
-                    .padding([6, 12])
-                    .style(theme::primary_button(mode))
-                    .on_press(Message::CreateGoal),
-                button(icons::icon(icons::CLOSE_X, 14.0, t.text_muted))
-                    .padding([5, 7])
-                    .style(theme::ghost_button(mode, false))
-                    .on_press(Message::ToggleGoalBar),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([8, 18])
-        .style(theme::quiet_card(mode, 0.0));
-
-        center_col = center_col.push(goal_bar);
-    }
-
-    center_col = center_col.push(chat::view(app));
-
-    main_row = main_row.push(
-        container(center_col)
+    let base: Element<'_, Message> = if is_fullscreen_settings {
+        container(settings::view_fullscreen(app))
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(theme::base_bg(mode)),
-    );
+            .style(theme::base_bg(mode))
+            .into()
+    } else {
+        let mut main_row = row![].width(Length::Fill).height(Length::Fill);
 
-    if let Some(panel) = app.active_panel {
-        let body: Element<'_, Message> = match panel {
-            RightPanel::GitReview => git_panel::view(app),
-            RightPanel::Terminal => panels::view_terminal(app),
-            RightPanel::Extensions => panels::view_extensions(app),
-            RightPanel::Memory => panels::view_memory(app),
-            RightPanel::Automations => panels::view_automations(app),
-            RightPanel::Tasks => panels::view_tasks(app),
-            RightPanel::Inbox => panels::view_inbox(app),
-            RightPanel::Artifacts => panels::view_artifacts(app),
-            RightPanel::Purge => purge_panel::view(app),
-            RightPanel::Remote => remote_panel::view(app),
-            RightPanel::Settings => settings::view(app),
-            RightPanel::Shortcuts => panels::view_shortcuts(app),
-        };
+        if show_sidebar {
+            main_row = main_row
+                .push(sidebar::view(app))
+                .push(rule::vertical(1).style(theme::subtle_rule(mode)));
+        }
 
-        let drawer_header = container(
-            row![
-                text(panel.title()).size(14).color(t.text_primary),
-                space::horizontal(),
-                button(icons::icon(icons::CLOSE_X, 15.0, t.text_muted))
-                    .padding([5, 6])
-                    .style(theme::ghost_button(mode, false))
-                    .on_press(Message::ClosePanel),
-            ]
-            .align_y(Alignment::Center),
-        )
+        let mut center_col = column![
+            topbar::view(app),
+            rule::horizontal(1).style(theme::subtle_rule(mode)),
+        ]
         .width(Length::Fill)
-        .padding([11, 16]);
+        .height(Length::Fill);
 
-        let drawer = container(
-            column![
-                drawer_header,
-                rule::horizontal(1).style(theme::subtle_rule(mode)),
-                container(body)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .padding(14),
-            ]
+        if app.goal_bar_open {
+            let goal_bar = container(
+                row![
+                    icons::icon(icons::TARGET, 15.0, t.warning),
+                    text("目标模式").size(12.5).color(t.warning),
+                    text_input("输入本会话要持续达成的目标...", &app.goal_draft)
+                        .on_input(Message::GoalDraftChanged)
+                        .on_submit(Message::CreateGoal)
+                        .padding([6, 10])
+                        .size(13)
+                        .style(theme::input_style(mode))
+                        .width(Length::Fill),
+                    button(text("启动目标").size(12.5))
+                        .padding([6, 12])
+                        .style(theme::terracotta_button(mode))
+                        .on_press(Message::CreateGoal),
+                    button(icons::icon(icons::CLOSE_X, 14.0, t.text_muted))
+                        .padding([5, 7])
+                        .style(theme::ghost_button(mode, false))
+                        .on_press(Message::ToggleGoalBar),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
             .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fixed(drawer_width))
-        .height(Length::Fill)
-        .style(theme::drawer_style(mode));
+            .padding([8, 18])
+            .style(theme::quiet_card(mode, 0.0));
 
-        main_row = main_row
-            .push(rule::vertical(1).style(theme::subtle_rule(mode)))
-            .push(drawer);
-    }
+            center_col = center_col.push(goal_bar);
+        }
 
-    let base: Element<'_, Message> = container(main_row)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(theme::base_bg(mode))
-        .into();
+        center_col = center_col.push(chat::view(app));
+
+        main_row = main_row.push(
+            container(center_col)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::base_bg(mode)),
+        );
+
+        if let Some(panel) = app.active_panel {
+            let body: Element<'_, Message> = match panel {
+                RightPanel::GitReview => git_panel::view(app),
+                RightPanel::Terminal => panels::view_terminal(app),
+                RightPanel::Extensions => panels::view_extensions(app),
+                RightPanel::Memory => panels::view_memory(app),
+                RightPanel::Automations => panels::view_automations(app),
+                RightPanel::Tasks => panels::view_tasks(app),
+                RightPanel::Inbox => panels::view_inbox(app),
+                RightPanel::Artifacts => panels::view_artifacts(app),
+                RightPanel::Purge => purge_panel::view(app),
+                RightPanel::Remote => remote_panel::view(app),
+                RightPanel::Shortcuts => panels::view_shortcuts(app),
+                RightPanel::Settings => settings::view_fullscreen(app),
+            };
+
+            let drawer_header = container(
+                row![
+                    text(panel.title()).size(14).color(t.text_primary),
+                    space::horizontal(),
+                    button(icons::icon(icons::CLOSE_X, 15.0, t.text_muted))
+                        .padding([5, 6])
+                        .style(theme::ghost_button(mode, false))
+                        .on_press(Message::ClosePanel),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([11, 16]);
+
+            let drawer = container(
+                column![
+                    drawer_header,
+                    rule::horizontal(1).style(theme::subtle_rule(mode)),
+                    container(body)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .padding(14),
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill),
+            )
+            .width(Length::Fixed(drawer_width))
+            .height(Length::Fill)
+            .style(theme::drawer_style(mode));
+
+            main_row = main_row
+                .push(rule::vertical(1).style(theme::subtle_rule(mode)))
+                .push(drawer);
+        }
+
+        container(main_row)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::base_bg(mode))
+            .into()
+    };
 
     let mut layers = Stack::new().push(base);
 
@@ -196,7 +205,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             container(toast_pill)
                 .width(Length::Fill)
                 .padding(Padding {
-                    top: 56.0,
+                    top: if is_fullscreen_settings { 16.0 } else { 56.0 },
                     right: 24.0,
                     bottom: 0.0,
                     left: 24.0,
@@ -206,7 +215,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     }
 
     // Floating topbar `···` more-actions popover menu
-    if app.topbar_menu_open {
+    if app.topbar_menu_open && !is_fullscreen_settings {
         let backdrop = button(space())
             .width(Length::Fill)
             .height(Length::Fill)
@@ -579,8 +588,9 @@ pub fn icon_tooltip<'a>(
     .into()
 }
 
-pub fn markdown_settings(mode: ThemeMode) -> markdown::Settings {
+pub fn markdown_settings(mode: ThemeMode, font_scale: f32) -> markdown::Settings {
     let t = theme::tokens(mode);
+    let scale = font_scale.clamp(0.85, 1.25);
     let style = markdown::Style {
         font: theme::ui_font(),
         inline_code_highlight: markdown::Highlight {
@@ -597,15 +607,15 @@ pub fn markdown_settings(mode: ThemeMode) -> markdown::Settings {
         code_block_font: theme::mono_font(),
         link_color: t.link,
     };
-    let mut settings = markdown::Settings::with_text_size(14.5, style);
-    settings.code_size = Pixels(12.5);
-    settings.h1_size = Pixels(21.0);
-    settings.h2_size = Pixels(18.0);
-    settings.h3_size = Pixels(16.0);
-    settings.h4_size = Pixels(14.5);
-    settings.h5_size = Pixels(13.5);
-    settings.h6_size = Pixels(13.0);
-    settings.spacing = Pixels(10.0);
+    let mut settings = markdown::Settings::with_text_size(15.0 * scale, style);
+    settings.code_size = Pixels(12.5 * scale);
+    settings.h1_size = Pixels(22.0 * scale);
+    settings.h2_size = Pixels(18.5 * scale);
+    settings.h3_size = Pixels(16.0 * scale);
+    settings.h4_size = Pixels(14.5 * scale);
+    settings.h5_size = Pixels(13.5 * scale);
+    settings.h6_size = Pixels(13.0 * scale);
+    settings.spacing = Pixels(11.0);
     settings
 }
 
@@ -728,7 +738,11 @@ pub fn render_markdown<'a>(
         copied_key,
         key_prefix,
     };
-    markdown::view_with(content.items(), markdown_settings(app.theme_mode), &viewer)
+    markdown::view_with(
+        content.items(),
+        markdown_settings(app.theme_mode, app.persisted.font_scale),
+        &viewer,
+    )
 }
 
 pub fn tab_chip<'a>(

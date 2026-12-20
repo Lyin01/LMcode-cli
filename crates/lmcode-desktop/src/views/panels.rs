@@ -410,11 +410,13 @@ pub fn view_automations(app: &App) -> Element<'_, Message> {
                 checkbox(app.cron_recurring)
                     .label("循环执行（取消勾选则仅触发一次）")
                     .on_toggle(Message::CronRecurringToggled)
-                    .text_size(12),
+                    .size(16.0)
+                    .text_size(12)
+                    .style(theme::claude_checkbox(mode)),
                 space::horizontal(),
                 button(text("创建任务").size(12))
-                    .padding([5, 12])
-                    .style(theme::primary_button(mode))
+                    .padding([6, 14])
+                    .style(theme::terracotta_button(mode))
                     .on_press(Message::CreateCronTask),
             ]
             .align_y(Alignment::Center),

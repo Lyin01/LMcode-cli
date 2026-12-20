@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use iced::widget::{image, markdown, qr_code, text_editor};
 use iced::{Subscription, Task};
 use lmcode_core::config::{
-    PermissionMode, RawConfig, RawModelAlias, RawProvider, default_config_path, load_config,
-    save_config, validate_config_text, write_secret_file_atomic,
+    ComputerUseConfig, ComputerUsePermissionMode, PermissionConfig, PermissionMode, RawConfig,
+    RawModelAlias, RawProvider, RuleDecision, RuleScope, StoredPermissionRule, default_config_path,
+    lmcode_home, load_config, save_config, validate_config_text, write_secret_file_atomic,
 };
 use lmcode_core::session::SessionStore;
 use lmcode_core::tools::ask_user::AskUserAnswer;
@@ -158,6 +159,46 @@ pub fn boot_with_args(
         .and_then(|l| l.max_retries_per_step)
         .map(|v| v.to_string())
         .unwrap_or_else(|| "3".to_string());
+    let loop_compaction_ratio_input = raw_config
+        .loop_control
+        .as_ref()
+        .and_then(|l| l.compaction_trigger_ratio)
+        .map(|v| format!("{v:.2}"))
+        .unwrap_or_else(|| "0.85".to_string());
+    let loop_reserved_ctx_input = raw_config
+        .loop_control
+        .as_ref()
+        .and_then(|l| l.reserved_context_size)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "16000".to_string());
+    let loop_first_token_ms_input = raw_config
+        .loop_control
+        .as_ref()
+        .and_then(|l| l.stream_first_token_timeout_ms)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "30000".to_string());
+    let loop_idle_ms_input = raw_config
+        .loop_control
+        .as_ref()
+        .and_then(|l| l.stream_idle_timeout_ms)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "60000".to_string());
+    let loop_post_write_reviews_input = raw_config
+        .loop_control
+        .as_ref()
+        .and_then(|l| l.max_post_write_reviews_per_turn)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "3".to_string());
+    let cu_command_input = raw_config
+        .computer_use
+        .as_ref()
+        .and_then(|c| c.command.clone())
+        .unwrap_or_default();
+    let cu_args_input = raw_config
+        .computer_use
+        .as_ref()
+        .map(|c| c.args.join(" "))
+        .unwrap_or_default();
 
     let theme_mode = persisted.theme;
     let sidebar_open = persisted.sidebar_open;
@@ -273,7 +314,8 @@ pub fn boot_with_args(
         remote_port_input: "8765".to_string(),
         remote_qr: None,
         remote_starting: false,
-        settings_tab: SettingsTab::Providers,
+        settings_tab: SettingsTab::General,
+        settings_search: String::new(),
         raw_config,
         config_load_error,
         raw_config_editor: text_editor::Content::with_text(&raw_text),
@@ -281,12 +323,35 @@ pub fn boot_with_args(
         provider_type_input: "openai".to_string(),
         provider_base_url_input: String::new(),
         provider_api_key_input: String::new(),
+        provider_show_key: false,
+        provider_reasoning_key_input: String::new(),
+        provider_vertex_project_input: String::new(),
+        provider_vertex_location_input: String::new(),
+        provider_vertex_creds_input: String::new(),
         model_alias_input: String::new(),
+        model_display_name_input: String::new(),
         model_provider_input: String::new(),
         model_wire_name_input: String::new(),
         model_context_input: "128000".to_string(),
+        model_max_output_input: String::new(),
+        model_reasoning_key_input: String::new(),
+        model_cap_thinking: false,
+        model_cap_image_in: false,
+        model_cap_video_in: false,
+        model_search_query: String::new(),
+        perm_rule_decision: RuleDecision::Deny,
+        perm_rule_pattern_input: String::new(),
+        perm_rule_reason_input: String::new(),
+        cu_command_input,
+        cu_args_input,
+        cu_driver_status: None,
         loop_max_steps_input,
         loop_max_retries_input,
+        loop_compaction_ratio_input,
+        loop_reserved_ctx_input,
+        loop_first_token_ms_input,
+        loop_idle_ms_input,
+        loop_post_write_reviews_input,
         provider_usage: usage::ProviderUsageSnapshot::default(),
         update_status: UpdateStatus::Idle,
     };
@@ -325,48 +390,59 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     let keys_sub = iced::keyboard::listen().filter_map(|event| match event {
         iced::keyboard::Event::KeyPressed {
             key,
+            physical_key,
             modifiers,
             repeat: false,
             ..
         } => {
+            use iced::keyboard::key::{Code, Named, Physical};
             if modifiers.command() {
-                match key.as_ref() {
-                    iced::keyboard::Key::Character("b") => {
+                let code = match physical_key {
+                    Physical::Code(c) => Some(c),
+                    _ => None,
+                };
+                match (key.as_ref(), code) {
+                    (iced::keyboard::Key::Character("b" | "B"), _) | (_, Some(Code::KeyB)) => {
                         Some(Message::KeyboardShortcut(ShortcutAction::ToggleSidebar))
                     }
-                    iced::keyboard::Key::Character("k") => {
+                    (iced::keyboard::Key::Character("k" | "K"), _) | (_, Some(Code::KeyK)) => {
                         Some(Message::KeyboardShortcut(ShortcutAction::CommandPalette))
                     }
-                    iced::keyboard::Key::Character("f") => {
+                    (iced::keyboard::Key::Character("f" | "F"), _) | (_, Some(Code::KeyF)) => {
                         Some(Message::KeyboardShortcut(ShortcutAction::FindInChat))
                     }
-                    iced::keyboard::Key::Character("n") if modifiers.shift() => {
+                    (iced::keyboard::Key::Character("n" | "N"), _) | (_, Some(Code::KeyN))
+                        if modifiers.shift() =>
+                    {
                         Some(Message::KeyboardShortcut(ShortcutAction::NewWindow))
                     }
-                    iced::keyboard::Key::Character("n") => {
+                    (iced::keyboard::Key::Character("n" | "N"), _) | (_, Some(Code::KeyN)) => {
                         Some(Message::KeyboardShortcut(ShortcutAction::NewSession))
                     }
-                    iced::keyboard::Key::Character(",") => {
+                    (iced::keyboard::Key::Character("," | "，"), _) | (_, Some(Code::Comma)) => {
                         Some(Message::KeyboardShortcut(ShortcutAction::OpenSettings))
                     }
-                    iced::keyboard::Key::Character("g") if modifiers.shift() => {
+                    (iced::keyboard::Key::Character("g" | "G"), _) | (_, Some(Code::KeyG))
+                        if modifiers.shift() =>
+                    {
                         Some(Message::KeyboardShortcut(ShortcutAction::ToggleGit))
                     }
-                    iced::keyboard::Key::Character("`") => {
+                    (iced::keyboard::Key::Character("`"), _) | (_, Some(Code::Backquote)) => {
                         Some(Message::KeyboardShortcut(ShortcutAction::ToggleTerminal))
                     }
-                    iced::keyboard::Key::Character("/") => {
+                    (iced::keyboard::Key::Character("/" | "、"), _) | (_, Some(Code::Slash)) => {
                         Some(Message::KeyboardShortcut(ShortcutAction::OpenShortcuts))
                     }
-                    iced::keyboard::Key::Character("v") if modifiers.shift() => {
+                    (iced::keyboard::Key::Character("v" | "V"), _) | (_, Some(Code::KeyV))
+                        if modifiers.shift() =>
+                    {
                         Some(Message::KeyboardShortcut(ShortcutAction::PasteClipboard))
                     }
                     _ => None,
                 }
-            } else if matches!(
-                key.as_ref(),
-                iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
-            ) {
+            } else if matches!(key.as_ref(), iced::keyboard::Key::Named(Named::Escape))
+                || matches!(physical_key, Physical::Code(Code::Escape))
+            {
                 Some(Message::KeyboardShortcut(ShortcutAction::CancelOrClose))
             } else {
                 None
@@ -3295,6 +3371,124 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         // ── Settings & Updater ──────────────────────────────────
         Message::SetSettingsTab(tab) => {
             app.settings_tab = tab;
+            match tab {
+                SettingsTab::Purge => update(
+                    app,
+                    Message::RefreshPurge {
+                        reload_editor: true,
+                    },
+                ),
+                SettingsTab::Extensions | SettingsTab::Memory => {
+                    let _ = app.runtime.cmd_tx.send(RuntimeCommand::RefreshAllPanels);
+                    Task::none()
+                }
+                _ => Task::none(),
+            }
+        }
+        Message::OpenSettingsTab(tab) => {
+            app.topbar_menu_open = false;
+            app.active_panel = Some(RightPanel::Settings);
+            app.settings_tab = tab;
+            let _ = app.runtime.cmd_tx.send(RuntimeCommand::RefreshAllPanels);
+            let t1 = update(app, Message::ReloadSettings);
+            let t2 = if tab == SettingsTab::Purge {
+                update(
+                    app,
+                    Message::RefreshPurge {
+                        reload_editor: true,
+                    },
+                )
+            } else {
+                Task::none()
+            };
+            Task::batch([t1, t2])
+        }
+        Message::SettingsSearchChanged(val) => {
+            app.settings_search = val;
+            Task::none()
+        }
+        Message::SetThemeMode(mode) => {
+            app.theme_mode = mode;
+            app.persisted.theme = mode;
+            app.persisted.save();
+            Task::none()
+        }
+        Message::SetFontScale(scale) => {
+            app.persisted.font_scale = scale.clamp(0.85, 1.25);
+            app.persisted.save();
+            Task::none()
+        }
+        Message::ToggleSendWithCtrlEnter(enabled) => {
+            app.persisted.send_with_ctrl_enter = enabled;
+            app.persisted.save();
+            Task::none()
+        }
+        Message::ToggleWelcomeStarters(enabled) => {
+            app.persisted.show_welcome_starters = enabled;
+            app.persisted.save();
+            Task::none()
+        }
+        Message::SetDefaultThinkingConfig(level) => {
+            if guard_broken_config(app) {
+                return Task::none();
+            }
+            let norm = normalize_thinking_level(&level).unwrap_or_else(|| "off".to_string());
+            app.snapshot.thinking = norm.clone();
+            app.persisted.default_thinking = Some(norm.clone());
+            app.persisted.save();
+            app.raw_config.default_thinking = Some(norm != "off");
+            let mut tbl = app
+                .raw_config
+                .extra
+                .get("thinking")
+                .and_then(|v| v.as_table())
+                .cloned()
+                .unwrap_or_default();
+            if norm == "off" {
+                tbl.insert("mode".to_string(), toml::Value::String("off".to_string()));
+            } else {
+                tbl.insert("mode".to_string(), toml::Value::String("on".to_string()));
+                tbl.insert("effort".to_string(), toml::Value::String(norm.clone()));
+            }
+            app.raw_config
+                .extra
+                .insert("thinking".to_string(), toml::Value::Table(tbl));
+            let _ = app
+                .runtime
+                .cmd_tx
+                .send(RuntimeCommand::SetThinking { level: norm });
+            persist_and_reload_config(app, "已更新默认思考深度")
+        }
+        Message::ToggleAnchoredBootstrap(enabled) => {
+            if guard_broken_config(app) {
+                return Task::none();
+            }
+            let mut tbl = app
+                .raw_config
+                .extra
+                .get("anchored_bootstrap")
+                .and_then(|v| v.as_table())
+                .cloned()
+                .unwrap_or_default();
+            tbl.insert("enabled".to_string(), toml::Value::Boolean(enabled));
+            app.raw_config
+                .extra
+                .insert("anchored_bootstrap".to_string(), toml::Value::Table(tbl));
+            persist_and_reload_config(
+                app,
+                if enabled {
+                    "已开启首轮锚定引导"
+                } else {
+                    "已关闭首轮锚定引导"
+                },
+            )
+        }
+        Message::OpenConfigDir => {
+            let dir = lmcode_home();
+            let _ = std::fs::create_dir_all(&dir);
+            if let Err(err) = open_local_path(&dir) {
+                app.set_toast(err, true);
+            }
             Task::none()
         }
         Message::ReloadSettings => {
@@ -3302,19 +3496,19 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             let raw_text = std::fs::read_to_string(&cfg_path).unwrap_or_default();
             match load_config(Some(&cfg_path)) {
                 Ok(cfg) => {
-                    sync_loop_inputs_from_config(app, &cfg);
+                    sync_settings_inputs_from_config(app, &cfg);
                     app.raw_config = cfg;
                     app.config_load_error = None;
                 }
                 Err(err) => {
                     if cfg_path.exists() {
                         app.config_load_error = Some(err.to_string());
-                        app.toast = Some((
+                        app.set_toast(
                             format!(
                                 "config.toml 解析失败，请前往「原始配置」修复后再修改表单：{err}"
                             ),
                             true,
-                        ));
+                        );
                     } else {
                         app.raw_config = RawConfig::default();
                         app.config_load_error = None;
@@ -3340,6 +3534,77 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             app.provider_api_key_input = v;
             Task::none()
         }
+        Message::ProviderReasoningKeyChanged(v) => {
+            app.provider_reasoning_key_input = v;
+            Task::none()
+        }
+        Message::ProviderVertexProjectChanged(v) => {
+            app.provider_vertex_project_input = v;
+            Task::none()
+        }
+        Message::ProviderVertexLocationChanged(v) => {
+            app.provider_vertex_location_input = v;
+            Task::none()
+        }
+        Message::ProviderVertexCredsChanged(v) => {
+            app.provider_vertex_creds_input = v;
+            Task::none()
+        }
+        Message::ToggleProviderApiKeyVisible => {
+            app.provider_show_key = !app.provider_show_key;
+            Task::none()
+        }
+        Message::ToggleProviderEnabled(id, enabled) => {
+            if guard_broken_config(app) {
+                return Task::none();
+            }
+            if let Some(p) = app.raw_config.providers.get_mut(&id) {
+                p.enabled = Some(enabled);
+                return persist_and_reload_config(
+                    app,
+                    &format!("供应商 `{id}` 已{}", if enabled { "启用" } else { "停用" }),
+                );
+            }
+            Task::none()
+        }
+        Message::ClearProviderApiKey(id) => {
+            if guard_broken_config(app) {
+                return Task::none();
+            }
+            if let Some(p) = app.raw_config.providers.get_mut(&id) {
+                p.api_key = None;
+                app.provider_api_key_input.clear();
+                return persist_and_reload_config(app, &format!("已清除 `{id}` 保存的 API Key"));
+            }
+            Task::none()
+        }
+        Message::ApplyProviderPreset {
+            id,
+            provider_type,
+            base_url,
+        } => {
+            app.provider_id_input = id;
+            app.provider_type_input = provider_type;
+            app.provider_base_url_input = base_url;
+            app.provider_api_key_input.clear();
+            app.provider_reasoning_key_input.clear();
+            app.provider_vertex_project_input.clear();
+            app.provider_vertex_location_input = "us-central1".to_string();
+            app.provider_vertex_creds_input.clear();
+            Task::none()
+        }
+        Message::ResetProviderForm => {
+            app.provider_id_input.clear();
+            app.provider_type_input = "openai".to_string();
+            app.provider_base_url_input.clear();
+            app.provider_api_key_input.clear();
+            app.provider_show_key = false;
+            app.provider_reasoning_key_input.clear();
+            app.provider_vertex_project_input.clear();
+            app.provider_vertex_location_input.clear();
+            app.provider_vertex_creds_input.clear();
+            Task::none()
+        }
         Message::EditProvider(id) => {
             if let Some(p) = app.raw_config.providers.get(&id) {
                 app.provider_id_input = id;
@@ -3351,6 +3616,11 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 app.provider_base_url_input = p.base_url.clone().unwrap_or_default();
                 // Leave API key blank so saving keeps existing secret unless user enters a new one.
                 app.provider_api_key_input.clear();
+                app.provider_show_key = false;
+                app.provider_reasoning_key_input = p.reasoning_key.clone().unwrap_or_default();
+                app.provider_vertex_project_input = p.project.clone().unwrap_or_default();
+                app.provider_vertex_location_input = p.location.clone().unwrap_or_default();
+                app.provider_vertex_creds_input = p.credentials.clone().unwrap_or_default();
             }
             Task::none()
         }
@@ -3360,27 +3630,27 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             }
             let id = app.provider_id_input.trim().to_string();
             if id.is_empty() {
-                app.toast = Some(("请输入 Provider ID".to_string(), true));
+                app.set_toast("请输入 Provider ID", true);
                 return Task::none();
             }
             let ptype = app.provider_type_input.trim().to_string();
             if lmcode_llm::providers::ProviderType::parse(&ptype).is_err() {
-                app.toast = Some((
+                app.set_toast(
                     format!(
                         "不支持的供应商类型 `{ptype}`，可选：openai / anthropic / google-genai / openai_responses / vertexai / lmcode"
                     ),
                     true,
-                ));
+                );
                 return Task::none();
             }
-            // Merge into existing entry so custom_headers, enabled, default_model, Vertex fields & extra are preserved!
+            // Merge into existing entry so custom_headers, enabled, default_model & extra are preserved!
             let mut entry = app
                 .raw_config
                 .providers
                 .get(&id)
                 .cloned()
                 .unwrap_or_else(RawProvider::default);
-            entry.provider_type = ptype;
+            entry.provider_type = ptype.clone();
             let trimmed_url = app.provider_base_url_input.trim();
             entry.base_url = if trimmed_url.is_empty() {
                 None
@@ -3391,9 +3661,19 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             if !trimmed_key.is_empty() {
                 entry.api_key = Some(trimmed_key.to_string());
             }
+            let rk = app.provider_reasoning_key_input.trim();
+            entry.reasoning_key = (!rk.is_empty()).then(|| rk.to_string());
+            if ptype == "vertexai" {
+                let proj = app.provider_vertex_project_input.trim();
+                let loc = app.provider_vertex_location_input.trim();
+                let creds = app.provider_vertex_creds_input.trim();
+                entry.project = (!proj.is_empty()).then(|| proj.to_string());
+                entry.location = (!loc.is_empty()).then(|| loc.to_string());
+                entry.credentials = (!creds.is_empty()).then(|| creds.to_string());
+            }
             app.raw_config.providers.insert(id.clone(), entry);
             app.provider_api_key_input.clear();
-            persist_and_reload_config(app, &format!("已保存 Provider `{id}`"))
+            persist_and_reload_config(app, &format!("已保存供应商 `{id}`"))
         }
         Message::RemoveProvider(id) => {
             if guard_broken_config(app) {
@@ -3414,10 +3694,14 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     .first()
                     .map(|c| c.alias.clone());
             }
-            persist_and_reload_config(app, &format!("已删除 Provider `{id}`"))
+            persist_and_reload_config(app, &format!("已删除供应商 `{id}`"))
         }
         Message::ModelAliasChanged(v) => {
             app.model_alias_input = v;
+            Task::none()
+        }
+        Message::ModelDisplayNameChanged(v) => {
+            app.model_display_name_input = v;
             Task::none()
         }
         Message::ModelProviderChanged(v) => {
@@ -3432,15 +3716,71 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             app.model_context_input = v;
             Task::none()
         }
+        Message::ModelMaxOutputChanged(v) => {
+            app.model_max_output_input = v;
+            Task::none()
+        }
+        Message::ModelReasoningKeyChanged(v) => {
+            app.model_reasoning_key_input = v;
+            Task::none()
+        }
+        Message::ModelCapThinkingToggled(v) => {
+            app.model_cap_thinking = v;
+            Task::none()
+        }
+        Message::ModelCapImageToggled(v) => {
+            app.model_cap_image_in = v;
+            Task::none()
+        }
+        Message::ModelCapVideoToggled(v) => {
+            app.model_cap_video_in = v;
+            Task::none()
+        }
+        Message::ModelSearchChanged(v) => {
+            app.model_search_query = v;
+            Task::none()
+        }
+        Message::ResetModelForm => {
+            app.model_alias_input.clear();
+            app.model_display_name_input.clear();
+            app.model_provider_input.clear();
+            app.model_wire_name_input.clear();
+            app.model_context_input = "128000".to_string();
+            app.model_max_output_input.clear();
+            app.model_reasoning_key_input.clear();
+            app.model_cap_thinking = false;
+            app.model_cap_image_in = false;
+            app.model_cap_video_in = false;
+            Task::none()
+        }
         Message::EditModel(alias) => {
             if let Some(m) = app.raw_config.models.get(&alias) {
                 app.model_alias_input = alias;
+                app.model_display_name_input = m.display_name.clone().unwrap_or_default();
                 app.model_provider_input = m.provider.clone();
                 app.model_wire_name_input = m.model.clone();
                 app.model_context_input = m
                     .max_context_size
                     .map(|v| v.to_string())
                     .unwrap_or_default();
+                app.model_max_output_input =
+                    m.max_output_size.map(|v| v.to_string()).unwrap_or_default();
+                app.model_reasoning_key_input = m.reasoning_key.clone().unwrap_or_default();
+                app.model_cap_thinking = m
+                    .capabilities
+                    .as_ref()
+                    .and_then(|c| c.thinking)
+                    .unwrap_or(false);
+                app.model_cap_image_in = m
+                    .capabilities
+                    .as_ref()
+                    .and_then(|c| c.image_in)
+                    .unwrap_or(false);
+                app.model_cap_video_in = m
+                    .capabilities
+                    .as_ref()
+                    .and_then(|c| c.video_in)
+                    .unwrap_or(false);
             }
             Task::none()
         }
@@ -3452,14 +3792,14 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             let provider = app.model_provider_input.trim().to_string();
             let wire = app.model_wire_name_input.trim().to_string();
             if alias.is_empty() || provider.is_empty() || wire.is_empty() {
-                app.toast = Some(("请填写模型别名、Provider 和模型名".to_string(), true));
+                app.set_toast("请填写模型别名、所属供应商和真实模型 ID", true);
                 return Task::none();
             }
             if !app.raw_config.providers.contains_key(&provider) {
-                app.toast = Some((
-                    format!("供应商 `{provider}` 不存在，请先在「供应商」标签页添加"),
+                app.set_toast(
+                    format!("供应商 `{provider}` 不存在，请先在「模型供应商」页面添加"),
                     true,
-                ));
+                );
                 return Task::none();
             }
             let ctx_raw = app.model_context_input.trim();
@@ -3469,12 +3809,24 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 match ctx_raw.parse::<u64>() {
                     Ok(v) if v > 0 => Some(v),
                     _ => {
-                        app.toast = Some(("上下文窗口大小必须为正整数".to_string(), true));
+                        app.set_toast("上下文窗口大小必须为正整数", true);
                         return Task::none();
                     }
                 }
             };
-            // Merge into existing entry so display_name, max_output_size, capabilities & extra are preserved!
+            let out_raw = app.model_max_output_input.trim();
+            let max_out = if out_raw.is_empty() {
+                None
+            } else {
+                match out_raw.parse::<u64>() {
+                    Ok(v) if v > 0 => Some(v),
+                    _ => {
+                        app.set_toast("最大输出 Token 数必须为正整数", true);
+                        return Task::none();
+                    }
+                }
+            };
+            // Merge into existing entry so unmodeled keys & extra capability tags round-trip cleanly!
             let mut entry = app
                 .raw_config
                 .models
@@ -3484,6 +3836,36 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             entry.provider = provider;
             entry.model = wire;
             entry.max_context_size = ctx;
+            entry.max_output_size = max_out;
+            let disp = app.model_display_name_input.trim();
+            entry.display_name = (!disp.is_empty()).then(|| disp.to_string());
+            let rk = app.model_reasoning_key_input.trim();
+            entry.reasoning_key = (!rk.is_empty()).then(|| rk.to_string());
+
+            // Sync capabilities cleanly (preserving unknown raw_tags such as "tool_use").
+            let mut caps = entry.capabilities.take().unwrap_or_default();
+            caps.thinking = Some(app.model_cap_thinking);
+            caps.image_in = Some(app.model_cap_image_in);
+            caps.video_in = Some(app.model_cap_video_in);
+            if let Some(tags) = &mut caps.raw_tags {
+                tags.retain(|t| {
+                    !matches!(
+                        t.to_ascii_lowercase().as_str(),
+                        "thinking" | "reasoning" | "image_in" | "vision" | "video_in"
+                    )
+                });
+                if app.model_cap_thinking {
+                    tags.push("thinking".to_string());
+                }
+                if app.model_cap_image_in {
+                    tags.push("image_in".to_string());
+                }
+                if app.model_cap_video_in {
+                    tags.push("video_in".to_string());
+                }
+            }
+            entry.capabilities = Some(caps);
+
             app.raw_config.models.insert(alias.clone(), entry);
             if app.raw_config.default_model.is_none() {
                 app.raw_config.default_model = Some(alias.clone());
@@ -3514,6 +3896,10 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 return Task::none();
             }
             app.raw_config.default_permission_mode = Some(mode);
+            let _ = app
+                .runtime
+                .cmd_tx
+                .send(RuntimeCommand::SetPermission { mode });
             persist_and_reload_config(app, "已更新默认权限模式")
         }
         Message::SetDefaultSandboxConfig(sandbox) => {
@@ -3523,12 +3909,184 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             app.raw_config.default_file_sandbox = Some(sandbox);
             persist_and_reload_config(app, "已更新文件沙箱策略")
         }
+        Message::PermRuleDecisionChanged(d) => {
+            app.perm_rule_decision = d;
+            Task::none()
+        }
+        Message::PermRulePatternChanged(v) => {
+            app.perm_rule_pattern_input = v;
+            Task::none()
+        }
+        Message::PermRuleReasonChanged(v) => {
+            app.perm_rule_reason_input = v;
+            Task::none()
+        }
+        Message::AddPermissionRule => {
+            if guard_broken_config(app) {
+                return Task::none();
+            }
+            let pat = app.perm_rule_pattern_input.trim().to_string();
+            if pat.is_empty() {
+                app.set_toast(
+                    "请输入权限匹配规则（如 Bash(rm -rf *) 或 Write(src/**)）",
+                    true,
+                );
+                return Task::none();
+            }
+            let reason = app.perm_rule_reason_input.trim().to_string();
+            let perm = app
+                .raw_config
+                .permission
+                .get_or_insert_with(PermissionConfig::default);
+            perm.rules.push(StoredPermissionRule {
+                decision: app.perm_rule_decision,
+                scope: RuleScope::User,
+                pattern: pat,
+                reason: (!reason.is_empty()).then_some(reason),
+            });
+            app.perm_rule_pattern_input.clear();
+            app.perm_rule_reason_input.clear();
+            persist_and_reload_config(app, "已添加权限规则")
+        }
+        Message::RemovePermissionRule(idx) => {
+            if guard_broken_config(app) {
+                return Task::none();
+            }
+            if let Some(perm) = &mut app.raw_config.permission
+                && idx < perm.rules.len()
+            {
+                perm.rules.remove(idx);
+                return persist_and_reload_config(app, "已移除权限规则");
+            }
+            Task::none()
+        }
+        Message::ToggleComputerUse(enabled) => {
+            if guard_broken_config(app) {
+                return Task::none();
+            }
+            let cu = app
+                .raw_config
+                .computer_use
+                .get_or_insert_with(|| ComputerUseConfig {
+                    enabled: false,
+                    provider: None,
+                    command: None,
+                    args: Vec::new(),
+                    permission_mode: Some(ComputerUsePermissionMode::Standard),
+                });
+            cu.enabled = enabled;
+            if cu.permission_mode.is_none() {
+                cu.permission_mode = Some(ComputerUsePermissionMode::Standard);
+            }
+            persist_and_reload_config(
+                app,
+                if enabled {
+                    "已启用电脑操作 (Computer Use)"
+                } else {
+                    "已停用电脑操作 (Computer Use)"
+                },
+            )
+        }
+        Message::SetComputerUseMode(cu_mode) => {
+            if guard_broken_config(app) {
+                return Task::none();
+            }
+            let cu = app
+                .raw_config
+                .computer_use
+                .get_or_insert_with(|| ComputerUseConfig {
+                    enabled: true,
+                    provider: None,
+                    command: None,
+                    args: Vec::new(),
+                    permission_mode: Some(cu_mode),
+                });
+            cu.permission_mode = Some(cu_mode);
+            persist_and_reload_config(app, "已更新电脑操作权限模式")
+        }
+        Message::CuCommandChanged(v) => {
+            app.cu_command_input = v;
+            Task::none()
+        }
+        Message::CuArgsChanged(v) => {
+            app.cu_args_input = v;
+            Task::none()
+        }
+        Message::SaveComputerUseCommand => {
+            if guard_broken_config(app) {
+                return Task::none();
+            }
+            let cu = app
+                .raw_config
+                .computer_use
+                .get_or_insert_with(|| ComputerUseConfig {
+                    enabled: false,
+                    provider: None,
+                    command: None,
+                    args: Vec::new(),
+                    permission_mode: Some(ComputerUsePermissionMode::Standard),
+                });
+            let cmd = app.cu_command_input.trim();
+            cu.command = (!cmd.is_empty()).then(|| cmd.to_string());
+            cu.args = app
+                .cu_args_input
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            persist_and_reload_config(app, "已保存电脑操作驱动配置")
+        }
+        Message::ProbeComputerUseDriver => {
+            app.cu_driver_status = Some("正在检测本机驱动…".to_string());
+            let custom_cmd = app.cu_command_input.trim().to_string();
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || probe_cua_driver(&custom_cmd))
+                        .await
+                        .unwrap_or_else(|e| format!("检测异常: {e}"))
+                },
+                Message::ComputerUseDriverProbed,
+            )
+        }
+        Message::ComputerUseDriverProbed(status) => {
+            app.cu_driver_status = Some(status);
+            Task::none()
+        }
         Message::LoopMaxStepsChanged(v) => {
             app.loop_max_steps_input = v;
             Task::none()
         }
         Message::LoopMaxRetriesChanged(v) => {
             app.loop_max_retries_input = v;
+            Task::none()
+        }
+        Message::LoopCompactionRatioChanged(v) => {
+            app.loop_compaction_ratio_input = v;
+            Task::none()
+        }
+        Message::LoopReservedCtxChanged(v) => {
+            app.loop_reserved_ctx_input = v;
+            Task::none()
+        }
+        Message::LoopFirstTokenMsChanged(v) => {
+            app.loop_first_token_ms_input = v;
+            Task::none()
+        }
+        Message::LoopIdleMsChanged(v) => {
+            app.loop_idle_ms_input = v;
+            Task::none()
+        }
+        Message::LoopPostWriteReviewsChanged(v) => {
+            app.loop_post_write_reviews_input = v;
+            Task::none()
+        }
+        Message::ResetLoopControlDefaults => {
+            app.loop_max_steps_input = "50".to_string();
+            app.loop_max_retries_input = "3".to_string();
+            app.loop_compaction_ratio_input = "0.85".to_string();
+            app.loop_reserved_ctx_input = "16000".to_string();
+            app.loop_first_token_ms_input = "30000".to_string();
+            app.loop_idle_ms_input = "60000".to_string();
+            app.loop_post_write_reviews_input = "3".to_string();
             Task::none()
         }
         Message::SaveLoopControl => {
@@ -3538,15 +4096,75 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             let steps = match app.loop_max_steps_input.trim().parse::<u64>() {
                 Ok(v) if (1..=500).contains(&v) => v,
                 _ => {
-                    app.toast = Some(("单轮最大步骤数必须为 1~500 的正整数".to_string(), true));
+                    app.set_toast("单轮最大步骤数必须为 1~500 的正整数", true);
                     return Task::none();
                 }
             };
             let retries = match app.loop_max_retries_input.trim().parse::<u64>() {
                 Ok(v) if (1..=20).contains(&v) => v,
                 _ => {
-                    app.toast = Some(("单步最大重试次数必须为 1~20 的正整数".to_string(), true));
+                    app.set_toast("单步最大重试次数必须为 1~20 的正整数", true);
                     return Task::none();
+                }
+            };
+            let ratio_raw = app.loop_compaction_ratio_input.trim();
+            let ratio = if ratio_raw.is_empty() {
+                None
+            } else {
+                match ratio_raw.parse::<f64>() {
+                    Ok(v) if v.is_finite() && (0.10..=0.99).contains(&v) => Some(v),
+                    _ => {
+                        app.set_toast("自动压缩触发比例必须为 0.10 ~ 0.99 之间的小数", true);
+                        return Task::none();
+                    }
+                }
+            };
+            let reserved_raw = app.loop_reserved_ctx_input.trim();
+            let reserved = if reserved_raw.is_empty() {
+                None
+            } else {
+                match reserved_raw.parse::<u64>() {
+                    Ok(v) if v > 0 => Some(v),
+                    _ => {
+                        app.set_toast("预留上下文 Token 必须为正整数", true);
+                        return Task::none();
+                    }
+                }
+            };
+            let first_ms_raw = app.loop_first_token_ms_input.trim();
+            let first_ms = if first_ms_raw.is_empty() {
+                None
+            } else {
+                match first_ms_raw.parse::<u64>() {
+                    Ok(v) if v >= 1000 => Some(v),
+                    _ => {
+                        app.set_toast("首 Token 超时必须不小于 1000 ms", true);
+                        return Task::none();
+                    }
+                }
+            };
+            let idle_ms_raw = app.loop_idle_ms_input.trim();
+            let idle_ms = if idle_ms_raw.is_empty() {
+                None
+            } else {
+                match idle_ms_raw.parse::<u64>() {
+                    Ok(v) if v >= 1000 => Some(v),
+                    _ => {
+                        app.set_toast("流式空闲超时必须不小于 1000 ms", true);
+                        return Task::none();
+                    }
+                }
+            };
+            let reviews_raw = app.loop_post_write_reviews_input.trim();
+            let reviews = if reviews_raw.is_empty() {
+                None
+            } else {
+                match reviews_raw.parse::<u64>() {
+                    Ok(v) if v <= 20 => Some(v),
+                    _ => {
+                        app.set_toast("写后审查最大次数必须为 0~20 的整数", true);
+                        return Task::none();
+                    }
                 }
             };
             let lc = app
@@ -3555,7 +4173,12 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 .get_or_insert_with(Default::default);
             lc.max_steps_per_turn = Some(steps);
             lc.max_retries_per_step = Some(retries);
-            persist_and_reload_config(app, "已保存循环控制参数")
+            lc.compaction_trigger_ratio = ratio;
+            lc.reserved_context_size = reserved;
+            lc.stream_first_token_timeout_ms = first_ms;
+            lc.stream_idle_timeout_ms = idle_ms;
+            lc.max_post_write_reviews_per_turn = reviews;
+            persist_and_reload_config(app, "已保存循环与上下文控制参数")
         }
         Message::RawConfigAction(action) => {
             app.raw_config_editor.perform(action);
@@ -3567,16 +4190,16 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             match validate_config_text(&path, &text) {
                 Ok(parsed) => match write_secret_file_atomic(&path, &text) {
                     Ok(()) => {
-                        sync_loop_inputs_from_config(app, &parsed);
+                        sync_settings_inputs_from_config(app, &parsed);
                         app.raw_config = parsed;
                         app.config_load_error = None;
                         app.available_models = build_model_choices(&app.raw_config);
-                        app.toast = Some(("config.toml 校验通过并已保存".to_string(), false));
+                        app.set_toast("config.toml 校验通过并已保存", false);
                         let _ = app.runtime.cmd_tx.send(RuntimeCommand::ReloadConfig);
                     }
-                    Err(err) => app.toast = Some((format!("写入 config.toml 失败: {err}"), true)),
+                    Err(err) => app.set_toast(format!("写入 config.toml 失败: {err}"), true),
                 },
-                Err(err) => app.toast = Some((format!("TOML 校验失败: {err}"), true)),
+                Err(err) => app.set_toast(format!("TOML 校验失败: {err}"), true),
             }
             Task::none()
         }
@@ -3687,19 +4310,19 @@ fn filtered_slash_commands(composer_text: &str) -> Vec<(&'static str, &'static s
 
 fn guard_broken_config(app: &mut App) -> bool {
     if let Some(err) = &app.config_load_error {
-        app.toast = Some((
+        app.set_toast(
             format!(
-                "当前 config.toml 存在解析错误（{err}），已阻止表单覆盖写入，请先在「原始配置」标签页修复"
+                "当前 config.toml 存在解析错误（{err}），已阻止表单覆盖写入，请先在「原始配置」修复"
             ),
             true,
-        ));
+        );
         true
     } else {
         false
     }
 }
 
-fn sync_loop_inputs_from_config(app: &mut App, cfg: &RawConfig) {
+fn sync_settings_inputs_from_config(app: &mut App, cfg: &RawConfig) {
     app.loop_max_steps_input = cfg
         .loop_control
         .as_ref()
@@ -3712,6 +4335,90 @@ fn sync_loop_inputs_from_config(app: &mut App, cfg: &RawConfig) {
         .and_then(|l| l.max_retries_per_step)
         .map(|v| v.to_string())
         .unwrap_or_else(|| "3".to_string());
+    app.loop_compaction_ratio_input = cfg
+        .loop_control
+        .as_ref()
+        .and_then(|l| l.compaction_trigger_ratio)
+        .map(|v| format!("{v:.2}"))
+        .unwrap_or_else(|| "0.85".to_string());
+    app.loop_reserved_ctx_input = cfg
+        .loop_control
+        .as_ref()
+        .and_then(|l| l.reserved_context_size)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "16000".to_string());
+    app.loop_first_token_ms_input = cfg
+        .loop_control
+        .as_ref()
+        .and_then(|l| l.stream_first_token_timeout_ms)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "30000".to_string());
+    app.loop_idle_ms_input = cfg
+        .loop_control
+        .as_ref()
+        .and_then(|l| l.stream_idle_timeout_ms)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "60000".to_string());
+    app.loop_post_write_reviews_input = cfg
+        .loop_control
+        .as_ref()
+        .and_then(|l| l.max_post_write_reviews_per_turn)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "3".to_string());
+    app.cu_command_input = cfg
+        .computer_use
+        .as_ref()
+        .and_then(|c| c.command.clone())
+        .unwrap_or_default();
+    app.cu_args_input = cfg
+        .computer_use
+        .as_ref()
+        .map(|c| c.args.join(" "))
+        .unwrap_or_default();
+}
+
+fn probe_cua_driver(custom_command: &str) -> String {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if !custom_command.is_empty() {
+        let p = PathBuf::from(custom_command);
+        if p.is_file() {
+            return format!("已就绪：{}", p.display());
+        }
+        candidates.push(p);
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        let bin_names: &[&str] = if cfg!(windows) {
+            &[
+                "cua.exe",
+                "cua.cmd",
+                "agent-desktop.exe",
+                "agent-desktop.cmd",
+            ]
+        } else {
+            &["cua", "agent-desktop"]
+        };
+        for dir in std::env::split_paths(&path_var) {
+            for bin in bin_names {
+                let p = dir.join(bin);
+                if p.is_file() {
+                    return format!("已检测到驱动：{}", p.display());
+                }
+            }
+        }
+    }
+    if let Some(local) = dirs::data_local_dir() {
+        for rel in ["cua\\cua.exe", "LMcode\\cua.exe"] {
+            let p = local.join(rel);
+            if p.is_file() {
+                return format!("已检测到驱动：{}", p.display());
+            }
+        }
+    }
+    if !candidates.is_empty() {
+        format!("未在 PATH 中找到 `{custom_command}`，请填写完整可执行路径或先安装桌面驱动")
+    } else {
+        "未检测到本机 cua / agent-desktop 驱动（可在下方指定自定义命令路径）".to_string()
+    }
 }
 
 fn build_model_choices(raw_config: &RawConfig) -> Vec<ModelChoice> {
@@ -3805,11 +4512,11 @@ fn persist_and_reload_config(app: &mut App, success_msg: &str) -> Task<Message> 
                 app.raw_config_editor = text_editor::Content::with_text(&raw);
             }
             app.available_models = build_model_choices(&app.raw_config);
-            app.toast = Some((success_msg.to_string(), false));
+            app.set_toast(success_msg, false);
             let _ = app.runtime.cmd_tx.send(RuntimeCommand::ReloadConfig);
         }
         Err(err) => {
-            app.toast = Some((format!("保存配置失败: {err}"), true));
+            app.set_toast(format!("保存配置失败: {err}"), true);
         }
     }
     Task::none()
@@ -3952,7 +4659,8 @@ mod tests {
             remote_port_input: "8765".to_string(),
             remote_qr: None,
             remote_starting: false,
-            settings_tab: SettingsTab::Providers,
+            settings_tab: SettingsTab::General,
+            settings_search: String::new(),
             raw_config: RawConfig::default(),
             config_load_error: None,
             raw_config_editor: text_editor::Content::new(),
@@ -3960,12 +4668,35 @@ mod tests {
             provider_type_input: "openai".to_string(),
             provider_base_url_input: String::new(),
             provider_api_key_input: String::new(),
+            provider_show_key: false,
+            provider_reasoning_key_input: String::new(),
+            provider_vertex_project_input: String::new(),
+            provider_vertex_location_input: String::new(),
+            provider_vertex_creds_input: String::new(),
             model_alias_input: String::new(),
+            model_display_name_input: String::new(),
             model_provider_input: String::new(),
             model_wire_name_input: String::new(),
             model_context_input: "128000".to_string(),
+            model_max_output_input: String::new(),
+            model_reasoning_key_input: String::new(),
+            model_cap_thinking: false,
+            model_cap_image_in: false,
+            model_cap_video_in: false,
+            model_search_query: String::new(),
+            perm_rule_decision: RuleDecision::Deny,
+            perm_rule_pattern_input: String::new(),
+            perm_rule_reason_input: String::new(),
+            cu_command_input: String::new(),
+            cu_args_input: String::new(),
+            cu_driver_status: None,
             loop_max_steps_input: "50".to_string(),
             loop_max_retries_input: "3".to_string(),
+            loop_compaction_ratio_input: "0.85".to_string(),
+            loop_reserved_ctx_input: "16000".to_string(),
+            loop_first_token_ms_input: "30000".to_string(),
+            loop_idle_ms_input: "60000".to_string(),
+            loop_post_write_reviews_input: "3".to_string(),
             provider_usage: ProviderUsageSnapshot::default(),
             update_status: UpdateStatus::Idle,
         };
@@ -4786,5 +5517,135 @@ mod tests {
         );
         assert!(!app.bg_sessions.contains_key("idle-1"));
         assert!(app.bg_sessions.contains_key("busy-2"));
+    }
+
+    #[test]
+    fn fullscreen_settings_general_preferences_and_search_filter_work() {
+        let (mut app, _rx) = test_app();
+
+        // Opening Settings defaults to General tab and full-screen panel state; Esc closes it.
+        let _ = update(&mut app, Message::OpenSettingsTab(SettingsTab::General));
+        assert_eq!(app.active_panel, Some(RightPanel::Settings));
+        assert_eq!(app.settings_tab, SettingsTab::General);
+
+        // Theme preview card direct selection, font scale clamp, send shortcut, welcome starters.
+        let _ = update(&mut app, Message::SetThemeMode(ThemeMode::Light));
+        assert_eq!(app.theme_mode, ThemeMode::Light);
+        assert_eq!(app.persisted.theme, ThemeMode::Light);
+
+        let _ = update(&mut app, Message::SetFontScale(1.12));
+        assert!((app.persisted.font_scale - 1.12).abs() < 0.001);
+        let _ = update(&mut app, Message::SetFontScale(5.0));
+        assert!((app.persisted.font_scale - 1.25).abs() < 0.001);
+
+        let _ = update(&mut app, Message::ToggleSendWithCtrlEnter(true));
+        assert!(app.persisted.send_with_ctrl_enter);
+        let _ = update(&mut app, Message::ToggleWelcomeStarters(false));
+        assert!(!app.persisted.show_welcome_starters);
+
+        // Settings rail search matching covers Chinese and English keywords.
+        assert!(SettingsTab::ComputerUse.matches_query("电脑"));
+        assert!(SettingsTab::ComputerUse.matches_query("cua"));
+        assert!(SettingsTab::Safety.matches_query("sandbox"));
+        assert!(!SettingsTab::Updates.matches_query("vertex"));
+
+        // Escape closes full-screen Settings cleanly.
+        let _ = update(
+            &mut app,
+            Message::KeyboardShortcut(ShortcutAction::CancelOrClose),
+        );
+        assert_eq!(app.active_panel, None);
+    }
+
+    #[test]
+    fn settings_provider_model_rules_computer_use_and_loop_validation_contracts() {
+        let (mut app, _rx) = test_app();
+
+        // Apply provider preset fills id/type/base_url cleanly.
+        let _ = update(
+            &mut app,
+            Message::ApplyProviderPreset {
+                id: "anthropic".to_string(),
+                provider_type: "anthropic".to_string(),
+                base_url: "https://api.anthropic.com".to_string(),
+            },
+        );
+        assert_eq!(app.provider_id_input, "anthropic");
+        assert_eq!(app.provider_type_input, "anthropic");
+        assert_eq!(app.provider_base_url_input, "https://api.anthropic.com");
+
+        // Broken config load error guards against silently overwriting config.toml via form buttons.
+        app.config_load_error = Some("syntax error at line 3".to_string());
+        let _ = update(&mut app, Message::ToggleComputerUse(true));
+        assert!(
+            app.raw_config.computer_use.is_none(),
+            "broken config guard must block form mutations"
+        );
+        let _ = update(&mut app, Message::AddPermissionRule);
+        assert!(app.raw_config.permission.is_none());
+
+        // Loop control validation rejects out-of-range values before touching disk.
+        app.config_load_error = None;
+        app.loop_max_steps_input = "50".to_string();
+        app.loop_max_retries_input = "3".to_string();
+        app.loop_compaction_ratio_input = "1.50".to_string();
+        let _ = update(&mut app, Message::SaveLoopControl);
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(m, is_err)| *is_err && m.contains("0.10 ~ 0.99")),
+            "out-of-range compaction ratio must fail validation"
+        );
+
+        app.loop_compaction_ratio_input = "0.85".to_string();
+        app.loop_first_token_ms_input = "100".to_string();
+        let _ = update(&mut app, Message::SaveLoopControl);
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(m, is_err)| *is_err && m.contains("1000 ms")),
+            "sub-second first-token timeout must fail validation"
+        );
+
+        // ResetLoopControlDefaults restores documented defaults.
+        let _ = update(&mut app, Message::ResetLoopControlDefaults);
+        assert_eq!(app.loop_max_steps_input, "50");
+        assert_eq!(app.loop_compaction_ratio_input, "0.85");
+        assert_eq!(app.loop_reserved_ctx_input, "16000");
+        assert_eq!(app.loop_first_token_ms_input, "30000");
+        assert_eq!(app.loop_idle_ms_input, "60000");
+        assert_eq!(app.loop_post_write_reviews_input, "3");
+
+        // EditModel populates all extended fields including capabilities & display_name.
+        app.raw_config.models.insert(
+            "sonnet".to_string(),
+            RawModelAlias {
+                provider: "anthropic".to_string(),
+                model: "claude-sonnet-4".to_string(),
+                max_context_size: Some(200_000),
+                max_output_size: Some(16_384),
+                display_name: Some("Claude Sonnet 4".to_string()),
+                capabilities: Some(lmcode_core::config::ModelCapabilities {
+                    image_in: Some(true),
+                    video_in: Some(false),
+                    thinking: Some(true),
+                    raw_tags: Some(vec!["thinking".to_string(), "image_in".to_string()]),
+                }),
+                reasoning_key: Some("reasoning_content".to_string()),
+                extra: HashMap::new(),
+            },
+        );
+        let _ = update(&mut app, Message::EditModel("sonnet".to_string()));
+        assert_eq!(app.model_display_name_input, "Claude Sonnet 4");
+        assert_eq!(app.model_max_output_input, "16384");
+        assert_eq!(app.model_reasoning_key_input, "reasoning_content");
+        assert!(app.model_cap_thinking);
+        assert!(app.model_cap_image_in);
+        assert!(!app.model_cap_video_in);
+
+        // Empty permission rule pattern is rejected cleanly before writing disk.
+        app.perm_rule_pattern_input = "   ".to_string();
+        let _ = update(&mut app, Message::AddPermissionRule);
+        assert!(app.toast.as_ref().is_some_and(|(_, is_err)| *is_err));
     }
 }

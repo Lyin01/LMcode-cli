@@ -41,6 +41,12 @@ pub struct DesktopState {
     pub last_session_id: Option<String>,
     #[serde(default)]
     pub default_thinking: Option<String>,
+    #[serde(default = "default_font_scale")]
+    pub font_scale: f32,
+    #[serde(default)]
+    pub send_with_ctrl_enter: bool,
+    #[serde(default = "default_true")]
+    pub show_welcome_starters: bool,
 }
 
 fn default_width() -> f32 {
@@ -55,6 +61,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_font_scale() -> f32 {
+    1.0
+}
+
 impl Default for DesktopState {
     fn default() -> Self {
         Self {
@@ -67,6 +77,9 @@ impl Default for DesktopState {
             last_work_dir: None,
             last_session_id: None,
             default_thinking: None,
+            font_scale: default_font_scale(),
+            send_with_ctrl_enter: false,
+            show_welcome_starters: true,
         }
     }
 }
@@ -91,10 +104,17 @@ impl DesktopState {
         }
         parsed.window_width = parsed.window_width.clamp(920.0, 3840.0);
         parsed.window_height = parsed.window_height.clamp(620.0, 2160.0);
+        if !parsed.font_scale.is_finite() {
+            parsed.font_scale = default_font_scale();
+        }
+        parsed.font_scale = parsed.font_scale.clamp(0.85, 1.25);
         parsed
     }
 
     pub fn save(&self) {
+        if cfg!(test) {
+            return;
+        }
         let path = Self::state_path();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);

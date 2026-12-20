@@ -16,7 +16,7 @@ use crate::runtime::ModelChoice;
 use crate::services::attachments::AttachmentKind;
 use crate::state::{
     App, CHAT_SCROLL_ID, CHAT_SEARCH_INPUT_ID, COMPOSER_ID, ChatEntry, Message, PendingApproval,
-    PendingQuestionState, RightPanel, SLASH_COMMANDS,
+    PendingQuestionState, RightPanel, SLASH_COMMANDS, SettingsTab,
 };
 use crate::theme;
 use crate::views::{
@@ -68,7 +68,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .iter()
         .rposition(|e| matches!(e, ChatEntry::Assistant { raw_text, .. } if !raw_text.is_empty()));
 
-    let mut transcript = column![].spacing(16).width(Length::Fill);
+    let mut transcript = column![].spacing(20).width(Length::Fill);
     let mut matched_count = 0usize;
 
     let mut i = 0usize;
@@ -166,9 +166,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     }
 
     let centered_transcript = container(transcript)
-        .max_width(820.0)
+        .max_width(780.0)
         .width(Length::Fill)
-        .padding([22, 24]);
+        .padding([26, 28]);
 
     let scroll = scrollable(container(centered_transcript).center_x(Length::Fill))
         .id(iced::widget::Id::new(CHAT_SCROLL_ID))
@@ -226,11 +226,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
     bottom_stack = bottom_stack.push(
         container(
             container(view_composer(app, false))
-                .max_width(820.0)
+                .max_width(780.0)
                 .width(Length::Fill),
         )
         .center_x(Length::Fill)
-        .padding([6, 24]),
+        .padding(Padding {
+            top: 4.0,
+            right: 28.0,
+            bottom: 12.0,
+            left: 28.0,
+        }),
     );
 
     let mut root = column![].width(Length::Fill).height(Length::Fill);
@@ -324,63 +329,65 @@ fn view_welcome(app: &App) -> Element<'_, Message> {
     };
 
     let greeting_header = row![
-        container(icons::icon(icons::SPARKLES, 22.0, t.claude_accent))
-            .padding(8)
-            .style(theme::badge_style(
-                t.claude_accent_soft,
-                t.claude_accent,
-                iced::Color {
-                    a: 0.28,
-                    ..t.claude_accent
-                },
-            )),
-        text(greeting).size(26).color(t.text_primary),
+        icons::icon(icons::SPARKLES, 26.0, t.claude_accent),
+        text(greeting).size(30).color(t.text_primary),
     ]
     .spacing(12)
     .align_y(Alignment::Center);
 
-    // Quick-start prompt chips (Claude Desktop pattern)
-    let mut starter_row = row![].spacing(8).align_y(Alignment::Center);
-    for (title, prompt) in STARTER_PROMPTS {
-        starter_row = starter_row.push(
-            button(text(*title).size(12).color(t.text_secondary))
-                .padding([6, 11])
-                .style(theme::secondary_button(mode))
-                .on_press(Message::ComposerAction(text_editor::Action::Edit(
-                    text_editor::Edit::Paste(Arc::new((*prompt).to_string())),
-                ))),
-        );
-    }
-
     let mut content = column![
-        container(greeting_header).center_x(Length::Fill),
+        container(greeting_header)
+            .padding(Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 6.0,
+                left: 0.0,
+            })
+            .center_x(Length::Fill),
         view_composer(app, true),
-        container(
-            scrollable(starter_row).direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(0).scroller_width(0),
-            ))
-        )
-        .center_x(Length::Fill),
     ]
-    .spacing(16)
+    .spacing(18)
     .max_width(760.0)
     .width(Length::Fill);
+
+    // Quick-start prompt chips (borderless warm Claude Desktop pills)
+    if app.persisted.show_welcome_starters {
+        let mut starter_row = row![].spacing(8).align_y(Alignment::Center);
+        for (title, prompt) in STARTER_PROMPTS {
+            starter_row = starter_row.push(
+                button(text(*title).size(12.5))
+                    .padding([7, 14])
+                    .style(theme::subtle_chip_button(mode))
+                    .on_press(Message::ComposerAction(text_editor::Action::Edit(
+                        text_editor::Edit::Paste(Arc::new((*prompt).to_string())),
+                    ))),
+            );
+        }
+        content = content.push(
+            container(
+                scrollable(starter_row).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(0).scroller_width(0),
+                )),
+            )
+            .center_x(Length::Fill),
+        );
+    }
 
     // "欢迎回来" recent sessions briefing card
     if !app.sessions.is_empty() {
         let mut recent_list = column![
             row![
-                text("欢迎回来").size(12.5).color(t.text_secondary),
+                text("最近对话").size(12.5).color(t.text_secondary),
                 space::horizontal(),
                 text(format!("共 {} 个会话", app.sessions.len()))
                     .size(11.5)
                     .font(theme::mono_font())
                     .color(t.text_muted),
             ]
-            .padding([0, 6])
+            .padding([2, 10])
             .align_y(Alignment::Center),
         ]
-        .spacing(3);
+        .spacing(4);
 
         for s in app.sessions.iter().take(4) {
             let title = s
@@ -398,7 +405,7 @@ fn view_welcome(app: &App) -> Element<'_, Message> {
             recent_list = recent_list.push(
                 button(
                     row![
-                        icons::icon(icons::MESSAGE_SQUARE, 13.0, t.text_muted),
+                        icons::icon(icons::MESSAGE_SQUARE, 13.5, t.text_muted),
                         text(truncate_display_width(title, 44))
                             .size(13)
                             .color(t.text_primary),
@@ -407,12 +414,12 @@ fn view_welcome(app: &App) -> Element<'_, Message> {
                             .size(11.5)
                             .color(t.text_muted),
                     ]
-                    .spacing(8)
+                    .spacing(10)
                     .align_y(Alignment::Center)
                     .width(Length::Fill),
                 )
                 .width(Length::Fill)
-                .padding([7, 8])
+                .padding([8, 10])
                 .style(theme::ghost_button(mode, false))
                 .on_press(Message::ResumeSession(
                     PathBuf::from(&s.work_dir),
@@ -424,14 +431,14 @@ fn view_welcome(app: &App) -> Element<'_, Message> {
         content = content.push(
             container(recent_list)
                 .width(Length::Fill)
-                .padding([12, 12])
-                .style(theme::quiet_card(mode, 12.0)),
+                .padding([12, 10])
+                .style(theme::quiet_card(mode, 14.0)),
         );
     }
 
     content = content.push(
         container(
-            text("Agent 默认只在所选工作区内操作，需要额外权限时会向你确认 · 按 Ctrl+K 速切命令与会话")
+            text("Agent 默认仅在所选工作区内操作 · 按 Ctrl+K 速切命令与会话 · 按 Ctrl+, 打开全屏设置")
                 .size(11.5)
                 .color(t.text_muted),
         )
@@ -439,7 +446,7 @@ fn view_welcome(app: &App) -> Element<'_, Message> {
         .center_x(Length::Fill),
     );
 
-    let top_pad = (app.persisted.window_height * 0.11).clamp(44.0, 108.0);
+    let top_pad = (app.persisted.window_height * 0.13).clamp(52.0, 124.0);
     scrollable(
         container(content)
             .width(Length::Fill)
@@ -826,8 +833,10 @@ fn view_entry<'a>(
                 );
             }
 
+            let scale = app.persisted.font_scale.clamp(0.85, 1.25);
             if !body.trim().is_empty() {
-                bubble_col = bubble_col.push(text(body.as_str()).size(14.5).color(t.text_primary));
+                bubble_col =
+                    bubble_col.push(text(body.as_str()).size(15.0 * scale).color(t.text_primary));
             }
 
             let copy_key = format!("user-{idx}");
@@ -875,8 +884,8 @@ fn view_entry<'a>(
                 row![
                     space::horizontal(),
                     container(bubble_col)
-                        .max_width(640.0)
-                        .padding([10, 15])
+                        .max_width(620.0)
+                        .padding([11, 17])
                         .style(theme::bubble_card(mode)),
                 ],
                 action_row,
@@ -1101,8 +1110,8 @@ fn view_entry<'a>(
                             .width(Length::Fill),
                         )
                         .width(Length::Fill)
-                        .padding([9, 12])
-                        .style(theme::secondary_button(mode))
+                        .padding([10, 14])
+                        .style(theme::radio_card_button(mode, is_open))
                         .on_press(Message::OpenChatArtifact(art.id.clone())),
                     );
                 }
@@ -1232,14 +1241,14 @@ fn view_entry<'a>(
                         button(
                             row![
                                 icons::icon(icons::SETTINGS, 11.5, t.claude_accent),
-                                text("前往设置").size(11.5).color(t.claude_accent),
+                                text("检查供应商设置").size(11.5).color(t.claude_accent),
                             ]
                             .spacing(4)
                             .align_y(Alignment::Center),
                         )
                         .padding([4, 10])
                         .style(theme::claude_pill_button(mode, true))
-                        .on_press(Message::TogglePanel(RightPanel::Settings)),
+                        .on_press(Message::OpenSettingsTab(SettingsTab::Providers)),
                     );
                 }
 
@@ -1571,14 +1580,24 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
     let slash_open = app.slash_palette_open;
     let composer_empty = app.composer.is_empty();
     let browsing_history = app.prompt_history_idx.is_some();
+    let send_with_ctrl_enter = app.persisted.send_with_ctrl_enter;
+    let scale = app.persisted.font_scale.clamp(0.85, 1.25);
+
+    let placeholder_text = if app.turn_running {
+        if send_with_ctrl_enter {
+            "输入追问插入当前轮次…（Ctrl+Enter 发送，Esc 停止）"
+        } else {
+            "输入追问插入当前轮次…（Enter 发送，Esc 停止）"
+        }
+    } else if send_with_ctrl_enter {
+        "今天想一起完成什么？…（Ctrl+Enter 发送，Enter 换行）"
+    } else {
+        "今天想一起完成什么？…（Enter 发送，Shift+Enter 换行）"
+    };
 
     let editor = text_editor(&app.composer)
         .id(iced::widget::Id::new(COMPOSER_ID))
-        .placeholder(if app.turn_running {
-            "输入追问插入当前轮次…（Enter 发送，Esc 停止）"
-        } else {
-            "描述你想交给 Agent 完成的任务…（Enter 发送，Shift+Enter 换行）"
-        })
+        .placeholder(placeholder_text)
         .on_action(Message::ComposerAction)
         .key_binding(move |key_press: text_editor::KeyPress| {
             // CRITICAL P0 GUARD: iced 0.14 invokes key_binding even when Status::Active.
@@ -1589,15 +1608,29 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
                 key_press.key.as_ref(),
                 keyboard::Key::Named(keyboard::key::Named::Enter)
             ) {
-                if key_press.modifiers.shift() {
+                if send_with_ctrl_enter {
+                    if key_press.modifiers.command() && !key_press.modifiers.alt() {
+                        return Some(text_editor::Binding::Custom(if slash_open {
+                            Message::SlashConfirmSelected
+                        } else {
+                            Message::SendOrSteer
+                        }));
+                    }
+                    if slash_open && !key_press.modifiers.shift() && !key_press.modifiers.alt() {
+                        return Some(text_editor::Binding::Custom(Message::SlashConfirmSelected));
+                    }
                     return Some(text_editor::Binding::Enter);
-                }
-                if !key_press.modifiers.alt() {
-                    return Some(text_editor::Binding::Custom(if slash_open {
-                        Message::SlashConfirmSelected
-                    } else {
-                        Message::SendOrSteer
-                    }));
+                } else {
+                    if key_press.modifiers.shift() {
+                        return Some(text_editor::Binding::Enter);
+                    }
+                    if !key_press.modifiers.alt() {
+                        return Some(text_editor::Binding::Custom(if slash_open {
+                            Message::SlashConfirmSelected
+                        } else {
+                            Message::SendOrSteer
+                        }));
+                    }
                 }
             }
             // Smart Ctrl+Shift+V (image paste) & Ctrl+V (image if clipboard holds image, else text).
@@ -1646,10 +1679,10 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
             text_editor::Binding::from_key_press(key_press)
         })
         .height(Length::Shrink)
-        .min_height(46.0)
+        .min_height(50.0)
         .max_height(220.0)
         .padding([4, 4])
-        .size(14.5)
+        .size(15.0 * scale)
         .style(theme::composer_editor_style(mode));
 
     card_col = card_col.push(editor);
@@ -1693,8 +1726,8 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
         })
         .placeholder("模型")
         .text_size(11.5)
-        .padding([3, 5])
-        .width(Length::Fixed(if compact_composer { 166.0 } else { 210.0 }))
+        .padding([3, 6])
+        .width(Length::Fixed(if compact_composer { 156.0 } else { 196.0 }))
         .style(theme::ghost_pick_list_style(mode))
         .menu_style(theme::pick_list_menu_style(mode)),
     ]
@@ -1827,12 +1860,12 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
     if app.turn_running {
         right_actions = right_actions.push(icon_tooltip(
             button(
-                container(icons::icon(icons::SQUARE_STOP, 12.0, iced::Color::WHITE))
+                container(icons::icon(icons::SQUARE_STOP, 12.5, iced::Color::WHITE))
                     .center_x(Length::Fill)
                     .center_y(Length::Fill),
             )
-            .width(Length::Fixed(32.0))
-            .height(Length::Fixed(32.0))
+            .width(Length::Fixed(34.0))
+            .height(Length::Fixed(34.0))
             .style(theme::stop_circle_button(mode))
             .on_press(Message::CancelTurn),
             "停止当前生成 (Esc)",
@@ -1844,7 +1877,7 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
             button(
                 container(icons::icon(
                     icons::ARROW_UP,
-                    15.0,
+                    15.5,
                     if has_input {
                         iced::Color::WHITE
                     } else {
@@ -1854,8 +1887,8 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
                 .center_x(Length::Fill)
                 .center_y(Length::Fill),
             )
-            .width(Length::Fixed(32.0))
-            .height(Length::Fixed(32.0))
+            .width(Length::Fixed(34.0))
+            .height(Length::Fixed(34.0))
             .style(theme::send_circle_button(mode, has_input))
             .on_press(Message::SendOrSteer),
         );
@@ -1886,8 +1919,8 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
             })
             .placeholder("项目")
             .text_size(11.5)
-            .padding([3, 5])
-            .width(Length::Fixed(if compact_composer { 114.0 } else { 128.0 }))
+            .padding([3, 6])
+            .width(Length::Fixed(if compact_composer { 104.0 } else { 118.0 }))
             .style(theme::ghost_pick_list_style(mode))
             .menu_style(theme::pick_list_menu_style(mode)),
         ]
@@ -1916,7 +1949,7 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
     wrapper = wrapper.push(
         container(card_col)
             .width(Length::Fill)
-            .padding([12, 14])
+            .padding([14, 18])
             .style(theme::composer_card(mode)),
     );
 
@@ -1934,10 +1967,14 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
             t.text_muted
         };
 
+        let shortcut_hint = if app.persisted.send_with_ctrl_enter {
+            "Ctrl+Enter 发送 · Enter 换行 · Ctrl+K 速切"
+        } else {
+            "Enter 发送 · Shift+Enter 换行 · Ctrl+K 速切"
+        };
+
         let mut footer = row![
-            text("Enter 发送 · Shift+Enter 换行 · Ctrl+K 速切")
-                .size(11)
-                .color(t.text_muted),
+            text(shortcut_hint).size(11).color(t.text_muted),
             space::horizontal(),
             text(format!(
                 "ctx {} / {} ({pct}%) · total {} · {} 步",
