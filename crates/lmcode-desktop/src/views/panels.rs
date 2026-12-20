@@ -3,14 +3,16 @@
 //! Plan Artifacts, and Keyboard Shortcuts reference.
 
 use iced::widget::{
-    button, checkbox, column, container, markdown, row, rule, scrollable, space, text, text_input,
+    button, checkbox, column, container, row, rule, scrollable, space, text, text_input,
 };
 use iced::{Alignment, Element, Length};
 use lmcode_core::mcp_manager::McpStatus;
 
 use crate::state::{App, ExtensionsTab, Message, TERMINAL_SCROLL_ID, TasksTab};
 use crate::theme;
-use crate::views::{markdown_settings, status_pill, tab_chip, truncate_chars, truncate_multiline};
+use crate::views::{
+    icons, render_markdown, status_pill, tab_chip, truncate_chars, truncate_multiline,
+};
 
 // ── 1. Project Terminal ─────────────────────────────────────────────────────
 
@@ -709,28 +711,66 @@ pub fn view_tasks(app: &App) -> Element<'_, Message> {
 pub fn view_inbox(app: &App) -> Element<'_, Message> {
     let mode = app.theme_mode;
     let t = theme::tokens(mode);
+    let unread = app.unread_inbox_count();
 
-    let header = row![
+    let mut header = row![
         text(format!("共 {} 条通知", app.inbox.len()))
             .size(12)
             .color(t.text_muted),
         space::horizontal(),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    if unread > 0 {
+        header = header.push(
+            button(text("全部已读").size(12))
+                .padding([4, 10])
+                .style(theme::secondary_button(mode))
+                .on_press(Message::MarkAllInboxRead),
+        );
+    }
+    header = header.push(
         button(text("清空全部").size(12))
             .padding([4, 10])
             .style(theme::ghost_button(mode, false))
             .on_press(Message::ClearInbox),
-    ]
-    .align_y(Alignment::Center);
+    );
 
     let mut list = column![].spacing(8).width(Length::Fill);
     if app.inbox.is_empty() {
         list = list.push(
-            text("收件箱为空。定时任务与长任务通知会显示在这里。")
+            text("收件箱为空。定时任务与后台并行任务通知会显示在这里。")
                 .size(12.5)
                 .color(t.text_muted),
         );
     } else {
         for item in &app.inbox {
+            let mut footer_row = row![].spacing(6).align_y(Alignment::Center);
+            if let (Some(sid), Some(wd)) = (&item.session_id, &item.work_dir) {
+                footer_row = footer_row.push(
+                    button(
+                        row![
+                            text("跳转会话").size(11.5).color(t.claude_accent),
+                            icons::icon(icons::EXTERNAL_LINK, 11.0, t.claude_accent),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([3, 9])
+                    .style(theme::claude_pill_button(mode, true))
+                    .on_press(Message::JumpToInboxSession(wd.clone(), sid.clone())),
+                );
+            }
+            if !item.read {
+                footer_row = footer_row.push(
+                    button(text("标为已读").size(11))
+                        .padding([3, 8])
+                        .style(theme::secondary_button(mode))
+                        .on_press(Message::MarkInboxRead(item.id.clone())),
+                );
+            }
+
             list = list.push(
                 container(
                     column![
@@ -747,18 +787,9 @@ pub fn view_inbox(app: &App) -> Element<'_, Message> {
                         ]
                         .align_y(Alignment::Center),
                         text(item.body.as_str()).size(12).color(t.text_secondary),
-                        if !item.read {
-                            row![
-                                button(text("标为已读").size(11))
-                                    .padding([2, 8])
-                                    .style(theme::secondary_button(mode))
-                                    .on_press(Message::MarkInboxRead(item.id.clone())),
-                            ]
-                        } else {
-                            row![]
-                        },
+                        footer_row,
                     ]
-                    .spacing(5),
+                    .spacing(6),
                 )
                 .width(Length::Fill)
                 .padding(10)
@@ -779,85 +810,241 @@ pub fn view_inbox(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-// ── 7. Plan Artifacts ───────────────────────────────────────────────────────
+// ── 7. Artifacts (Chat Code/HTML/SVG Artifacts + Plan Markdown Files) ───────
 
 pub fn view_artifacts(app: &App) -> Element<'_, Message> {
     let mode = app.theme_mode;
     let t = theme::tokens(mode);
 
     let mut list = column![].spacing(4).width(Length::Fill);
-    if app.artifacts.is_empty() {
+    if app.chat_artifacts.is_empty() && app.artifacts.is_empty() {
         list = list.push(
-            text("~/.lmcode/plans/ 下暂无计划产物文档。")
-                .size(12.5)
+            text("当前对话与 ~/.lmcode/plans/ 均暂无产物。Agent 生成 HTML、SVG 或完整代码片段后会自动出现在这里。")
+                .size(12)
                 .color(t.text_muted),
         );
     } else {
-        for art in &app.artifacts {
-            let active = app.selected_artifact_id.as_deref() == Some(art.id.as_str());
+        if !app.chat_artifacts.is_empty() {
             list = list.push(
-                button(row![
-                    text(art.name.as_str())
-                        .size(12.5)
-                        .font(theme::mono_font())
-                        .color(if active {
-                            t.text_primary
-                        } else {
-                            t.text_secondary
-                        }),
-                    space::horizontal(),
-                ])
-                .width(Length::Fill)
-                .padding([5, 8])
-                .style(theme::ghost_button(mode, active))
-                .on_press(Message::SelectArtifact(art.id.clone())),
+                container(
+                    text(format!("本对话产物 ({})", app.chat_artifacts.len()))
+                        .size(11)
+                        .color(t.text_muted),
+                )
+                .padding([2, 6]),
             );
+            for art in &app.chat_artifacts {
+                let active = app.selected_chat_artifact_id.as_deref() == Some(art.id.as_str());
+                list = list.push(
+                    button(
+                        row![
+                            icons::icon(
+                                icons::CODE,
+                                12.5,
+                                if active {
+                                    t.claude_accent
+                                } else {
+                                    t.text_muted
+                                },
+                            ),
+                            text(truncate_chars(&art.title, 28))
+                                .size(12.5)
+                                .color(if active {
+                                    t.text_primary
+                                } else {
+                                    t.text_secondary
+                                }),
+                            space::horizontal(),
+                            status_pill(
+                                art.language.to_uppercase(),
+                                t.accent_soft,
+                                t.text_muted,
+                                t.border,
+                            ),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
+                    )
+                    .width(Length::Fill)
+                    .padding([5, 8])
+                    .style(theme::ghost_button(mode, active))
+                    .on_press(Message::OpenChatArtifact(art.id.clone())),
+                );
+            }
+        }
+        if !app.artifacts.is_empty() {
+            list = list.push(
+                container(
+                    text(format!("计划文档 ({})", app.artifacts.len()))
+                        .size(11)
+                        .color(t.text_muted),
+                )
+                .padding([6, 6]),
+            );
+            for art in &app.artifacts {
+                let active = app.selected_artifact_id.as_deref() == Some(art.id.as_str());
+                list = list.push(
+                    button(
+                        row![
+                            icons::icon(icons::FILE_TEXT, 12.5, t.text_muted),
+                            text(art.name.as_str())
+                                .size(12.5)
+                                .font(theme::mono_font())
+                                .color(if active {
+                                    t.text_primary
+                                } else {
+                                    t.text_secondary
+                                }),
+                            space::horizontal(),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([5, 8])
+                    .style(theme::ghost_button(mode, active))
+                    .on_press(Message::SelectArtifact(art.id.clone())),
+                );
+            }
         }
     }
 
     let list_box = container(
         scrollable(list)
-            .height(Length::Fixed(140.0))
+            .height(Length::Fixed(148.0))
             .style(theme::subtle_scrollable(mode)),
     )
     .width(Length::Fill)
     .padding(6)
     .style(theme::code_box(mode));
 
-    let selected_path = app
+    let selected_chat = app
+        .selected_chat_artifact_id
+        .as_deref()
+        .and_then(|id| app.chat_artifacts.iter().find(|a| a.id == id));
+    let selected_plan_path = app
         .selected_artifact_id
         .as_deref()
         .and_then(|id| app.artifacts.iter().find(|a| a.id == id))
         .map(|a| a.path.clone());
 
-    let preview: Element<'_, Message> = if let Some(art_path) = selected_path {
-        column![
-            row![
-                text("Markdown 预览").size(12).color(t.text_muted),
-                space::horizontal(),
+    let has_selection = selected_chat.is_some() || selected_plan_path.is_some();
+
+    let preview: Element<'_, Message> = if has_selection {
+        let copied = app.is_copied("artifact-source");
+        let title_label = selected_chat
+            .map(|a| a.title.as_str())
+            .unwrap_or("Markdown 预览");
+        let mut toolbar = row![
+            text(truncate_chars(title_label, 22))
+                .size(12.5)
+                .color(t.text_primary),
+            space::horizontal(),
+            button(
+                row![
+                    icons::icon(
+                        if app.artifact_show_source {
+                            icons::EYE
+                        } else {
+                            icons::CODE
+                        },
+                        12.0,
+                        t.text_secondary,
+                    ),
+                    text(if app.artifact_show_source {
+                        "渲染"
+                    } else {
+                        "源码"
+                    })
+                    .size(11.5)
+                    .color(t.text_secondary),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 8])
+            .style(theme::ghost_button(mode, app.artifact_show_source))
+            .on_press(Message::ToggleArtifactSourceView),
+            button(
+                row![
+                    icons::icon(
+                        if copied { icons::CHECK } else { icons::COPY },
+                        12.0,
+                        if copied { t.success } else { t.text_secondary },
+                    ),
+                    text(if copied { "已复制" } else { "复制" })
+                        .size(11.5)
+                        .color(if copied { t.success } else { t.text_secondary }),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 8])
+            .style(theme::ghost_button(mode, false))
+            .on_press(Message::CopyArtifactSource),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center);
+
+        if selected_chat.is_some_and(|a| a.is_web_previewable()) {
+            toolbar = toolbar.push(
+                button(
+                    row![
+                        icons::icon(icons::EXTERNAL_LINK, 12.0, t.claude_accent),
+                        text("浏览器预览").size(11.5).color(t.claude_accent),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([4, 9])
+                .style(theme::claude_pill_button(mode, true))
+                .on_press(Message::OpenArtifactInBrowser),
+            );
+        } else if let Some(art_path) = selected_plan_path {
+            toolbar = toolbar.push(
                 button(text("外部打开").size(11.5))
-                    .padding([4, 10])
+                    .padding([4, 9])
                     .style(theme::ghost_button(mode, false))
                     .on_press(Message::OpenLocalPath(art_path)),
-                button(text("另存为...").size(11.5))
-                    .padding([4, 10])
-                    .style(theme::secondary_button(mode))
-                    .on_press(Message::SaveArtifactAs),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            container(
-                scrollable(
-                    markdown::view(app.artifact_markdown.items(), markdown_settings(mode))
-                        .map(|uri| Message::OpenUrl(uri.to_string())),
-                )
-                .height(Length::Fill)
-                .style(theme::subtle_scrollable(mode)),
+            );
+        }
+
+        toolbar = toolbar.push(
+            button(text("另存为").size(11.5))
+                .padding([4, 9])
+                .style(theme::secondary_button(mode))
+                .on_press(Message::SaveArtifactAs),
+        );
+
+        let body_view: Element<'_, Message> = if app.artifact_show_source {
+            scrollable(
+                text(app.artifact_raw.as_str())
+                    .size(12)
+                    .font(theme::mono_font())
+                    .color(t.text_secondary),
             )
-            .width(Length::Fill)
             .height(Length::Fill)
-            .padding(10)
-            .style(theme::surface_card(mode, 8.0)),
+            .style(theme::subtle_scrollable(mode))
+            .into()
+        } else {
+            scrollable(render_markdown(
+                app,
+                &app.artifact_markdown,
+                "artifact".to_string(),
+            ))
+            .height(Length::Fill)
+            .style(theme::subtle_scrollable(mode))
+            .into()
+        };
+
+        column![
+            toolbar,
+            container(body_view)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(10)
+                .style(theme::surface_card(mode, 10.0)),
         ]
         .spacing(6)
         .width(Length::Fill)
@@ -865,7 +1052,7 @@ pub fn view_artifacts(app: &App) -> Element<'_, Message> {
         .into()
     } else {
         container(
-            text("点击上方产物即可预览 Markdown 并导出。")
+            text("点击上方产物或对话中的产物卡片即可查看代码、预览并导出。")
                 .size(12)
                 .color(t.text_muted),
         )
@@ -887,9 +1074,15 @@ pub fn view_shortcuts(app: &App) -> Element<'_, Message> {
     let t = theme::tokens(mode);
 
     let items: &[(&str, &str)] = &[
+        ("Ctrl + K", "命令面板：速切会话、模型与所有常用操作"),
+        ("Ctrl + F", "在当前对话中搜索消息与工具输出"),
         ("Enter / Ctrl+Enter", "发送消息 / 运行中追问 (Steer)"),
         ("Shift + Enter", "输入框内换行"),
-        ("Ctrl + Shift + V", "粘贴剪贴板截图作为图片附件"),
+        (
+            "Ctrl + V / Ctrl + Shift + V",
+            "智能粘贴（剪贴板有图自动附加图片，否则粘贴文本）",
+        ),
+        ("↑ / ↓（空输入框）", "翻阅历史提问 / 上下选择斜杠命令"),
         ("Ctrl + B", "显示 / 隐藏左侧边栏"),
         ("Ctrl + N", "新建对话（后台运行中的会话保持并行不中断）"),
         ("Ctrl + Shift + N", "新建独立桌面窗口（多窗口并行执行任务）"),
@@ -897,7 +1090,7 @@ pub fn view_shortcuts(app: &App) -> Element<'_, Message> {
         ("Ctrl + Shift + G", "切换 Git 审查与 Worktrees 面板"),
         ("Ctrl + `", "切换项目内嵌终端"),
         ("Ctrl + /", "打开快捷键速查表"),
-        ("Esc", "取消当前运行 / 关闭右侧抽屉"),
+        ("Esc", "关闭弹窗与抽屉 / 中断当前生成"),
         ("Ctrl + Shift + L", "全局热键：唤起并聚焦 LMCODE 窗口"),
         ("Ctrl + Shift + M", "全局热键：最小化 LMCODE 窗口"),
     ];

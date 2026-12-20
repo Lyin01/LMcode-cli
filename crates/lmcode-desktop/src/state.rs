@@ -22,7 +22,9 @@ use crate::runtime::{
     ArtifactEntry, HistoryBubble, InboxItem, ModelChoice, RuntimeEvent, RuntimeHandles,
     SessionSnapshot,
 };
-use crate::services::attachments::PendingAttachment;
+use crate::services::attachments::{
+    ClipboardPayload, PendingAttachment, extract_attachment_blocks,
+};
 use crate::services::git::{
     DiffSectionKind, GitFileDiff, GitRepoSnapshot, HunkAction, WorktreeEntry,
 };
@@ -37,6 +39,26 @@ use crate::theme::ThemeMode;
 
 pub const CHAT_SCROLL_ID: &str = "lmcode-chat-scroll";
 pub const TERMINAL_SCROLL_ID: &str = "lmcode-terminal-scroll";
+pub const COMPOSER_ID: &str = "lmcode-composer";
+pub const CMD_PALETTE_INPUT_ID: &str = "lmcode-cmd-palette-input";
+pub const CHAT_SEARCH_INPUT_ID: &str = "lmcode-chat-search-input";
+pub const INLINE_TITLE_INPUT_ID: &str = "lmcode-inline-title-input";
+
+pub const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/plan", "切换 Plan 只读规划模式"),
+    ("/compact", "压缩当前上下文并保留核心记忆"),
+    ("/undo", "撤销上一轮对话"),
+    ("/goal", "打开目标模式"),
+    ("/git", "打开 Git 审查与 Worktrees"),
+    ("/terminal", "打开项目内嵌终端"),
+    ("/mcp", "管理 MCP 服务器与技能"),
+    ("/memory", "搜索与管理跨会话记忆库"),
+    ("/purge", "打开 LMD Purge 清洗面板"),
+    ("/remote", "开启局域网远程连接"),
+    ("/settings", "打开供应商/模型/安全设置"),
+    ("/export", "导出当前会话为 ZIP 归档"),
+    ("/clear", "新建空白对话"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarTab {
@@ -160,11 +182,84 @@ pub struct BackgroundSessionBuffer {
     pub snapshot: SessionSnapshot,
     pub messages: Vec<ChatEntry>,
     pub turn_running: bool,
+    pub step_start_len: Option<usize>,
     pub retry_banner: Option<String>,
     pub pending_approval: Option<PendingApproval>,
     pub pending_question: Option<PendingQuestionState>,
+    pub pending_attachments: Vec<PendingAttachment>,
     pub composer_draft: String,
     pub activity: Option<SessionActivity>,
+}
+
+/// Extracted substantial code/HTML/SVG/Markdown artifact from an assistant message
+/// (Claude Desktop Artifacts pattern).
+#[derive(Debug, Clone)]
+pub struct ChatArtifact {
+    pub id: String,
+    pub title: String,
+    pub language: String,
+    pub content: String,
+    pub message_index: usize,
+}
+
+impl ChatArtifact {
+    pub fn is_web_previewable(&self) -> bool {
+        matches!(
+            self.language.to_ascii_lowercase().as_str(),
+            "html" | "htm" | "svg"
+        )
+    }
+
+    pub fn is_markdown(&self) -> bool {
+        matches!(
+            self.language.to_ascii_lowercase().as_str(),
+            "md" | "markdown"
+        )
+    }
+
+    pub fn suggested_extension(&self) -> &'static str {
+        match self.language.to_ascii_lowercase().as_str() {
+            "html" | "htm" => "html",
+            "svg" => "svg",
+            "rs" | "rust" => "rs",
+            "ts" | "typescript" => "ts",
+            "tsx" => "tsx",
+            "js" | "javascript" => "js",
+            "jsx" => "jsx",
+            "py" | "python" => "py",
+            "json" => "json",
+            "toml" => "toml",
+            "yaml" | "yml" => "yaml",
+            "css" => "css",
+            "sql" => "sql",
+            "sh" | "bash" | "zsh" => "sh",
+            "ps1" | "powershell" => "ps1",
+            "md" | "markdown" => "md",
+            _ => "txt",
+        }
+    }
+}
+
+/// Entry rendered in the `Ctrl+K` Command Palette.
+#[derive(Debug, Clone)]
+pub struct PaletteItem {
+    pub label: String,
+    pub subtitle: String,
+    pub badge: String,
+    pub action: PaletteAction,
+}
+
+#[derive(Debug, Clone)]
+pub enum PaletteAction {
+    NewSession,
+    NewWindow,
+    ToggleTheme,
+    ToggleSidebar,
+    TogglePlanMode,
+    CompactSession,
+    OpenPanel(RightPanel),
+    SwitchModel(String),
+    ResumeSession(PathBuf, String),
 }
 
 #[derive(Debug)]
@@ -200,11 +295,18 @@ pub enum ChatEntry {
 impl ChatEntry {
     pub fn from_history(bubble: HistoryBubble) -> Self {
         match bubble.role.as_str() {
-            "user" => Self::User {
-                text: bubble.text,
-                attachment_labels: Vec::new(),
-                image_handles: Vec::new(),
-            },
+            "user" => {
+                let (attachment_labels, clean_text) = extract_attachment_blocks(&bubble.text);
+                Self::User {
+                    text: if clean_text.is_empty() && !attachment_labels.is_empty() {
+                        "(附带文件)".to_string()
+                    } else {
+                        clean_text
+                    },
+                    attachment_labels,
+                    image_handles: Vec::new(),
+                }
+            }
             "tool" => Self::ToolCall {
                 id: uuid::Uuid::new_v4().to_string(),
                 name: bubble.tool_name.unwrap_or_else(|| "Tool".to_string()),
@@ -314,6 +416,9 @@ pub enum Message {
     SystemTick,
     WindowResized(iced::Size),
     WindowCloseRequested(iced::window::Id),
+    WindowFileHovered,
+    WindowFileDropped(PathBuf),
+    WindowFilesLeft,
     KeyboardShortcut(ShortcutAction),
 
     // ── Navigation & Appearance ─────────────────────────────────
@@ -324,12 +429,26 @@ pub enum Message {
     SidebarSearchChanged(String),
     TogglePanel(RightPanel),
     ClosePanel,
+    ToggleTopbarMenu,
+    CloseTopbarMenu,
     DismissToast,
     OpenUrl(String),
     OpenLocalPath(PathBuf),
     RevealInExplorer(PathBuf),
     OpenInVscode(PathBuf),
     CopyText(String),
+    CopyWithKey(String, String),
+
+    // ── Command Palette (Ctrl+K) & In-Chat Search (Ctrl+F) ──────
+    OpenCommandPalette,
+    CommandPaletteQueryChanged(String),
+    CommandPaletteMove(isize),
+    CommandPaletteConfirm,
+    CommandPaletteExecute(PaletteAction),
+    CloseCommandPalette,
+    OpenChatSearch,
+    ChatSearchChanged(String),
+    CloseChatSearch,
 
     // ── Session lifecycle ───────────────────────────────────────
     NewSession,
@@ -339,12 +458,17 @@ pub enum Message {
     ProjectDirectoryPicked(Option<PathBuf>),
     SelectProjectWorkDir(String),
     ResumeSession(PathBuf, String),
+    ArmDeleteSession(PathBuf, String),
     DeleteSession(PathBuf, String),
     TogglePinSession(String),
     StartRenameSession(PathBuf, String, String),
     RenameDraftChanged(String),
     ConfirmRenameSession,
     CancelRenameSession,
+    StartInlineTitleEdit,
+    InlineTitleChanged(String),
+    ConfirmInlineTitle,
+    CancelInlineTitle,
     ExportSessionDialog,
     ExportSessionChosen(Option<PathBuf>),
 
@@ -352,8 +476,19 @@ pub enum Message {
     ChatScrolled(scrollable::Viewport),
     ScrollToBottom,
     ComposerAction(text_editor::Action),
+    ComposerSmartPaste,
+    ClipboardSmartLoaded(Result<ClipboardPayload, String>),
+    PromptHistoryPrev,
+    PromptHistoryNext,
+    SlashMoveSelection(isize),
+    SlashConfirmSelected,
     SendOrSteer,
     CancelTurn,
+    RegenerateLastTurn,
+    StartEditUserMsg(usize),
+    EditUserDraftChanged(String),
+    ConfirmEditResend,
+    CancelEditResend,
     PickAttachments,
     AttachmentsLoaded(Result<Vec<PendingAttachment>, String>),
     PasteClipboardImage,
@@ -361,6 +496,7 @@ pub enum Message {
     RemoveAttachment(String),
     ToggleThinkingBlock(usize),
     ToggleToolBlock(usize),
+    ToggleToolGroup(usize),
     SwitchModel(String),
     SwitchThinking(String),
     SwitchPermission(PermissionMode),
@@ -383,7 +519,7 @@ pub enum Message {
     // ── Git Review & Worktrees ──────────────────────────────────
     SetGitTab(GitTab),
     RefreshGit,
-    GitLoaded(GitRepoSnapshot),
+    GitLoaded(PathBuf, GitRepoSnapshot),
     SelectGitFile(String, bool),
     GitDiffLoaded(Result<GitFileDiff, String>),
     GitStageFile(String, bool),
@@ -438,8 +574,14 @@ pub enum Message {
     SetTasksTab(TasksTab),
     StopBackgroundTask(String),
     MarkInboxRead(String),
+    MarkAllInboxRead,
+    JumpToInboxSession(PathBuf, String),
     ClearInbox,
     SelectArtifact(String),
+    OpenChatArtifact(String),
+    ToggleArtifactSourceView,
+    OpenArtifactInBrowser,
+    CopyArtifactSource,
     SaveArtifactAs,
     ArtifactSaved(Result<String, String>),
 
@@ -514,6 +656,8 @@ pub enum ShortcutAction {
     ToggleGit,
     ToggleTerminal,
     OpenShortcuts,
+    CommandPalette,
+    FindInChat,
     CancelOrClose,
     PasteClipboard,
 }
@@ -526,7 +670,10 @@ pub struct App {
     pub sidebar_search: String,
     pub collapsed_projects: HashSet<String>,
     pub active_panel: Option<RightPanel>,
+    pub topbar_menu_open: bool,
     pub toast: Option<(String, bool)>,
+    pub toast_expires_at: Option<Instant>,
+    pub copied_feedback: Option<(String, Instant)>,
 
     // Runtime & OS bridges
     pub runtime: RuntimeHandles,
@@ -543,15 +690,33 @@ pub struct App {
     pub last_chat_scroll_y: f32,
     pub pending_attachments: Vec<PendingAttachment>,
     pub turn_running: bool,
+    pub switching_session: bool,
+    pub step_start_len: Option<usize>,
     pub retry_banner: Option<String>,
     pub pending_approval: Option<PendingApproval>,
     pub pending_question: Option<PendingQuestionState>,
     /// Live background session buffers (running, waiting, or warm-cached) keyed by `session_id`.
     pub bg_sessions: HashMap<String, BackgroundSessionBuffer>,
     pub slash_palette_open: bool,
+    pub slash_selected_idx: usize,
+    pub prompt_history: Vec<String>,
+    pub prompt_history_idx: Option<usize>,
+    pub prompt_draft_backup: String,
+    pub file_drag_hovered: bool,
+    pub expanded_tool_groups: HashSet<usize>,
+    pub editing_user_msg: Option<(usize, String)>,
     pub goal_bar_open: bool,
     pub goal_draft: String,
     pub renaming_session: Option<(PathBuf, String, String)>,
+    pub inline_title_editing: Option<String>,
+    pub pending_delete_session: Option<(String, Instant)>,
+
+    // Command Palette (Ctrl+K) & In-Chat Search (Ctrl+F)
+    pub cmd_palette_open: bool,
+    pub cmd_palette_query: String,
+    pub cmd_palette_selected: usize,
+    pub chat_search_open: bool,
+    pub chat_search_query: String,
 
     // Git & Worktrees
     pub git_tab: GitTab,
@@ -595,7 +760,10 @@ pub struct App {
     pub subagents: Vec<SubagentRun>,
     pub inbox: Vec<InboxItem>,
     pub artifacts: Vec<ArtifactEntry>,
+    pub chat_artifacts: Vec<ChatArtifact>,
     pub selected_artifact_id: Option<String>,
+    pub selected_chat_artifact_id: Option<String>,
+    pub artifact_show_source: bool,
     pub artifact_raw: String,
     pub artifact_markdown: markdown::Content,
 
@@ -647,6 +815,224 @@ impl App {
             iced::widget::Id::new(TERMINAL_SCROLL_ID),
             scrollable::RelativeOffset::END,
         )
+    }
+
+    pub fn focus_composer() -> iced::Task<Message> {
+        iced::widget::operation::focus(iced::widget::Id::new(COMPOSER_ID))
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>, is_err: bool) {
+        self.toast = Some((msg.into(), is_err));
+        self.toast_expires_at = if is_err {
+            None
+        } else {
+            Some(Instant::now() + std::time::Duration::from_secs(3))
+        };
+    }
+
+    pub fn is_copied(&self, key: &str) -> bool {
+        self.copied_feedback
+            .as_ref()
+            .is_some_and(|(k, at)| k == key && at.elapsed() < std::time::Duration::from_secs(2))
+    }
+
+    pub fn total_artifact_count(&self) -> usize {
+        self.chat_artifacts.len() + self.artifacts.len()
+    }
+
+    pub fn refresh_chat_artifacts(&mut self) {
+        self.chat_artifacts = extract_chat_artifacts(&self.messages);
+        if let Some(sel) = &self.selected_chat_artifact_id {
+            if let Some(found) = self.chat_artifacts.iter().find(|a| &a.id == sel) {
+                self.artifact_raw = found.content.clone();
+                if found.is_markdown() {
+                    self.artifact_markdown = markdown::Content::parse(&found.content);
+                }
+            } else {
+                self.selected_chat_artifact_id = None;
+            }
+        }
+    }
+
+    /// Build filtered Command Palette entries (`Ctrl+K`) covering quick actions,
+    /// models, and recent sessions.
+    pub fn filtered_palette_items(&self) -> Vec<PaletteItem> {
+        let q = self.cmd_palette_query.trim().to_ascii_lowercase();
+        let mut items = Vec::new();
+
+        let actions = [
+            (
+                "新建对话",
+                "在当前工作区开始新会话",
+                "Ctrl+N",
+                PaletteAction::NewSession,
+            ),
+            (
+                "新建独立窗口",
+                "打开独立窗口并行工作",
+                "Ctrl+Shift+N",
+                PaletteAction::NewWindow,
+            ),
+            (
+                if self.theme_mode == ThemeMode::Dark {
+                    "切换到浅色主题"
+                } else {
+                    "切换到深色主题"
+                },
+                "暖米白 / 暖炭黑主题切换",
+                "主题",
+                PaletteAction::ToggleTheme,
+            ),
+            (
+                "切换侧边栏",
+                "展开或收起会话列表",
+                "Ctrl+B",
+                PaletteAction::ToggleSidebar,
+            ),
+            (
+                if self.snapshot.plan_mode {
+                    "退出 Plan 模式"
+                } else {
+                    "进入 Plan 模式"
+                },
+                "只读规划模式，改动前先出方案",
+                "/plan",
+                PaletteAction::TogglePlanMode,
+            ),
+            (
+                "压缩上下文",
+                "总结历史消息以释放上下文窗口",
+                "/compact",
+                PaletteAction::CompactSession,
+            ),
+            (
+                "打开 Git 审查与 Worktrees",
+                "查看 diff、暂存、提交与工作树",
+                "Ctrl+Shift+G",
+                PaletteAction::OpenPanel(RightPanel::GitReview),
+            ),
+            (
+                "打开项目终端",
+                "在当前工作区运行 Shell 命令",
+                "Ctrl+`",
+                PaletteAction::OpenPanel(RightPanel::Terminal),
+            ),
+            (
+                "打开计划与产物",
+                "查看对话产物与计划文档",
+                "Artifacts",
+                PaletteAction::OpenPanel(RightPanel::Artifacts),
+            ),
+            (
+                "打开技能与 MCP",
+                "管理 MCP 服务器与 Skills",
+                "/mcp",
+                PaletteAction::OpenPanel(RightPanel::Extensions),
+            ),
+            (
+                "打开记忆库",
+                "检索与管理跨会话记忆",
+                "/memory",
+                PaletteAction::OpenPanel(RightPanel::Memory),
+            ),
+            (
+                "打开定时任务",
+                "管理自动化 Cron 任务",
+                "Cron",
+                PaletteAction::OpenPanel(RightPanel::Automations),
+            ),
+            (
+                "打开后台任务与子代理",
+                "监控所有并行会话与后台进程",
+                "/tasks",
+                PaletteAction::OpenPanel(RightPanel::Tasks),
+            ),
+            (
+                "打开 LMD Purge 清洗",
+                "管理覆盖段、预设与技能包",
+                "/purge",
+                PaletteAction::OpenPanel(RightPanel::Purge),
+            ),
+            (
+                "打开远程连接",
+                "生成局域网二维码用手机控制",
+                "/remote",
+                PaletteAction::OpenPanel(RightPanel::Remote),
+            ),
+            (
+                "打开设置",
+                "供应商、模型、安全与更新",
+                "Ctrl+,",
+                PaletteAction::OpenPanel(RightPanel::Settings),
+            ),
+            (
+                "快捷键速查",
+                "查看全部键盘快捷键",
+                "Ctrl+/",
+                PaletteAction::OpenPanel(RightPanel::Shortcuts),
+            ),
+        ];
+        for (label, subtitle, badge, action) in actions {
+            if q.is_empty()
+                || label.to_ascii_lowercase().contains(&q)
+                || subtitle.to_ascii_lowercase().contains(&q)
+                || badge.to_ascii_lowercase().contains(&q)
+            {
+                items.push(PaletteItem {
+                    label: label.to_string(),
+                    subtitle: subtitle.to_string(),
+                    badge: badge.to_string(),
+                    action,
+                });
+            }
+        }
+
+        for m in &self.available_models {
+            if q.is_empty()
+                || m.label.to_ascii_lowercase().contains(&q)
+                || m.alias.to_ascii_lowercase().contains(&q)
+            {
+                let badge = if m.alias == self.snapshot.model {
+                    "当前模型"
+                } else {
+                    "切换模型"
+                };
+                items.push(PaletteItem {
+                    label: format!("切换模型: {}", m.label),
+                    subtitle: m.alias.clone(),
+                    badge: badge.to_string(),
+                    action: PaletteAction::SwitchModel(m.alias.clone()),
+                });
+            }
+        }
+
+        for s in self.sessions.iter().take(40) {
+            let title = s
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or("未命名会话");
+            let proj = PathBuf::from(&s.work_dir)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&s.work_dir)
+                .to_string();
+            if q.is_empty()
+                || title.to_ascii_lowercase().contains(&q)
+                || proj.to_ascii_lowercase().contains(&q)
+            {
+                items.push(PaletteItem {
+                    label: title.to_string(),
+                    subtitle: proj,
+                    badge: "会话".to_string(),
+                    action: PaletteAction::ResumeSession(PathBuf::from(&s.work_dir), s.id.clone()),
+                });
+            }
+        }
+
+        items.truncate(24);
+        items
     }
 
     pub fn unread_inbox_count(&self) -> usize {
@@ -802,4 +1188,123 @@ impl App {
         }
         iced::Task::batch(tasks)
     }
+}
+
+/// Extract substantial fenced code/HTML/SVG/Markdown blocks from assistant messages
+/// as clickable Claude Desktop Artifacts.
+pub fn extract_chat_artifacts(messages: &[ChatEntry]) -> Vec<ChatArtifact> {
+    let mut out = Vec::new();
+    for (msg_idx, entry) in messages.iter().enumerate() {
+        let ChatEntry::Assistant { raw_text, .. } = entry else {
+            continue;
+        };
+        let mut block_idx = 0usize;
+        let mut in_fence = false;
+        let mut fence_lang = String::new();
+        let mut buf = String::new();
+
+        for line in raw_text.lines() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("```") {
+                if !in_fence {
+                    in_fence = true;
+                    fence_lang = rest
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    buf.clear();
+                } else {
+                    in_fence = false;
+                    let line_count = buf.lines().count();
+                    let lang_lower = fence_lang.to_ascii_lowercase();
+                    let is_rich = matches!(
+                        lang_lower.as_str(),
+                        "html" | "htm" | "svg" | "mermaid" | "jsx" | "tsx"
+                    );
+                    let substantial = (is_rich && (line_count >= 5 || buf.len() >= 140))
+                        || line_count >= 14
+                        || buf.len() >= 420;
+                    if substantial {
+                        let title = infer_artifact_title(&lang_lower, &buf, block_idx + 1);
+                        out.push(ChatArtifact {
+                            id: format!("chat-art-{msg_idx}-{block_idx}"),
+                            title,
+                            language: if fence_lang.is_empty() {
+                                "text".to_string()
+                            } else {
+                                fence_lang.clone()
+                            },
+                            content: buf.trim_end().to_string(),
+                            message_index: msg_idx,
+                        });
+                        block_idx += 1;
+                    }
+                    buf.clear();
+                }
+            } else if in_fence {
+                buf.push_str(line);
+                buf.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn infer_artifact_title(lang: &str, content: &str, ordinal: usize) -> String {
+    if matches!(lang, "html" | "htm") {
+        let lower = content.to_ascii_lowercase();
+        if let Some(start) = lower.find("<title>") {
+            let after = &content[start + 7..];
+            if let Some(end) = after.to_ascii_lowercase().find("</title>") {
+                let title = after[..end].trim();
+                if !title.is_empty() {
+                    return title.chars().take(40).collect();
+                }
+            }
+        }
+        return format!("HTML 交互文档 #{ordinal}");
+    }
+    if lang == "svg" {
+        return format!("SVG 矢量图 #{ordinal}");
+    }
+    if matches!(lang, "md" | "markdown") {
+        for line in content.lines().take(5) {
+            if let Some(h) = line.trim().strip_prefix("# ") {
+                let t = h.trim();
+                if !t.is_empty() {
+                    return t.chars().take(40).collect();
+                }
+            }
+        }
+        return format!("Markdown 文档 #{ordinal}");
+    }
+    for line in content.lines().take(8) {
+        let t = line.trim();
+        for prefix in [
+            "pub fn ",
+            "fn ",
+            "pub struct ",
+            "struct ",
+            "export default function ",
+            "export function ",
+            "function ",
+            "class ",
+            "def ",
+        ] {
+            if let Some(rest) = t.strip_prefix(prefix) {
+                let ident: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !ident.is_empty() {
+                    let kind = if lang.is_empty() { "code" } else { lang };
+                    return format!("{ident} ({kind})");
+                }
+            }
+        }
+    }
+    let kind = if lang.is_empty() { "代码" } else { lang };
+    format!("{kind} 产物 #{ordinal}")
 }

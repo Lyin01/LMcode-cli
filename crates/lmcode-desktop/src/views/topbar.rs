@@ -1,75 +1,84 @@
-//! Slim single-row conversation header matching LMCODE Desktop:
-//! keeps chrome whisper-quiet so the transcript & composer hold the visual weight.
+//! Calm Claude Desktop conversation header:
+//! left shows sidebar toggle + inline-editable session title;
+//! right keeps only the 4 high-frequency workspace controls (`Git`, `终端`, `产物`, `···`)
+//! plus a live parallel-tasks pill when background sessions are running.
 
-use iced::widget::{button, column, container, row, space, text};
+use iced::widget::{button, column, container, row, space, text, text_input};
 use iced::{Alignment, Element, Length};
 use lmcode_core::goal::GoalStatus;
 
-use crate::state::{App, Message, RightPanel};
+use crate::state::{App, INLINE_TITLE_INPUT_ID, Message, RightPanel};
 use crate::theme;
-use crate::views::{center_pane_width, icons, short_dir_name, status_pill, truncate_display_width};
+use crate::views::{center_pane_width, icon_tooltip, icons, status_pill, truncate_display_width};
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let mode = app.theme_mode;
     let t = theme::tokens(mode);
     let center_w = center_pane_width(app);
-    let compact_tools = center_w < 840.0;
-    let show_dir_actions = center_w >= 660.0;
-    let title_cols = if center_w < 620.0 {
-        16
+    let compact_tools = center_w < 700.0;
+    let title_cols = if center_w < 580.0 {
+        18
     } else if center_w < 820.0 {
-        24
+        30
     } else {
-        34
+        44
     };
 
-    let session_title = truncate_display_width(&app.snapshot.title, title_cols);
-    let dir_name = short_dir_name(&app.snapshot.work_dir.display().to_string());
-    let has_messages = !app.messages.is_empty();
-
-    // Left: sidebar toggle + title (+ quiet project link during active session)
-    let mut header_row = row![
+    let sidebar_btn = icon_tooltip(
         button(icons::icon(icons::PANEL_LEFT, 16.0, t.text_secondary))
             .padding([6, 7])
             .style(theme::ghost_button(mode, false))
             .on_press(Message::ToggleSidebar),
-        text(session_title)
-            .size(13.5)
-            .wrapping(text::Wrapping::None)
-            .color(t.text_primary),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+        "切换侧边栏 (Ctrl+B)",
+        mode,
+    );
 
-    if has_messages && show_dir_actions {
-        header_row = header_row
-            .push(
-                button(
-                    row![
-                        icons::icon(icons::FOLDER, 12.5, t.text_muted),
-                        text(truncate_display_width(&dir_name, 16))
-                            .size(11.5)
-                            .wrapping(text::Wrapping::None)
-                            .color(t.text_muted),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
-                )
-                .padding([4, 7])
+    let title_widget: Element<'_, Message> = if let Some(draft) = &app.inline_title_editing {
+        row![
+            text_input("输入会话标题...", draft)
+                .id(iced::widget::Id::new(INLINE_TITLE_INPUT_ID))
+                .on_input(Message::InlineTitleChanged)
+                .on_submit(Message::ConfirmInlineTitle)
+                .size(13)
+                .padding([4, 8])
+                .width(Length::Fixed(240.0))
+                .style(theme::input_style(mode)),
+            button(icons::icon(icons::CHECK, 13.5, t.success))
+                .padding([4, 6])
                 .style(theme::ghost_button(mode, false))
-                .on_press(Message::RevealInExplorer(app.snapshot.work_dir.clone())),
+                .on_press(Message::ConfirmInlineTitle),
+            button(icons::icon(icons::CLOSE_X, 13.5, t.text_muted))
+                .padding([4, 6])
+                .style(theme::ghost_button(mode, false))
+                .on_press(Message::CancelInlineTitle),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        let session_title = truncate_display_width(&app.snapshot.title, title_cols);
+        icon_tooltip(
+            button(
+                text(session_title)
+                    .size(13.5)
+                    .wrapping(text::Wrapping::None)
+                    .color(t.text_primary),
             )
-            .push(
-                button(text("VS Code").size(11).color(t.text_muted))
-                    .padding([4, 6])
-                    .style(theme::ghost_button(mode, false))
-                    .on_press(Message::OpenInVscode(app.snapshot.work_dir.clone())),
-            );
-    }
+            .padding([4, 8])
+            .style(theme::ghost_button(mode, false))
+            .on_press(Message::StartInlineTitleEdit),
+            "点击重命名当前对话",
+            mode,
+        )
+    };
+
+    let mut header_row = row![sidebar_btn, title_widget]
+        .spacing(6)
+        .align_y(Alignment::Center);
 
     header_row = header_row.push(space::horizontal());
 
-    // Live parallel sessions pill (always visible even when sidebar is collapsed)
+    // Live parallel sessions pill (visible even when sidebar is collapsed)
     let parallel_count = app.parallel_running_count();
     if parallel_count > 0 {
         let label = if parallel_count > 1 {
@@ -92,37 +101,37 @@ pub fn view(app: &App) -> Element<'_, Message> {
         );
     }
 
-    // Contextual conversation actions only when messages exist
-    if has_messages {
-        header_row = header_row
-            .push(
-                button(text("压缩").size(11.5).color(t.text_muted))
-                    .padding([4, 7])
-                    .style(theme::ghost_button(mode, false))
-                    .on_press(Message::CompactSession),
-            )
-            .push(
-                button(text("撤销").size(11.5).color(t.text_muted))
-                    .padding([4, 7])
-                    .style(theme::ghost_button(mode, false))
-                    .on_press(Message::UndoTurn),
-            )
-            .push(
-                button(text("导出").size(11.5).color(t.text_muted))
-                    .padding([4, 7])
-                    .style(theme::ghost_button(mode, false))
-                    .on_press(Message::ExportSessionDialog),
-            );
-    }
-
-    // Quiet monochrome tool triggers on right (automatically collapse labels on narrow panes)
+    // Calm right-side triggers: [Git] [终端] [产物] [···]
     let git_badge =
         (!app.git_repo.changes.is_empty()).then(|| app.git_repo.changes.len().to_string());
-    let tasks_running = app.running_tasks_count();
-    let tasks_badge = (tasks_running > 0).then(|| tasks_running.to_string());
-    let unread = app.unread_inbox_count();
-    let inbox_badge = (unread > 0).then(|| unread.to_string());
     let term_badge = app.terminal_running.then(|| "●".to_string());
+    let art_count = app.total_artifact_count();
+    let art_badge = (art_count > 0).then(|| art_count.to_string());
+    let unread = app.unread_inbox_count();
+
+    let mut more_inner = row![icons::icon(
+        icons::MORE_HORIZONTAL,
+        15.0,
+        if app.topbar_menu_open {
+            t.text_primary
+        } else {
+            t.text_muted
+        },
+    )]
+    .spacing(3)
+    .align_y(Alignment::Center);
+    if unread > 0 {
+        more_inner = more_inner.push(text("●").size(8).color(t.claude_accent));
+    }
+
+    let more_btn = icon_tooltip(
+        button(more_inner)
+            .padding([5, 7])
+            .style(theme::ghost_button(mode, app.topbar_menu_open))
+            .on_press(Message::ToggleTopbarMenu),
+        "更多操作（搜索、压缩、导出、任务、收件箱、定时）",
+        mode,
+    );
 
     header_row = header_row
         .push(tool_btn(
@@ -132,6 +141,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             git_badge,
             RightPanel::GitReview,
             compact_tools,
+            "Git 审查与 Worktrees (Ctrl+Shift+G)",
         ))
         .push(tool_btn(
             app,
@@ -140,75 +150,22 @@ pub fn view(app: &App) -> Element<'_, Message> {
             term_badge,
             RightPanel::Terminal,
             compact_tools,
-        ))
-        .push(tool_btn(
-            app,
-            icons::CLOCK,
-            "定时",
-            None,
-            RightPanel::Automations,
-            compact_tools,
-        ))
-        .push(tool_btn(
-            app,
-            icons::LIST_TODO,
-            "任务",
-            tasks_badge,
-            RightPanel::Tasks,
-            compact_tools,
-        ))
-        .push(tool_btn(
-            app,
-            icons::INBOX,
-            "收件箱",
-            inbox_badge,
-            RightPanel::Inbox,
-            compact_tools,
+            "项目内嵌终端 (Ctrl+`)",
         ))
         .push(tool_btn(
             app,
             icons::FILE_TEXT,
             "产物",
-            None,
+            art_badge,
             RightPanel::Artifacts,
             compact_tools,
+            "计划与对话产物 (Artifacts)",
         ))
-        .push(
-            button(icons::icon(
-                icons::TARGET,
-                14.5,
-                if app.snapshot.goal.is_some() {
-                    t.success
-                } else {
-                    t.text_muted
-                },
-            ))
-            .padding([6, 7])
-            .style(theme::ghost_button(
-                mode,
-                app.goal_bar_open || app.snapshot.goal.is_some(),
-            ))
-            .on_press(Message::ToggleGoalBar),
-        )
-        .push(
-            button(icons::icon(icons::NEW_WINDOW, 14.0, t.text_muted))
-                .padding([6, 7])
-                .style(theme::ghost_button(mode, false))
-                .on_press(Message::OpenNewWindow),
-        )
-        .push(
-            button(icons::icon(icons::KEYBOARD, 14.5, t.text_muted))
-                .padding([6, 7])
-                .style(theme::ghost_button(
-                    mode,
-                    app.active_panel == Some(RightPanel::Shortcuts),
-                ))
-                .on_press(Message::TogglePanel(RightPanel::Shortcuts)),
-        );
+        .push(more_btn);
 
     let mut header_col = column![header_row].spacing(6);
 
-    // Optional Active Goal strip (only shown when a Goal is running)
+    // Optional Active Goal strip (only shown when a Goal is active)
     if let Some(goal) = &app.snapshot.goal {
         let (bg, fg) = match goal.status {
             GoalStatus::Active => (t.success_soft, t.success),
@@ -282,6 +239,7 @@ fn tool_btn<'a>(
     badge: Option<String>,
     panel: RightPanel,
     compact: bool,
+    tip: &'a str,
 ) -> Element<'a, Message> {
     let mode = app.theme_mode;
     let t = theme::tokens(mode);
@@ -300,9 +258,12 @@ fn tool_btn<'a>(
         content = content.push(text(b).size(10.5).font(theme::mono_font()).color(t.warning));
     }
 
-    button(content)
-        .padding(if compact { [5, 6] } else { [5, 8] })
-        .style(theme::ghost_button(mode, active))
-        .on_press(Message::TogglePanel(panel))
-        .into()
+    icon_tooltip(
+        button(content)
+            .padding(if compact { [5, 6] } else { [5, 8] })
+            .style(theme::ghost_button(mode, active))
+            .on_press(Message::TogglePanel(panel)),
+        tip,
+        mode,
+    )
 }

@@ -91,6 +91,7 @@ pub struct SessionSnapshot {
     pub permission: PermissionMode,
     pub plan_mode: bool,
     pub goal: Option<GoalSnapshot>,
+    pub max_context_tokens: u64,
     pub context_tokens: u64,
     pub total_tokens: u64,
     pub llm_steps: u64,
@@ -112,11 +113,14 @@ pub struct InboxItem {
     pub body: String,
     pub created_at: String,
     pub read: bool,
+    pub session_id: Option<String>,
+    pub work_dir: Option<PathBuf>,
 }
 
 #[derive(Debug)]
 pub enum RuntimeCommand {
     SendPrompt {
+        session_id: Option<String>,
         text: String,
         images: Vec<String>,
     },
@@ -125,6 +129,17 @@ pub enum RuntimeCommand {
         text: String,
     },
     SteerPrompt {
+        session_id: Option<String>,
+        text: String,
+    },
+    /// Re-run the last user turn in an idle session (Claude Desktop "Regenerate").
+    Regenerate {
+        session_id: Option<String>,
+    },
+    /// Undo `undo_count` user turns and resend edited prompt text (Claude Desktop "Edit & Resend").
+    EditResend {
+        session_id: Option<String>,
+        undo_count: usize,
         text: String,
     },
     /// Cancel a running turn; `None` cancels the currently focused session, `Some(id)` cancels a
@@ -242,6 +257,13 @@ pub enum RuntimeEvent {
         turn_running: bool,
     },
     SessionsUpdated(Vec<SessionState>),
+    AvailableModelsUpdated(Vec<ModelChoice>),
+    SessionCompacted {
+        session_id: String,
+        snapshot: SessionSnapshot,
+        history: Vec<HistoryBubble>,
+    },
+    SessionEvicted(String),
     SnapshotUpdated {
         session_id: String,
         snapshot: SessionSnapshot,
@@ -325,6 +347,8 @@ pub enum RuntimeEvent {
     InboxNotification {
         title: String,
         body: String,
+        session_id: Option<String>,
+        work_dir: Option<PathBuf>,
     },
 }
 
@@ -340,6 +364,37 @@ struct McpConnectOutcome {
     manager: McpManager,
     tools: Vec<Arc<dyn Tool>>,
     logs: Vec<(bool, String)>,
+}
+
+/// Internal notifications sent back from detached turn/compact tasks to `RuntimeWorker::run_loop`
+/// so session lists, panel aggregates, and pending MCP/title updates stay coherent across all
+/// concurrent live sessions.
+enum WorkerInternal {
+    TurnComplete {
+        session_id: String,
+        title: String,
+        snapshot: SessionSnapshot,
+        is_blank_after: bool,
+    },
+    CompactComplete {
+        session_id: String,
+        snapshot: SessionSnapshot,
+        history: Vec<HistoryBubble>,
+    },
+}
+
+/// Lock-free cached metadata mirrored alongside `Agent` so mid-turn UI reads
+/// (`focus_existing_live_session`, mid-turn `SetThinking`) never fabricate `Manual`
+/// permission or zeroed token counters when `agent.try_lock()` fails.
+#[derive(Debug, Clone)]
+struct CachedSessionMeta {
+    title: String,
+    permission: PermissionMode,
+    max_context_tokens: u64,
+    context_tokens: u64,
+    total_tokens: u64,
+    llm_steps: u64,
+    tool_calls: u64,
 }
 
 /// Per-session RAII guard ensuring `turn_running` is cleared even on panic.
@@ -363,11 +418,19 @@ struct LiveSession {
     work_dir_key: String,
     model_alias: String,
     thinking: String,
-    /// Deferred thinking update requested while a turn is mid-flight (applied on next turn).
+    /// Shared desired thinking level updated immediately by `SetThinking` (even mid-turn)
+    /// so `spawn_turn_for` never reverts the UI picker on `TurnFinished`.
+    desired_thinking: Arc<std::sync::RwLock<String>>,
+    /// Deferred thinking update requested while a turn is mid-flight (applied on turn end / next turn).
     pending_thinking: Option<String>,
     title: String,
+    custom_title_pending: bool,
     is_blank: bool,
     agent_configured: bool,
+    /// Tombstone set on `DeleteSession` so a cancelled in-flight turn cleans up any recreated
+    /// disk directory and suppresses zombie `TurnFinished` events.
+    deleted: Arc<AtomicBool>,
+    cached_meta: Arc<std::sync::RwLock<CachedSessionMeta>>,
     agent: Arc<Mutex<Agent>>,
     steer_slot: Arc<lmcode_core::agent::SteerSlot>,
     turn_running: Arc<AtomicBool>,
@@ -380,6 +443,7 @@ struct LiveSession {
     subagent_log: SubagentLog,
     skills: Vec<SkillDefinition>,
     pending_mcp_tools: Vec<Arc<dyn Tool>>,
+    pending_mcp_removals: Vec<String>,
     last_used_seq: u64,
 }
 
@@ -416,12 +480,20 @@ impl LiveSession {
     }
 
     async fn flush_pending_mcp_tools_if_idle(&mut self) {
-        if self.pending_mcp_tools.is_empty() || self.is_turn_running() {
+        if (self.pending_mcp_tools.is_empty() && self.pending_mcp_removals.is_empty())
+            || self.is_turn_running()
+        {
             return;
         }
         if let Ok(mut agent) = self.agent.try_lock() {
-            let tools = std::mem::take(&mut self.pending_mcp_tools);
-            agent.extend_tools(tools);
+            let removals = std::mem::take(&mut self.pending_mcp_removals);
+            for prefix in removals {
+                agent.remove_tools_by_prefix(&prefix);
+            }
+            if !self.pending_mcp_tools.is_empty() {
+                let tools = std::mem::take(&mut self.pending_mcp_tools);
+                agent.extend_tools(tools);
+            }
         }
     }
 
@@ -439,19 +511,80 @@ impl LiveSession {
             .filter(|t| !t.trim().is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| self.title.clone());
+        let permission = agent.permission_mode();
+        let context_tokens = agent.current_context_tokens();
+        let total_tokens = usage.total.total();
+        let llm_steps = usage.llm_steps;
+        let tool_calls = usage.tool_calls;
+        let max_context_tokens = if let Ok(mut meta) = self.cached_meta.write() {
+            meta.title = title.clone();
+            meta.permission = permission;
+            meta.context_tokens = context_tokens;
+            meta.total_tokens = total_tokens;
+            meta.llm_steps = llm_steps;
+            meta.tool_calls = tool_calls;
+            meta.max_context_tokens
+        } else {
+            128_000
+        };
+        let thinking = self
+            .desired_thinking
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.thinking.clone());
         SessionSnapshot {
             session_id: sid,
             title,
             work_dir: self.work_dir.clone(),
             model: self.model_alias.clone(),
-            thinking: self.thinking.clone(),
-            permission: agent.permission_mode(),
+            thinking,
+            permission,
             plan_mode,
             goal,
-            context_tokens: agent.current_context_tokens(),
-            total_tokens: usage.total.total(),
-            llm_steps: usage.llm_steps,
-            tool_calls: usage.tool_calls,
+            max_context_tokens,
+            context_tokens,
+            total_tokens,
+            llm_steps,
+            tool_calls,
+        }
+    }
+
+    /// Build an accurate non-blocking snapshot while `agent` is locked mid-turn.
+    async fn build_cached_snapshot(&self) -> SessionSnapshot {
+        let plan_mode = self.plan_handle.lock().await.is_active();
+        let goal = self.goal_handle.lock().await.snapshot();
+        let meta = self
+            .cached_meta
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| CachedSessionMeta {
+                title: self.title.clone(),
+                permission: PermissionMode::Manual,
+                max_context_tokens: 128_000,
+                context_tokens: 0,
+                total_tokens: 0,
+                llm_steps: 0,
+                tool_calls: 0,
+            });
+        let thinking = self
+            .desired_thinking
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.thinking.clone());
+        SessionSnapshot {
+            session_id: self.session_id.clone(),
+            title: meta.title,
+            work_dir: self.work_dir.clone(),
+            model: self.model_alias.clone(),
+            thinking,
+            permission: meta.permission,
+            plan_mode,
+            goal,
+            max_context_tokens: meta.max_context_tokens,
+            context_tokens: meta.context_tokens,
+            total_tokens: meta.total_tokens,
+            llm_steps: meta.llm_steps,
+            tool_calls: meta.tool_calls,
         }
     }
 }
@@ -488,6 +621,7 @@ pub fn spawn_runtime(
 
     tokio::spawn(async move {
         let (mcp_tx, mcp_rx) = mpsc::unbounded_channel();
+        let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let mut worker = RuntimeWorker::new(
             initial_work_dir,
             preferred_thinking,
@@ -495,9 +629,10 @@ pub fn spawn_runtime(
             remote_events_tx,
             remote_status,
             mcp_tx,
+            internal_tx,
         );
         worker.initialize(initial_session_id).await;
-        worker.run_loop(cmd_rx, mcp_rx).await;
+        worker.run_loop(cmd_rx, mcp_rx, internal_rx).await;
     });
 
     (handles, ev_rx)
@@ -638,6 +773,7 @@ struct RuntimeWorker {
     mcp_pools: HashMap<String, McpManager>,
     mcp_in_flight: HashSet<String>,
     mcp_tx: mpsc::UnboundedSender<McpConnectOutcome>,
+    internal_tx: mpsc::UnboundedSender<WorkerInternal>,
     cron_handle: CronHandle,
     memo_store: Option<Arc<MemoStore>>,
     ev_tx: mpsc::UnboundedSender<RuntimeEvent>,
@@ -653,6 +789,7 @@ impl RuntimeWorker {
         remote_tx: broadcast::Sender<String>,
         remote_status: Arc<std::sync::RwLock<RemoteStatusSnapshot>>,
         mcp_tx: mpsc::UnboundedSender<McpConnectOutcome>,
+        internal_tx: mpsc::UnboundedSender<WorkerInternal>,
     ) -> Self {
         let home = lmcode_core::config::lmcode_home();
         let memo_store = MemoStore::open(&MemoStore::default_path())
@@ -675,6 +812,7 @@ impl RuntimeWorker {
             mcp_pools: HashMap::new(),
             mcp_in_flight: HashSet::new(),
             mcp_tx,
+            internal_tx,
             cron_handle,
             memo_store,
             ev_tx,
@@ -735,6 +873,7 @@ impl RuntimeWorker {
         for id in to_remove {
             if let Some(slot) = self.live_sessions.remove(&id) {
                 slot.background.stop_all("Pruned blank session");
+                let _ = self.ev_tx.send(RuntimeEvent::SessionEvicted(id));
             }
         }
 
@@ -752,6 +891,7 @@ impl RuntimeWorker {
             for (id, _) in idle.into_iter().take(excess) {
                 if let Some(slot) = self.live_sessions.remove(&id) {
                     slot.background.stop_all("Evicted idle session");
+                    let _ = self.ev_tx.send(RuntimeEvent::SessionEvicted(id));
                 }
             }
         }
@@ -900,32 +1040,23 @@ impl RuntimeWorker {
         }
     }
 
-    fn create_blank_in_memory_session(
+    fn create_blank_in_memory_session_with_overrides(
         &self,
         work_dir: &Path,
-        preserve_active_selection: bool,
+        model_override: Option<&str>,
+        thinking_override: Option<&str>,
+        title: Option<String>,
     ) -> Result<lmcode_core::session::Session, lmcode_core::CoreError> {
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let active_model = self.active_session().map(|s| s.model_alias.as_str());
-        let active_thinking = self.active_session().map(|s| s.thinking.as_str());
-
-        let model = if preserve_active_selection
-            && let Some(m) = active_model
-            && !m.trim().is_empty()
-            && self.raw_config.models.contains_key(m)
-        {
-            m.to_string()
-        } else {
-            self.default_model_alias()
+        let model = match model_override {
+            Some(m) if !m.trim().is_empty() && self.raw_config.models.contains_key(m) => {
+                m.to_string()
+            }
+            _ => self.default_model_alias(),
         };
-        let thinking = if preserve_active_selection
-            && let Some(th) = active_thinking
-            && let Some(norm) = normalize_thinking_level(th)
-        {
-            norm
-        } else {
-            self.default_thinking_level_for_model(&model)
-        };
+        let thinking = thinking_override
+            .and_then(normalize_thinking_level)
+            .unwrap_or_else(|| self.default_thinking_level_for_model(&model));
         let state = SessionState {
             id: format!("session_{}", uuid::Uuid::new_v4()),
             work_dir: work_dir.to_string_lossy().replace('\\', "/"),
@@ -934,13 +1065,36 @@ impl RuntimeWorker {
             permission: None,
             plan_mode: false,
             desktop_worktree: None,
-            title: None,
+            title,
             is_custom_title: false,
             forked_from: None,
             created_at: now.clone(),
             updated_at: now,
         };
         self.store.open_in_memory(state, Vec::new())
+    }
+
+    fn create_blank_in_memory_session(
+        &self,
+        work_dir: &Path,
+        preserve_active_selection: bool,
+    ) -> Result<lmcode_core::session::Session, lmcode_core::CoreError> {
+        let active_model = if preserve_active_selection {
+            self.active_session().map(|s| s.model_alias.as_str())
+        } else {
+            None
+        };
+        let active_thinking = if preserve_active_selection {
+            self.active_session().map(|s| s.thinking.as_str())
+        } else {
+            None
+        };
+        self.create_blank_in_memory_session_with_overrides(
+            work_dir,
+            active_model,
+            active_thinking,
+            None,
+        )
     }
 
     async fn load_any_session(
@@ -1131,24 +1285,9 @@ impl RuntimeWorker {
             let hist = messages_to_bubbles(agent.history());
             (snap, hist)
         } else {
-            // Session is mid-turn (holding agent lock): construct non-blocking live snapshot
-            // and let UI display its live `bg_sessions[id]` buffer immediately!
-            let plan_mode = slot.plan_handle.lock().await.is_active();
-            let goal = slot.goal_handle.lock().await.snapshot();
-            let snap = SessionSnapshot {
-                session_id: slot.session_id.clone(),
-                title: slot.title.clone(),
-                work_dir: slot.work_dir.clone(),
-                model: slot.model_alias.clone(),
-                thinking: slot.thinking.clone(),
-                permission: PermissionMode::Manual,
-                plan_mode,
-                goal,
-                context_tokens: 0,
-                total_tokens: 0,
-                llm_steps: 0,
-                tool_calls: 0,
-            };
+            // Session is mid-turn (holding agent lock): construct accurate cached snapshot
+            // without fabricating Manual permission or zeroed token counters.
+            let snap = slot.build_cached_snapshot().await;
             (snap, Vec::new())
         };
 
@@ -1170,19 +1309,18 @@ impl RuntimeWorker {
         });
     }
 
-    /// Build a new `LiveSession` for `session`, insert it into `live_sessions`, and focus it.
-    /// Existing running sessions remain completely untouched in the background!
-    async fn attach_or_focus_session(
+    /// Construct a `LiveSession` slot from a `Session` without switching UI focus.
+    async fn build_live_session_slot(
         &mut self,
         session: lmcode_core::session::Session,
         override_bubbles: Option<Vec<HistoryBubble>>,
+    ) -> (
+        LiveSession,
+        SessionSnapshot,
+        Vec<HistoryBubble>,
+        Vec<McpServerStatus>,
     ) {
         let session_id = session.id().to_string();
-        if self.live_sessions.contains_key(&session_id) {
-            self.focus_existing_live_session(&session_id).await;
-            return;
-        }
-
         let work_dir = PathBuf::from(&session.state.work_dir);
         let work_dir_key = normalize_project_key(&work_dir.to_string_lossy());
         let chosen_alias = if !session.state.model.is_empty()
@@ -1349,6 +1487,7 @@ impl RuntimeWorker {
         if let Some(perm) = session.state.permission.as_deref() {
             agent.set_permission_mode(parse_permission_mode(perm));
         }
+        let initial_perm = agent.permission_mode();
         let history_bubbles =
             override_bubbles.unwrap_or_else(|| messages_to_bubbles(&session.messages));
         let cancel_notify = Arc::new(Notify::new());
@@ -1357,16 +1496,30 @@ impl RuntimeWorker {
         let steer_slot = agent.steer_slot();
 
         let seq = self.next_seq();
+        let cached_meta = Arc::new(std::sync::RwLock::new(CachedSessionMeta {
+            title: title.clone(),
+            permission: initial_perm,
+            max_context_tokens: max_ctx,
+            context_tokens: agent.current_context_tokens(),
+            total_tokens: agent.usage().total.total(),
+            llm_steps: agent.usage().llm_steps,
+            tool_calls: agent.usage().tool_calls,
+        }));
+        let desired_thinking = Arc::new(std::sync::RwLock::new(thinking.clone()));
         let slot = LiveSession {
             session_id: session_id.clone(),
             work_dir: work_dir.clone(),
             work_dir_key: work_dir_key.clone(),
             model_alias: chosen_alias,
             thinking,
+            desired_thinking,
             pending_thinking: None,
             title,
+            custom_title_pending: false,
             is_blank,
             agent_configured: configured,
+            deleted: Arc::new(AtomicBool::new(false)),
+            cached_meta,
             agent: Arc::new(Mutex::new(agent)),
             steer_slot,
             turn_running: Arc::new(AtomicBool::new(false)),
@@ -1379,6 +1532,7 @@ impl RuntimeWorker {
             subagent_log,
             skills: skills.clone(),
             pending_mcp_tools: Vec::new(),
+            pending_mcp_removals: Vec::new(),
             last_used_seq: seq,
         };
 
@@ -1386,6 +1540,27 @@ impl RuntimeWorker {
             let guard = slot.agent.lock().await;
             slot.build_snapshot(&guard).await
         };
+        self.ensure_mcp_started_for(&work_dir, &work_dir_key);
+        (slot, snapshot, history_bubbles, mcp_statuses)
+    }
+
+    /// Build a new `LiveSession` for `session`, insert it into `live_sessions`, and focus it.
+    /// Existing running sessions remain completely untouched in the background!
+    async fn attach_or_focus_session(
+        &mut self,
+        session: lmcode_core::session::Session,
+        override_bubbles: Option<Vec<HistoryBubble>>,
+    ) {
+        let session_id = session.id().to_string();
+        if self.live_sessions.contains_key(&session_id) {
+            self.focus_existing_live_session(&session_id).await;
+            return;
+        }
+
+        let (slot, snapshot, history_bubbles, mcp_statuses) = self
+            .build_live_session_slot(session, override_bubbles)
+            .await;
+        let skills = slot.skills.clone();
         self.update_remote_status(&snapshot);
         self.live_sessions.insert(session_id.clone(), slot);
         self.set_active_session_id(session_id.clone());
@@ -1402,9 +1577,6 @@ impl RuntimeWorker {
             already_live: false,
             turn_running: false,
         });
-
-        // Start project MCP servers asynchronously if not yet started for this work_dir.
-        self.ensure_mcp_started_for(&work_dir, &work_dir_key);
     }
 
     fn update_remote_status(&self, snap: &SessionSnapshot) {
@@ -1483,16 +1655,81 @@ impl RuntimeWorker {
         self.emit_panels_refresh(true).await;
     }
 
+    async fn handle_worker_internal(&mut self, msg: WorkerInternal) {
+        match msg {
+            WorkerInternal::TurnComplete {
+                session_id,
+                title,
+                snapshot,
+                is_blank_after,
+            } => {
+                if let Some(slot) = self.live_sessions.get_mut(&session_id)
+                    && !slot.deleted.load(Ordering::SeqCst)
+                {
+                    slot.title = title;
+                    slot.is_blank = is_blank_after;
+                    slot.custom_title_pending = false;
+                    slot.flush_pending_mcp_tools_if_idle().await;
+                }
+                if session_id == self.active_session_id {
+                    self.update_remote_status(&snapshot);
+                }
+                let sessions = self.merge_cached_sessions().await;
+                let _ = self.ev_tx.send(RuntimeEvent::SessionsUpdated(sessions));
+                self.emit_panels_refresh(false).await;
+            }
+            WorkerInternal::CompactComplete {
+                session_id,
+                snapshot,
+                history,
+            } => {
+                let (skills, wk) = if let Some(slot) = self.live_sessions.get_mut(&session_id) {
+                    slot.title = snapshot.title.clone();
+                    slot.flush_pending_mcp_tools_if_idle().await;
+                    (slot.skills.clone(), slot.work_dir_key.clone())
+                } else {
+                    (Vec::new(), String::new())
+                };
+                let sessions = self.merge_cached_sessions().await;
+                if session_id == self.active_session_id {
+                    self.update_remote_status(&snapshot);
+                    let _ = self.ev_tx.send(RuntimeEvent::SessionReady {
+                        snapshot,
+                        history,
+                        sessions,
+                        available_models: self.available_models(),
+                        skills,
+                        mcp_servers: self.mcp_statuses_for(&wk),
+                        already_live: false,
+                        turn_running: false,
+                    });
+                } else {
+                    let _ = self.ev_tx.send(RuntimeEvent::SessionCompacted {
+                        session_id,
+                        snapshot,
+                        history,
+                    });
+                    let _ = self.ev_tx.send(RuntimeEvent::SessionsUpdated(sessions));
+                }
+            }
+        }
+    }
+
     async fn run_loop(
         &mut self,
         mut cmd_rx: mpsc::UnboundedReceiver<RuntimeCommand>,
         mut mcp_rx: mpsc::UnboundedReceiver<McpConnectOutcome>,
+        mut internal_rx: mpsc::UnboundedReceiver<WorkerInternal>,
     ) {
         loop {
             let cmd = tokio::select! {
                 biased;
                 Some(outcome) = mcp_rx.recv() => {
                     self.handle_mcp_connected(outcome).await;
+                    continue;
+                }
+                Some(internal) = internal_rx.recv() => {
+                    self.handle_worker_internal(internal).await;
                     continue;
                 }
                 maybe_cmd = cmd_rx.recv() => match maybe_cmd {
@@ -1558,21 +1795,26 @@ impl RuntimeWorker {
                             .await;
                     }
                 }
-                RuntimeCommand::SteerPrompt { text } => {
-                    let sid = self.active_session_id.clone();
+                RuntimeCommand::SteerPrompt { session_id, text } => {
+                    let sid = session_id.unwrap_or_else(|| self.active_session_id.clone());
                     if let Some(slot) = self.live_sessions.get_mut(&sid) {
                         if slot.is_turn_running() && slot.steer_slot.submit(&text) {
                             let _ = self
                                 .ev_tx
                                 .send(RuntimeEvent::Notice("已将追加指令插入当前轮次".to_string()));
                         } else {
+                            let was_blank = slot.is_blank;
                             slot.is_blank = false;
-                            self.spawn_turn_for(&sid, text, Vec::new());
+                            self.spawn_turn_for(&sid, text, Vec::new(), was_blank);
                         }
                     }
                 }
-                RuntimeCommand::SendPrompt { text, images } => {
-                    let sid = self.active_session_id.clone();
+                RuntimeCommand::SendPrompt {
+                    session_id,
+                    text,
+                    images,
+                } => {
+                    let sid = session_id.unwrap_or_else(|| self.active_session_id.clone());
                     if let Some(slot) = self.live_sessions.get_mut(&sid) {
                         if slot.is_turn_running() && slot.steer_slot.submit(&text) {
                             let _ = self.ev_tx.send(RuntimeEvent::Notice(
@@ -1580,8 +1822,148 @@ impl RuntimeWorker {
                             ));
                             continue;
                         }
+                        let was_blank = slot.is_blank;
                         slot.is_blank = false;
-                        self.spawn_turn_for(&sid, text, images);
+                        self.spawn_turn_for(&sid, text, images, was_blank);
+                    }
+                }
+                RuntimeCommand::Regenerate { session_id } => {
+                    let sid = session_id.unwrap_or_else(|| self.active_session_id.clone());
+                    if self
+                        .live_sessions
+                        .get(&sid)
+                        .is_some_and(LiveSession::is_turn_running)
+                    {
+                        let _ = self.ev_tx.send(RuntimeEvent::Notice(
+                            "当前会话正在执行中，请稍后再重新生成".to_string(),
+                        ));
+                        continue;
+                    }
+                    let regen = if let Some(slot) = self.live_sessions.get_mut(&sid) {
+                        let mut agent = slot.agent.lock().await;
+                        let last_prompt = agent
+                            .history()
+                            .iter()
+                            .rev()
+                            .find(|m| m.is_real_user_prompt())
+                            .map(|m| {
+                                let txt = m.text();
+                                let imgs: Vec<String> = m
+                                    .content
+                                    .iter()
+                                    .filter_map(|p| match p {
+                                        ContentPart::ImageUrl { image_url } => {
+                                            Some(image_url.url.clone())
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect();
+                                (txt, imgs)
+                            });
+                        if let Some((prompt_text, prompt_imgs)) = last_prompt {
+                            agent.undo(1);
+                            let _ = agent.save_session();
+                            let snap = slot.build_snapshot(&agent).await;
+                            let history = messages_to_bubbles(agent.history());
+                            let was_blank = agent.history().is_empty();
+                            slot.is_blank = false;
+                            Some((
+                                prompt_text,
+                                prompt_imgs,
+                                snap,
+                                history,
+                                slot.skills.clone(),
+                                slot.work_dir_key.clone(),
+                                was_blank,
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((prompt_text, prompt_imgs, snap, history, skills, wk, was_blank)) =
+                        regen
+                    {
+                        let sessions = self.merge_cached_sessions().await;
+                        let _ = self.ev_tx.send(RuntimeEvent::SessionReady {
+                            snapshot: snap,
+                            history,
+                            sessions,
+                            available_models: self.available_models(),
+                            skills,
+                            mcp_servers: self.mcp_statuses_for(&wk),
+                            already_live: false,
+                            turn_running: false,
+                        });
+                        let _ = self.ev_tx.send(RuntimeEvent::UserMessage {
+                            session_id: sid.clone(),
+                            text: prompt_text.clone(),
+                            images: prompt_imgs.clone(),
+                        });
+                        self.spawn_turn_for(&sid, prompt_text, prompt_imgs, was_blank);
+                    } else {
+                        let _ = self.ev_tx.send(RuntimeEvent::Notice(
+                            "没有可重新生成的上一轮对话".to_string(),
+                        ));
+                    }
+                }
+                RuntimeCommand::EditResend {
+                    session_id,
+                    undo_count,
+                    text,
+                } => {
+                    let sid = session_id.unwrap_or_else(|| self.active_session_id.clone());
+                    let trimmed = text.trim().to_string();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if self
+                        .live_sessions
+                        .get(&sid)
+                        .is_some_and(LiveSession::is_turn_running)
+                    {
+                        let _ = self.ev_tx.send(RuntimeEvent::Notice(
+                            "当前会话正在执行中，请先停止再编辑重发".to_string(),
+                        ));
+                        continue;
+                    }
+                    let edited = if let Some(slot) = self.live_sessions.get_mut(&sid) {
+                        let mut agent = slot.agent.lock().await;
+                        agent.undo(undo_count.max(1));
+                        let _ = agent.save_session();
+                        let snap = slot.build_snapshot(&agent).await;
+                        let history = messages_to_bubbles(agent.history());
+                        let was_blank = agent.history().is_empty();
+                        slot.is_blank = false;
+                        Some((
+                            snap,
+                            history,
+                            slot.skills.clone(),
+                            slot.work_dir_key.clone(),
+                            was_blank,
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some((snap, history, skills, wk, was_blank)) = edited {
+                        let sessions = self.merge_cached_sessions().await;
+                        let _ = self.ev_tx.send(RuntimeEvent::SessionReady {
+                            snapshot: snap,
+                            history,
+                            sessions,
+                            available_models: self.available_models(),
+                            skills,
+                            mcp_servers: self.mcp_statuses_for(&wk),
+                            already_live: false,
+                            turn_running: false,
+                        });
+                        let _ = self.ev_tx.send(RuntimeEvent::UserMessage {
+                            session_id: sid.clone(),
+                            text: trimmed.clone(),
+                            images: Vec::new(),
+                        });
+                        self.spawn_turn_for(&sid, trimmed, Vec::new(), was_blank);
                     }
                 }
                 RuntimeCommand::RemotePrompt { text } => {
@@ -1603,8 +1985,9 @@ impl RuntimeWorker {
                             text: text.clone(),
                             images: Vec::new(),
                         });
+                        let was_blank = slot.is_blank;
                         slot.is_blank = false;
-                        self.spawn_turn_for(&sid, text, Vec::new());
+                        self.spawn_turn_for(&sid, text, Vec::new(), was_blank);
                     }
                 }
                 RuntimeCommand::NewSession { work_dir } => {
@@ -1647,7 +2030,15 @@ impl RuntimeWorker {
                     session_id,
                 } => {
                     let was_active = self.active_session_id == session_id;
+                    let preserved = self.live_sessions.get(&session_id).map(|s| {
+                        (
+                            s.work_dir.clone(),
+                            s.model_alias.clone(),
+                            s.thinking.clone(),
+                        )
+                    });
                     if let Some(slot) = self.live_sessions.remove(&session_id) {
+                        slot.deleted.store(true, Ordering::SeqCst);
                         slot.cancel_notify.notify_waiters();
                         slot.drain_interactive_slots(&self.ev_tx, &self.remote_tx, was_active)
                             .await;
@@ -1670,8 +2061,16 @@ impl RuntimeWorker {
                     }
                     if deleted || was_active {
                         if was_active {
-                            let dir = self.active_work_dir();
-                            if let Ok(session) = self.create_blank_in_memory_session(&dir, true) {
+                            let (dir, model_opt, thinking_opt) = match preserved {
+                                Some((d, m, t)) => (d, Some(m), Some(t)),
+                                None => (self.active_work_dir(), None, None),
+                            };
+                            if let Ok(session) = self.create_blank_in_memory_session_with_overrides(
+                                &dir,
+                                model_opt.as_deref(),
+                                thinking_opt.as_deref(),
+                                None,
+                            ) {
                                 self.attach_or_focus_session(session, None).await;
                             }
                         } else {
@@ -1702,41 +2101,47 @@ impl RuntimeWorker {
                         ));
                         continue;
                     }
-                    let res = if let Some(meta) = self.legacy_sessions.get(&session_id).cloned() {
-                        let _ = self.store.rename(&work_dir, &session_id, &trimmed);
-                        rename_legacy_session(&meta.dir, &trimmed)
-                    } else {
-                        self.store
-                            .rename(&work_dir, &session_id, &trimmed)
-                            .map_err(|e| e.to_string())
-                    };
-                    match res {
-                        Ok(()) => {
-                            if let Ok(mut guard) = self.cached_legacy.write()
-                                && let Some(item) =
-                                    guard.iter_mut().find(|m| m.state.id == session_id)
-                            {
-                                item.state.title = Some(trimmed.clone());
-                                item.state.is_custom_title = true;
+                    let is_live_in_mem = self.live_sessions.contains_key(&session_id);
+                    let disk_res =
+                        if let Some(meta) = self.legacy_sessions.get(&session_id).cloned() {
+                            let _ = self.store.rename(&work_dir, &session_id, &trimmed);
+                            rename_legacy_session(&meta.dir, &trimmed)
+                        } else {
+                            self.store
+                                .rename(&work_dir, &session_id, &trimmed)
+                                .map_err(|e| e.to_string())
+                        };
+                    if disk_res.is_ok() || is_live_in_mem {
+                        if let Ok(mut guard) = self.cached_legacy.write()
+                            && let Some(item) = guard.iter_mut().find(|m| m.state.id == session_id)
+                        {
+                            item.state.title = Some(trimmed.clone());
+                            item.state.is_custom_title = true;
+                        }
+                        if let Some(slot) = self.live_sessions.get_mut(&session_id) {
+                            slot.title = trimmed.clone();
+                            if let Ok(mut meta) = slot.cached_meta.write() {
+                                meta.title = trimmed.clone();
                             }
-                            if let Some(slot) = self.live_sessions.get_mut(&session_id) {
-                                slot.title = trimmed.clone();
-                                let mut agent = slot.agent.lock().await;
+                            let mut agent = slot.agent.lock().await;
+                            if slot.is_blank {
+                                slot.custom_title_pending = true;
+                            } else {
                                 let _ = agent.rename_session(&trimmed);
-                                let snap = slot.build_snapshot(&agent).await;
-                                let _ = self.ev_tx.send(RuntimeEvent::SnapshotUpdated {
-                                    session_id: session_id.clone(),
-                                    snapshot: snap,
-                                });
                             }
-                            let sessions = self.merge_cached_sessions().await;
-                            let _ = self.ev_tx.send(RuntimeEvent::SessionsUpdated(sessions));
+                            let mut snap = slot.build_snapshot(&agent).await;
+                            snap.title = trimmed.clone();
+                            let _ = self.ev_tx.send(RuntimeEvent::SnapshotUpdated {
+                                session_id: session_id.clone(),
+                                snapshot: snap,
+                            });
                         }
-                        Err(err) => {
-                            let _ = self
-                                .ev_tx
-                                .send(RuntimeEvent::Error(format!("重命名失败: {err}")));
-                        }
+                        let sessions = self.merge_cached_sessions().await;
+                        let _ = self.ev_tx.send(RuntimeEvent::SessionsUpdated(sessions));
+                    } else if let Err(err) = disk_res {
+                        let _ = self
+                            .ev_tx
+                            .send(RuntimeEvent::Error(format!("重命名失败: {err}")));
                     }
                 }
                 RuntimeCommand::ForkIntoWorktree {
@@ -1845,6 +2250,9 @@ impl RuntimeWorker {
                             let snap_opt = if let Some(slot) = self.live_sessions.get_mut(&sid) {
                                 slot.model_alias = alias.clone();
                                 slot.agent_configured = true;
+                                if let Ok(mut meta) = slot.cached_meta.write() {
+                                    meta.max_context_tokens = max_ctx;
+                                }
                                 let mut agent = slot.agent.lock().await;
                                 agent.set_provider(provider);
                                 agent.set_compaction_limits(max_ctx, max_out);
@@ -1854,7 +2262,9 @@ impl RuntimeWorker {
                                 if let Some(media) = ReadMediaFileTool::new(image_in, video_in) {
                                     agent.extend_tools(vec![Arc::new(media)]);
                                 }
-                                let _ = agent.persist_model(&alias);
+                                if !slot.is_blank {
+                                    let _ = agent.persist_model(&alias);
+                                }
                                 Some(slot.build_snapshot(&agent).await)
                             } else {
                                 None
@@ -1881,24 +2291,12 @@ impl RuntimeWorker {
                     let sid = self.active_session_id.clone();
                     if let Some(slot) = self.live_sessions.get_mut(&sid) {
                         slot.thinking = norm.clone();
+                        if let Ok(mut guard) = slot.desired_thinking.write() {
+                            *guard = norm.clone();
+                        }
                         if slot.is_turn_running() {
-                            slot.pending_thinking = Some(norm.clone());
-                            let plan_mode = slot.plan_handle.lock().await.is_active();
-                            let goal = slot.goal_handle.lock().await.snapshot();
-                            let snap = SessionSnapshot {
-                                session_id: slot.session_id.clone(),
-                                title: slot.title.clone(),
-                                work_dir: slot.work_dir.clone(),
-                                model: slot.model_alias.clone(),
-                                thinking: norm,
-                                permission: PermissionMode::Manual,
-                                plan_mode,
-                                goal,
-                                context_tokens: 0,
-                                total_tokens: 0,
-                                llm_steps: 0,
-                                tool_calls: 0,
-                            };
+                            slot.pending_thinking = Some(norm);
+                            let snap = slot.build_cached_snapshot().await;
                             let _ = self.ev_tx.send(RuntimeEvent::SnapshotUpdated {
                                 session_id: sid,
                                 snapshot: snap,
@@ -1910,7 +2308,9 @@ impl RuntimeWorker {
                             slot.pending_thinking = None;
                             let mut agent = slot.agent.lock().await;
                             agent.set_thinking_level(Some(norm.clone()));
-                            let _ = agent.persist_thinking(&norm);
+                            if !slot.is_blank {
+                                let _ = agent.persist_thinking(&norm);
+                            }
                             let snap = slot.build_snapshot(&agent).await;
                             let _ = self.ev_tx.send(RuntimeEvent::SnapshotUpdated {
                                 session_id: sid,
@@ -1927,12 +2327,14 @@ impl RuntimeWorker {
                     if let Some(slot) = self.live_sessions.get(&sid) {
                         let mut agent = slot.agent.lock().await;
                         agent.set_permission_mode(mode);
-                        let label = match mode {
-                            PermissionMode::Manual => "manual",
-                            PermissionMode::Auto => "auto",
-                            PermissionMode::Yolo => "yolo",
-                        };
-                        let _ = agent.persist_permission(label);
+                        if !slot.is_blank {
+                            let label = match mode {
+                                PermissionMode::Manual => "manual",
+                                PermissionMode::Auto => "auto",
+                                PermissionMode::Yolo => "yolo",
+                            };
+                            let _ = agent.persist_permission(label);
+                        }
                         let snap = slot.build_snapshot(&agent).await;
                         let _ = self.ev_tx.send(RuntimeEvent::SnapshotUpdated {
                             session_id: sid,
@@ -1955,7 +2357,9 @@ impl RuntimeWorker {
                             }
                         }
                         let mut agent = slot.agent.lock().await;
-                        let _ = agent.persist_plan_mode(enabled);
+                        if !slot.is_blank {
+                            let _ = agent.persist_plan_mode(enabled);
+                        }
                         let snap = slot.build_snapshot(&agent).await;
                         let _ = self.ev_tx.send(RuntimeEvent::SnapshotUpdated {
                             session_id: sid,
@@ -2079,33 +2483,70 @@ impl RuntimeWorker {
                 RuntimeCommand::ReloadConfig => {
                     self.load_raw_config();
                     self.reload_legacy_cache().await;
-                    let sid = self.active_session_id.clone();
-                    if self
-                        .live_sessions
-                        .get(&sid)
-                        .is_some_and(LiveSession::is_turn_running)
-                    {
-                        let _ = self.ev_tx.send(RuntimeEvent::Notice(
-                            "配置已保存（将在当前轮次完成后或新会话中生效）".to_string(),
-                        ));
-                        continue;
+                    let models = self.available_models();
+                    let _ = self
+                        .ev_tx
+                        .send(RuntimeEvent::AvailableModelsUpdated(models));
+
+                    let default_alias = self.default_model_alias();
+                    let active_id = self.active_session_id.clone();
+                    let mut active_snap: Option<SessionSnapshot> = None;
+                    let mut any_running = false;
+
+                    for slot in self.live_sessions.values_mut() {
+                        if slot.is_turn_running() {
+                            any_running = true;
+                            continue;
+                        }
+                        let target_alias = if self.raw_config.models.contains_key(&slot.model_alias)
+                        {
+                            slot.model_alias.clone()
+                        } else {
+                            default_alias.clone()
+                        };
+                        if let Ok(mut agent) = slot.agent.try_lock() {
+                            agent.apply_permission_config(&self.raw_config);
+                            agent.apply_loop_control_config(&self.raw_config);
+                            if let Ok(r) = resolve_model(&self.raw_config, Some(&target_alias)) {
+                                let max_ctx = r.max_context_size.unwrap_or(128_000);
+                                let max_out = r.max_output_size.unwrap_or(8_192);
+                                let image_in = r.image_in;
+                                let video_in = r.video_in;
+                                if let Ok(provider) = create_provider(r.into_provider_config()) {
+                                    slot.model_alias = target_alias;
+                                    slot.agent_configured = true;
+                                    if let Ok(mut meta) = slot.cached_meta.write() {
+                                        meta.max_context_tokens = max_ctx;
+                                    }
+                                    agent.set_provider(provider);
+                                    agent.set_compaction_limits(max_ctx, max_out);
+                                    agent.set_image_in(image_in);
+                                    agent.remove_tools_by_prefix("ReadMediaFile");
+                                    if let Some(media) = ReadMediaFileTool::new(image_in, video_in)
+                                    {
+                                        agent.extend_tools(vec![Arc::new(media)]);
+                                    }
+                                }
+                            }
+                            if slot.session_id == active_id {
+                                active_snap = Some(slot.build_snapshot(&agent).await);
+                            }
+                        }
                     }
-                    // Rebuild only the active idle session without touching background tasks!
-                    let dir = self.active_work_dir();
-                    self.live_sessions.remove(&sid);
-                    if !sid.is_empty()
-                        && let Some((session, bubbles)) = self.load_any_session(&dir, &sid).await
-                    {
-                        self.attach_or_focus_session(session, bubbles).await;
-                        let _ = self
-                            .ev_tx
-                            .send(RuntimeEvent::Notice("配置已热重载并生效".to_string()));
-                    } else if let Ok(session) = self.create_blank_in_memory_session(&dir, false) {
-                        self.attach_or_focus_session(session, None).await;
-                        let _ = self
-                            .ev_tx
-                            .send(RuntimeEvent::Notice("配置已热重载并生效".to_string()));
+
+                    if let Some(snap) = active_snap {
+                        self.update_remote_status(&snap);
+                        let _ = self.ev_tx.send(RuntimeEvent::SnapshotUpdated {
+                            session_id: active_id,
+                            snapshot: snap,
+                        });
                     }
+                    let msg = if any_running {
+                        "配置已保存（模型列表与空闲会话已热重载，运行中会话不受影响）"
+                    } else {
+                        "配置已热重载并生效"
+                    };
+                    let _ = self.ev_tx.send(RuntimeEvent::Notice(msg.to_string()));
                 }
                 RuntimeCommand::RefreshAllPanels => {
                     self.emit_panels_refresh(true).await;
@@ -2172,12 +2613,15 @@ impl RuntimeWorker {
                                         if slot.work_dir_key != active_key {
                                             continue;
                                         }
+                                        slot.pending_mcp_removals.retain(|p| p != &prefix);
                                         if !slot.is_turn_running()
                                             && let Ok(mut agent) = slot.agent.try_lock()
                                         {
                                             agent.remove_tools_by_prefix(&prefix);
                                             agent.extend_tools(tools.clone());
                                         } else {
+                                            slot.pending_mcp_tools
+                                                .retain(|t| !t.name().starts_with(&prefix));
                                             slot.pending_mcp_tools.extend(tools.clone());
                                         }
                                     }
@@ -2193,12 +2637,18 @@ impl RuntimeWorker {
                             }
                         } else {
                             let _ = mgr.disable(&name).await;
-                            for slot in self.live_sessions.values() {
-                                if slot.work_dir_key == active_key
-                                    && !slot.is_turn_running()
+                            for slot in self.live_sessions.values_mut() {
+                                if slot.work_dir_key != active_key {
+                                    continue;
+                                }
+                                slot.pending_mcp_tools
+                                    .retain(|t| !t.name().starts_with(&prefix));
+                                if !slot.is_turn_running()
                                     && let Ok(mut agent) = slot.agent.try_lock()
                                 {
                                     agent.remove_tools_by_prefix(&prefix);
+                                } else if !slot.pending_mcp_removals.contains(&prefix) {
+                                    slot.pending_mcp_removals.push(prefix.clone());
                                 }
                             }
                             let _ = self
@@ -2224,12 +2674,15 @@ impl RuntimeWorker {
                                     if slot.work_dir_key != active_key {
                                         continue;
                                     }
+                                    slot.pending_mcp_removals.retain(|p| p != &prefix);
                                     if !slot.is_turn_running()
                                         && let Ok(mut agent) = slot.agent.try_lock()
                                     {
                                         agent.remove_tools_by_prefix(&prefix);
                                         agent.extend_tools(tools.clone());
                                     } else {
+                                        slot.pending_mcp_tools
+                                            .retain(|t| !t.name().starts_with(&prefix));
                                         slot.pending_mcp_tools.extend(tools.clone());
                                     }
                                 }
@@ -2261,12 +2714,18 @@ impl RuntimeWorker {
                     if let Some(mgr) = self.mcp_pools.get_mut(&active_key) {
                         match mgr.uninstall(&name).await {
                             Ok(_) => {
-                                for slot in self.live_sessions.values() {
-                                    if slot.work_dir_key == active_key
-                                        && !slot.is_turn_running()
+                                for slot in self.live_sessions.values_mut() {
+                                    if slot.work_dir_key != active_key {
+                                        continue;
+                                    }
+                                    slot.pending_mcp_tools
+                                        .retain(|t| !t.name().starts_with(&prefix));
+                                    if !slot.is_turn_running()
                                         && let Ok(mut agent) = slot.agent.try_lock()
                                     {
                                         agent.remove_tools_by_prefix(&prefix);
+                                    } else if !slot.pending_mcp_removals.contains(&prefix) {
+                                        slot.pending_mcp_removals.push(prefix.clone());
                                     }
                                 }
                                 let _ = self
@@ -2298,8 +2757,9 @@ impl RuntimeWorker {
                             text: prompt.clone(),
                             images: Vec::new(),
                         });
+                        let was_blank = slot.is_blank;
                         slot.is_blank = false;
-                        self.spawn_turn_for(&sid, prompt, Vec::new());
+                        self.spawn_turn_for(&sid, prompt, Vec::new(), was_blank);
                     }
                 }
                 RuntimeCommand::SearchMemos { query } => {
@@ -2327,17 +2787,26 @@ impl RuntimeWorker {
                     self.emit_panels_refresh(false).await;
                 }
                 RuntimeCommand::CronTick => {
-                    let sid = self.active_session_id.clone();
-                    let ready = self
-                        .live_sessions
-                        .get(&sid)
-                        .is_some_and(|s| !s.is_turn_running() && s.agent_configured);
-                    if !ready {
+                    // Only fire when a valid model is configured, and coordinate across
+                    // multiple desktop windows using a stale-safe lockfile so each cron job
+                    // fires exactly once in a dedicated background session (never hijacking
+                    // the user's focused chat).
+                    if resolve_model(&self.raw_config, Some(&self.default_model_alias())).is_err() {
                         continue;
                     }
+                    let cron_dir = lmcode_core::config::lmcode_home().join("cron");
+                    let Some(_lock) = try_acquire_cron_lock(&cron_dir) else {
+                        continue;
+                    };
                     let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                    let due = self.cron_handle.lock().await.due_fires(now_ms);
+                    let due = {
+                        let mut cron = self.cron_handle.lock().await;
+                        cron.load_from_disk();
+                        cron.due_fires(now_ms)
+                    };
+                    drop(_lock);
                     if !due.is_empty() {
+                        let work_dir = self.active_work_dir();
                         let combined = due
                             .iter()
                             .map(render_cron_fire_xml)
@@ -2348,19 +2817,37 @@ impl RuntimeWorker {
                             .map(|f| format!("• [{}] {}", f.cron, f.prompt))
                             .collect::<Vec<_>>()
                             .join("\n");
+                        let first_prompt: String = due[0].prompt.chars().take(24).collect();
+                        let cron_title = format!("定时: {first_prompt}");
+                        let Ok(session) = self.create_blank_in_memory_session_with_overrides(
+                            &work_dir,
+                            None,
+                            None,
+                            Some(cron_title),
+                        ) else {
+                            continue;
+                        };
+                        let cron_sid = session.id().to_string();
+                        let (mut slot, _snap, _, _) =
+                            self.build_live_session_slot(session, None).await;
+                        slot.is_blank = false;
+                        slot.custom_title_pending = true;
+                        self.live_sessions.insert(cron_sid.clone(), slot);
+
+                        let sessions = self.merge_cached_sessions().await;
+                        let _ = self.ev_tx.send(RuntimeEvent::SessionsUpdated(sessions));
                         let _ = self.ev_tx.send(RuntimeEvent::InboxNotification {
                             title: format!("定时任务触发（{} 项）", due.len()),
                             body: summary_body.clone(),
+                            session_id: Some(cron_sid.clone()),
+                            work_dir: Some(work_dir),
                         });
                         let _ = self.ev_tx.send(RuntimeEvent::UserMessage {
-                            session_id: sid.clone(),
+                            session_id: cron_sid.clone(),
                             text: format!("[定时任务触发]\n{summary_body}"),
                             images: Vec::new(),
                         });
-                        if let Some(slot) = self.live_sessions.get_mut(&sid) {
-                            slot.is_blank = false;
-                        }
-                        self.spawn_turn_for(&sid, combined, Vec::new());
+                        self.spawn_turn_for(&cron_sid, combined, Vec::new(), true);
                     }
                 }
             }
@@ -2375,19 +2862,15 @@ impl RuntimeWorker {
         slot.turn_running.store(true, Ordering::SeqCst);
         let turn_running = Arc::clone(&slot.turn_running);
         let ev_tx = self.ev_tx.clone();
-        let active_shared = Arc::clone(&self.active_session_shared);
+        let internal_tx = self.internal_tx.clone();
         let sid_owned = slot.session_id.clone();
         let plan_handle = Arc::clone(&slot.plan_handle);
         let goal_handle = Arc::clone(&slot.goal_handle);
         let work_dir = slot.work_dir.clone();
         let model = slot.model_alias.clone();
-        let thinking = slot.thinking.clone();
+        let desired_thinking = Arc::clone(&slot.desired_thinking);
+        let cached_meta = Arc::clone(&slot.cached_meta);
         let fallback_title = slot.title.clone();
-        let store = self.store.clone();
-        let cached_legacy = Arc::clone(&self.cached_legacy);
-        let available_models = self.available_models();
-        let skills = slot.skills.clone();
-        let mcp_servers = self.mcp_statuses_for(&slot.work_dir_key);
 
         tokio::spawn(async move {
             let _guard = TurnRunningGuard { flag: turn_running };
@@ -2410,43 +2893,50 @@ impl RuntimeWorker {
                         .unwrap_or(fallback_title);
                     let plan_mode = plan_handle.lock().await.is_active();
                     let goal = goal_handle.lock().await.snapshot();
+                    let permission = agent.permission_mode();
+                    let context_tokens = agent.current_context_tokens();
+                    let total_tokens = usage.total.total();
+                    let llm_steps = usage.llm_steps;
+                    let tool_calls = usage.tool_calls;
+                    let max_context_tokens = if let Ok(mut meta) = cached_meta.write() {
+                        meta.title = title.clone();
+                        meta.permission = permission;
+                        meta.context_tokens = context_tokens;
+                        meta.total_tokens = total_tokens;
+                        meta.llm_steps = llm_steps;
+                        meta.tool_calls = tool_calls;
+                        meta.max_context_tokens
+                    } else {
+                        128_000
+                    };
+                    let thinking = desired_thinking
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| "off".to_string());
                     let snap = SessionSnapshot {
                         session_id: sid.clone(),
                         title,
                         work_dir,
                         model,
                         thinking,
-                        permission: agent.permission_mode(),
+                        permission,
                         plan_mode,
                         goal,
-                        context_tokens: agent.current_context_tokens(),
-                        total_tokens: usage.total.total(),
-                        llm_steps: usage.llm_steps,
-                        tool_calls: usage.tool_calls,
+                        max_context_tokens,
+                        context_tokens,
+                        total_tokens,
+                        llm_steps,
+                        tool_calls,
                     };
                     let history = messages_to_bubbles(agent.history());
                     drop(agent);
-                    let rust_sessions =
-                        tokio::task::spawn_blocking(move || store.list_all().unwrap_or_default())
-                            .await
-                            .unwrap_or_default();
-                    let legacy = cached_legacy.read().map(|g| g.clone()).unwrap_or_default();
-                    let (sessions, _) = merge_all_sessions(rust_sessions, legacy);
-                    let is_focused = active_shared.read().map(|cur| *cur == sid).unwrap_or(false);
-                    if is_focused {
-                        let _ = ev_tx.send(RuntimeEvent::SessionReady {
-                            snapshot: snap,
-                            history,
-                            sessions,
-                            available_models,
-                            skills,
-                            mcp_servers,
-                            already_live: false,
-                            turn_running: false,
-                        });
-                    } else {
-                        let _ = ev_tx.send(RuntimeEvent::SessionsUpdated(sessions));
-                    }
+                    drop(_guard);
+
+                    let _ = internal_tx.send(WorkerInternal::CompactComplete {
+                        session_id: sid,
+                        snapshot: snap,
+                        history,
+                    });
                     let _ = ev_tx.send(RuntimeEvent::Notice(format!(
                         "上下文已压缩：{} 条消息 ({} → {} tokens)",
                         outcome.compacted_count, outcome.tokens_before, outcome.tokens_after
@@ -2459,7 +2949,13 @@ impl RuntimeWorker {
         });
     }
 
-    fn spawn_turn_for(&mut self, session_id: &str, text: String, images: Vec<String>) {
+    fn spawn_turn_for(
+        &mut self,
+        session_id: &str,
+        text: String,
+        images: Vec<String>,
+        was_blank: bool,
+    ) {
         let Some(slot) = self.live_sessions.get_mut(session_id) else {
             let _ = self
                 .ev_tx
@@ -2471,9 +2967,14 @@ impl RuntimeWorker {
         }
         slot.turn_running.store(true, Ordering::SeqCst);
         let pending_thinking = slot.pending_thinking.take();
+        let custom_title_pending = slot.custom_title_pending;
         let agent_arc = Arc::clone(&slot.agent);
         let turn_running = Arc::clone(&slot.turn_running);
+        let deleted_flag = Arc::clone(&slot.deleted);
+        let desired_thinking = Arc::clone(&slot.desired_thinking);
+        let cached_meta = Arc::clone(&slot.cached_meta);
         let ev_tx = self.ev_tx.clone();
+        let internal_tx = self.internal_tx.clone();
         let remote_tx = self.remote_tx.clone();
         let active_shared = Arc::clone(&self.active_session_shared);
         let approval_slot = Arc::clone(&slot.approval_slot);
@@ -2482,18 +2983,8 @@ impl RuntimeWorker {
         let goal_handle = Arc::clone(&slot.goal_handle);
         let work_dir = slot.work_dir.clone();
         let model = slot.model_alias.clone();
-        let thinking = pending_thinking
-            .clone()
-            .unwrap_or_else(|| slot.thinking.clone());
         let fallback_title = slot.title.clone();
         let sid_key = slot.session_id.clone();
-        let store = self.store.clone();
-        let cached_legacy = Arc::clone(&self.cached_legacy);
-        let background = Arc::clone(&slot.background);
-        let subagent_log = Arc::clone(&slot.subagent_log);
-        let cron_handle = Arc::clone(&self.cron_handle);
-        let memo_store = self.memo_store.clone();
-        let skills = slot.skills.clone();
 
         tokio::spawn(async move {
             let _guard = TurnRunningGuard { flag: turn_running };
@@ -2510,10 +3001,49 @@ impl RuntimeWorker {
             };
             let mut agent = agent_arc.lock().await;
             if let Some(next_th) = pending_thinking {
-                agent.set_thinking_level(Some(next_th.clone()));
-                let _ = agent.persist_thinking(&next_th);
+                agent.set_thinking_level(Some(next_th));
             }
             let outcome = agent.run_turn_with_images(&text, &images, &mut ui).await;
+
+            // Zombie guard: if the user deleted this session mid-turn, wipe any directory
+            // that `run_turn_with_images` re-created and exit silently without emitting events.
+            if deleted_flag.load(Ordering::SeqCst) {
+                if let Some(dir) = agent.session_directory().map(Path::to_path_buf) {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                drop(agent);
+                drop(_guard);
+                return;
+            }
+
+            // Apply any mid-turn `SetThinking` update immediately before building snapshot
+            // so `TurnFinished` never reverts the UI thinking picker.
+            let desired_th = desired_thinking
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "off".to_string());
+            if agent.thinking_level() != Some(desired_th.as_str()) {
+                agent.set_thinking_level(Some(desired_th.clone()));
+            }
+            let plan_mode = plan_handle.lock().await.is_active();
+            let has_history = !agent.history().is_empty();
+            if has_history {
+                if was_blank {
+                    let _ = agent.persist_model(&model);
+                    let perm_label = match agent.permission_mode() {
+                        PermissionMode::Manual => "manual",
+                        PermissionMode::Auto => "auto",
+                        PermissionMode::Yolo => "yolo",
+                    };
+                    let _ = agent.persist_permission(perm_label);
+                    let _ = agent.persist_plan_mode(plan_mode);
+                    if custom_title_pending && !fallback_title.trim().is_empty() {
+                        let _ = agent.rename_session(&fallback_title);
+                    }
+                }
+                let _ = agent.persist_thinking(&desired_th);
+            }
+
             let usage = agent.usage();
             let sid = agent
                 .session_id()
@@ -2525,25 +3055,37 @@ impl RuntimeWorker {
                 .filter(|t| !t.trim().is_empty())
                 .map(str::to_string)
                 .unwrap_or(fallback_title);
-            let plan_mode = plan_handle.lock().await.is_active();
             let goal = goal_handle.lock().await.snapshot();
-            let effective_thinking = agent
-                .thinking_level()
-                .map(str::to_string)
-                .unwrap_or(thinking);
+            let permission = agent.permission_mode();
+            let context_tokens = agent.current_context_tokens();
+            let total_tokens = usage.total.total();
+            let llm_steps = usage.llm_steps;
+            let tool_calls = usage.tool_calls;
+            let max_context_tokens = if let Ok(mut meta) = cached_meta.write() {
+                meta.title = title.clone();
+                meta.permission = permission;
+                meta.context_tokens = context_tokens;
+                meta.total_tokens = total_tokens;
+                meta.llm_steps = llm_steps;
+                meta.tool_calls = tool_calls;
+                meta.max_context_tokens
+            } else {
+                128_000
+            };
             let snapshot = SessionSnapshot {
                 session_id: sid.clone(),
-                title,
+                title: title.clone(),
                 work_dir: work_dir.clone(),
                 model,
-                thinking: effective_thinking,
-                permission: agent.permission_mode(),
+                thinking: desired_th,
+                permission,
                 plan_mode,
                 goal,
-                context_tokens: agent.current_context_tokens(),
-                total_tokens: usage.total.total(),
-                llm_steps: usage.llm_steps,
-                tool_calls: usage.tool_calls,
+                max_context_tokens,
+                context_tokens,
+                total_tokens,
+                llm_steps,
+                tool_calls,
             };
             drop(agent);
 
@@ -2562,7 +3104,7 @@ impl RuntimeWorker {
                         session_id: sid.clone(),
                         steps: done.steps,
                         interrupted: done.interrupted,
-                        snapshot,
+                        snapshot: snapshot.clone(),
                     });
                 }
                 Err(err) => {
@@ -2580,36 +3122,48 @@ impl RuntimeWorker {
                         session_id: sid.clone(),
                         steps: 0,
                         interrupted: true,
-                        snapshot,
+                        snapshot: snapshot.clone(),
                     });
                 }
             }
 
-            let rust_sessions =
-                tokio::task::spawn_blocking(move || store.list_all().unwrap_or_default())
-                    .await
-                    .unwrap_or_default();
-            let legacy = cached_legacy.read().map(|g| g.clone()).unwrap_or_default();
-            let (sessions, _) = merge_all_sessions(rust_sessions, legacy);
-            let _ = ev_tx.send(RuntimeEvent::SessionsUpdated(sessions));
-
-            let tasks = background.list();
-            let subagents = subagent_log.lock().map(|g| g.clone()).unwrap_or_default();
-            let cron_tasks = cron_handle.lock().await.list().to_vec();
-            let memos = memo_store
-                .as_ref()
-                .and_then(|s| s.all().ok())
-                .unwrap_or_default();
-            let _ = ev_tx.send(RuntimeEvent::PanelsRefreshed {
-                tasks,
-                subagents,
-                cron_tasks,
-                mcp_servers: None,
-                skills,
-                memos,
-                artifacts: list_plan_artifacts(),
+            let _ = internal_tx.send(WorkerInternal::TurnComplete {
+                session_id: sid,
+                title,
+                snapshot,
+                is_blank_after: !has_history,
             });
         });
+    }
+}
+
+/// Cross-window stale-safe lockfile guard for `~/.lmcode/cron/.scheduler.lock`
+/// so multiple open desktop windows never double-fire the same scheduled cron job.
+struct CronLockGuard(PathBuf);
+
+impl Drop for CronLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn try_acquire_cron_lock(cron_dir: &Path) -> Option<CronLockGuard> {
+    let _ = std::fs::create_dir_all(cron_dir);
+    let lock_path = cron_dir.join(".scheduler.lock");
+    if let Ok(meta) = std::fs::metadata(&lock_path)
+        && let Ok(modified) = meta.modified()
+        && let Ok(elapsed) = modified.elapsed()
+        && elapsed > std::time::Duration::from_secs(30)
+    {
+        let _ = std::fs::remove_file(&lock_path);
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    {
+        Ok(_) => Some(CronLockGuard(lock_path)),
+        Err(_) => None,
     }
 }
 

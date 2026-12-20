@@ -280,16 +280,232 @@ pub fn quiet_card(mode: ThemeMode, radius: f32) -> impl Fn(&Theme) -> container:
     let t = tokens(mode);
     move |_| container::Style {
         background: Some(Background::Color(if mode == ThemeMode::Dark {
-            rgb(0x23, 0x23, 0x25)
+            rgb(0x26, 0x25, 0x22)
         } else {
-            t.bg_surface
+            rgb(0xf4, 0xf1, 0xe9)
         })),
         text_color: Some(t.text_primary),
         border: Border {
-            color: t.border,
+            color: t.border_subtle,
             width: 1.0,
             radius: Radius::new(radius),
         },
+        ..Default::default()
+    }
+}
+
+/// Refined dark-charcoal code block container used in BOTH Dark and Light themes
+/// so `iced_highlighter`'s Base16Ocean syntax foreground stays razor-sharp.
+pub fn code_block_card(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(if mode == ThemeMode::Dark {
+            rgb(0x1b, 0x1a, 0x18)
+        } else {
+            rgb(0x26, 0x24, 0x21)
+        })),
+        text_color: Some(rgb(0xee, 0xec, 0xe6)),
+        border: Border {
+            color: if mode == ThemeMode::Dark {
+                rgba(0xf0, 0xec, 0xe4, 0.11)
+            } else {
+                rgba(0x28, 0x24, 0x1e, 0.22)
+            },
+            width: 1.0,
+            radius: Radius::new(10.0),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn code_block_header(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(if mode == ThemeMode::Dark {
+            rgb(0x24, 0x23, 0x20)
+        } else {
+            rgb(0x31, 0x2e, 0x2a)
+        })),
+        text_color: Some(rgb(0xb8, 0xb4, 0xaa)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: Radius {
+                top_left: 9.0,
+                top_right: 9.0,
+                bottom_right: 0.0,
+                bottom_left: 0.0,
+            },
+        },
+        ..Default::default()
+    }
+}
+
+pub fn floating_toast_card(mode: ThemeMode, is_error: bool) -> impl Fn(&Theme) -> container::Style {
+    let t = tokens(mode);
+    let (bg, fg, border_c) = if is_error {
+        (
+            if mode == ThemeMode::Dark {
+                rgb(0x35, 0x22, 0x20)
+            } else {
+                rgb(0xfd, 0xf2, 0xf0)
+            },
+            t.error,
+            Color { a: 0.45, ..t.error },
+        )
+    } else {
+        (t.bg_elevated, t.text_primary, t.border_strong)
+    };
+    move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Some(fg),
+        border: Border {
+            color: border_c,
+            width: 1.0,
+            radius: Radius::new(10.0),
+        },
+        shadow: Shadow {
+            color: rgba(0, 0, 0, if mode == ThemeMode::Dark { 0.42 } else { 0.14 }),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 20.0,
+        },
+        ..Default::default()
+    }
+}
+
+pub fn modal_card(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
+    let t = tokens(mode);
+    move |_| container::Style {
+        background: Some(Background::Color(t.bg_elevated)),
+        text_color: Some(t.text_primary),
+        border: Border {
+            color: t.border_strong,
+            width: 1.0,
+            radius: Radius::new(14.0),
+        },
+        shadow: Shadow {
+            color: rgba(0, 0, 0, if mode == ThemeMode::Dark { 0.55 } else { 0.22 }),
+            offset: Vector::new(0.0, 14.0),
+            blur_radius: 36.0,
+        },
+        ..Default::default()
+    }
+}
+
+pub fn popover_menu_card(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
+    let t = tokens(mode);
+    move |_| container::Style {
+        background: Some(Background::Color(t.bg_elevated)),
+        text_color: Some(t.text_primary),
+        border: Border {
+            color: t.border_strong,
+            width: 1.0,
+            radius: Radius::new(12.0),
+        },
+        shadow: Shadow {
+            color: rgba(0, 0, 0, if mode == ThemeMode::Dark { 0.48 } else { 0.16 }),
+            offset: Vector::new(0.0, 8.0),
+            blur_radius: 24.0,
+        },
+        ..Default::default()
+    }
+}
+
+pub fn tooltip_card(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
+    let t = tokens(mode);
+    move |_| container::Style {
+        background: Some(Background::Color(if mode == ThemeMode::Dark {
+            rgb(0x36, 0x35, 0x31)
+        } else {
+            rgb(0x28, 0x26, 0x23)
+        })),
+        text_color: Some(rgb(0xf5, 0xf3, 0xed)),
+        border: Border {
+            color: t.border,
+            width: 1.0,
+            radius: Radius::new(6.0),
+        },
+        shadow: Shadow {
+            color: rgba(0, 0, 0, 0.28),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 10.0,
+        },
+        ..Default::default()
+    }
+}
+
+pub fn overlay_scrim() -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(rgba(0x0d, 0x0c, 0x0b, 0.48))),
+        ..Default::default()
+    }
+}
+
+pub fn drop_zone_card(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
+    let t = tokens(mode);
+    move |_| container::Style {
+        background: Some(Background::Color(t.bg_elevated)),
+        text_color: Some(t.text_primary),
+        border: Border {
+            color: t.claude_accent,
+            width: 2.0,
+            radius: Radius::new(16.0),
+        },
+        shadow: Shadow {
+            color: rgba(0, 0, 0, 0.36),
+            offset: Vector::new(0.0, 10.0),
+            blur_radius: 28.0,
+        },
+        ..Default::default()
+    }
+}
+
+pub fn claude_pill_button(
+    mode: ThemeMode,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let t = tokens(mode);
+    move |_, status| {
+        let bg = if active {
+            t.claude_accent_soft
+        } else {
+            match status {
+                button::Status::Hovered => t.bg_hover,
+                button::Status::Pressed => t.bg_active,
+                _ => Color::TRANSPARENT,
+            }
+        };
+        let fg = if active {
+            t.claude_accent
+        } else {
+            match status {
+                button::Status::Hovered => t.text_primary,
+                _ => t.text_secondary,
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border {
+                color: if active {
+                    Color {
+                        a: 0.30,
+                        ..t.claude_accent
+                    }
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if active { 1.0 } else { 0.0 },
+                radius: Radius::new(7.0),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn transparent_backdrop_button() -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, _| button::Style {
+        background: None,
+        text_color: Color::TRANSPARENT,
+        border: Border::default(),
         ..Default::default()
     }
 }

@@ -81,7 +81,8 @@ impl DesktopState {
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
-        let mut parsed: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let mut parsed: Self =
+            serde_json::from_str(raw.trim_start_matches('\u{feff}')).unwrap_or_default();
         if !parsed.window_width.is_finite() {
             parsed.window_width = default_width();
         }

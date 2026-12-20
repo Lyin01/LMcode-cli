@@ -10,12 +10,19 @@ pub mod settings;
 pub mod sidebar;
 pub mod topbar;
 
-use iced::widget::{button, column, container, markdown, row, rule, space, text, text_input};
-use iced::{Alignment, Border, Color, Element, Length, Padding};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::time::Duration;
+
+use iced::widget::{
+    Stack, button, column, container, markdown, rich_text, row, rule, scrollable, space, text,
+    text_input, tooltip,
+};
+use iced::{Alignment, Border, Color, Element, Length, Padding, Pixels};
 use lmcode_core::config::PermissionMode;
 
 use crate::services::window_state::normalize_project_key;
-use crate::state::{App, Message, RightPanel};
+use crate::state::{App, CMD_PALETTE_INPUT_ID, Message, RightPanel};
 use crate::theme::{self, ThemeMode};
 
 const SIDEBAR_WIDTH: f32 = 258.0;
@@ -29,6 +36,7 @@ pub fn layout_metrics(app: &App) -> (bool, f32, f32) {
     let sidebar_w = if show_sidebar { SIDEBAR_WIDTH } else { 0.0 };
     let drawer_w = if let Some(panel) = app.active_panel {
         let desired: f32 = match panel {
+            RightPanel::Artifacts => 520.0,
             RightPanel::GitReview | RightPanel::Settings | RightPanel::Purge => 500.0,
             _ => 410.0,
         };
@@ -64,33 +72,6 @@ pub fn view(app: &App) -> Element<'_, Message> {
     ]
     .width(Length::Fill)
     .height(Length::Fill);
-
-    if let Some((toast_msg, is_error)) = &app.toast {
-        let (bg, fg, border_c) = if *is_error {
-            (t.error_soft, t.error, t.error)
-        } else {
-            (t.success_soft, t.success, t.success)
-        };
-        let toast_bar = container(
-            row![
-                text(toast_msg.as_str())
-                    .size(12.5)
-                    .color(fg)
-                    .width(Length::Fill),
-                button(icons::icon(icons::CLOSE_X, 13.0, fg))
-                    .padding([3, 5])
-                    .style(theme::ghost_button(mode, false))
-                    .on_press(Message::DismissToast),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(8),
-        )
-        .width(Length::Fill)
-        .padding([7, 14])
-        .style(theme::badge_style(bg, fg, border_c));
-
-        center_col = center_col.push(container(toast_bar).padding([8, 18]));
-    }
 
     if app.goal_bar_open {
         let goal_bar = container(
@@ -183,14 +164,420 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .push(drawer);
     }
 
-    container(main_row)
+    let base: Element<'_, Message> = container(main_row)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::base_bg(mode))
+        .into();
+
+    let mut layers = Stack::new().push(base);
+
+    // Floating top-center toast (zero vertical layout shift!)
+    if let Some((toast_msg, is_error)) = &app.toast {
+        let fg = if *is_error { t.error } else { t.text_primary };
+        let dot_color = if *is_error { t.error } else { t.success };
+        let toast_pill = container(
+            row![
+                text("●").size(9).color(dot_color),
+                text(toast_msg.as_str()).size(12.5).color(fg),
+                button(icons::icon(icons::CLOSE_X, 12.5, t.text_muted))
+                    .padding([2, 4])
+                    .style(theme::ghost_button(mode, false))
+                    .on_press(Message::DismissToast),
+            ]
+            .align_y(Alignment::Center)
+            .spacing(8),
+        )
+        .max_width(560.0)
+        .padding([8, 14])
+        .style(theme::floating_toast_card(mode, *is_error));
+
+        layers = layers.push(
+            container(toast_pill)
+                .width(Length::Fill)
+                .padding(Padding {
+                    top: 56.0,
+                    right: 24.0,
+                    bottom: 0.0,
+                    left: 24.0,
+                })
+                .center_x(Length::Fill),
+        );
+    }
+
+    // Floating topbar `···` more-actions popover menu
+    if app.topbar_menu_open {
+        let backdrop = button(space())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::transparent_backdrop_button())
+            .on_press(Message::CloseTopbarMenu);
+        let right_offset = if app.active_panel.is_some() {
+            drawer_width + 16.0
+        } else {
+            16.0
+        };
+        let menu_layer = container(view_topbar_more_menu(app))
+            .width(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Right)
+            .padding(Padding {
+                top: 48.0,
+                right: right_offset,
+                bottom: 0.0,
+                left: 0.0,
+            });
+        layers = layers.push(backdrop).push(menu_layer);
+    }
+
+    // Drag-and-drop file attachment overlay
+    if app.file_drag_hovered {
+        let drop_card = container(
+            column![
+                icons::icon(icons::UPLOAD, 30.0, t.claude_accent),
+                text("松开以附加文件或图片").size(16).color(t.text_primary),
+                text("支持图片、PDF、Office 文档与源代码文件")
+                    .size(12.5)
+                    .color(t.text_muted),
+            ]
+            .spacing(8)
+            .align_x(Alignment::Center),
+        )
+        .padding([28, 44])
+        .style(theme::drop_zone_card(mode));
+
+        layers = layers.push(
+            container(drop_card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .style(theme::overlay_scrim()),
+        );
+    }
+
+    // `Ctrl+K` Command Palette modal (Claude Desktop quick switcher)
+    if app.cmd_palette_open {
+        layers = layers.push(view_command_palette(app));
+    }
+
+    layers.width(Length::Fill).height(Length::Fill).into()
+}
+
+fn view_topbar_more_menu(app: &App) -> Element<'_, Message> {
+    let mode = app.theme_mode;
+    let t = theme::tokens(mode);
+    let unread = app.unread_inbox_count();
+    let running = app.running_tasks_count();
+    let dir_name = short_dir_name(&app.snapshot.work_dir.display().to_string());
+
+    let menu_item = |icon_bytes: &'static [u8],
+                     label: String,
+                     shortcut: &'static str,
+                     active: bool,
+                     msg: Message|
+     -> Element<'_, Message> {
+        let fg = if active {
+            t.claude_accent
+        } else {
+            t.text_primary
+        };
+        let mut r = row![
+            icons::icon(
+                icon_bytes,
+                14.0,
+                if active {
+                    t.claude_accent
+                } else {
+                    t.text_muted
+                },
+            ),
+            text(label).size(12.5).color(fg),
+            space::horizontal(),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+        if !shortcut.is_empty() {
+            r = r.push(
+                text(shortcut)
+                    .size(11)
+                    .font(theme::mono_font())
+                    .color(t.text_muted),
+            );
+        }
+        button(r)
+            .width(Length::Fill)
+            .padding([6, 10])
+            .style(theme::ghost_button(mode, active))
+            .on_press(msg)
+            .into()
+    };
+
+    let inbox_label = if unread > 0 {
+        format!("收件箱 ({unread})")
+    } else {
+        "收件箱".to_string()
+    };
+    let tasks_label = if running > 0 {
+        format!("后台任务与子代理 ({running})")
+    } else {
+        "后台任务与子代理".to_string()
+    };
+
+    container(
+        column![
+            container(
+                row![
+                    icons::icon(icons::FOLDER, 12.5, t.text_muted),
+                    text(truncate_display_width(&dir_name, 22))
+                        .size(11.5)
+                        .color(t.text_muted),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 10]),
+            menu_item(
+                icons::FOLDER_OPEN,
+                "在资源管理器打开".to_string(),
+                "",
+                false,
+                Message::RevealInExplorer(app.snapshot.work_dir.clone()),
+            ),
+            menu_item(
+                icons::EXTERNAL_LINK,
+                "在 VS Code 中打开".to_string(),
+                "",
+                false,
+                Message::OpenInVscode(app.snapshot.work_dir.clone()),
+            ),
+            rule::horizontal(1).style(theme::subtle_rule(mode)),
+            menu_item(
+                icons::SEARCH,
+                "会话内搜索".to_string(),
+                "Ctrl+F",
+                app.chat_search_open,
+                Message::OpenChatSearch,
+            ),
+            menu_item(
+                icons::SPARKLES,
+                "压缩上下文".to_string(),
+                "/compact",
+                false,
+                Message::CompactSession,
+            ),
+            menu_item(
+                icons::REFRESH_CW,
+                "撤销上一轮".to_string(),
+                "/undo",
+                false,
+                Message::UndoTurn,
+            ),
+            menu_item(
+                icons::TARGET,
+                "目标模式".to_string(),
+                "/goal",
+                app.goal_bar_open || app.snapshot.goal.is_some(),
+                Message::ToggleGoalBar,
+            ),
+            menu_item(
+                icons::DOWNLOAD,
+                "导出会话 ZIP".to_string(),
+                "/export",
+                false,
+                Message::ExportSessionDialog,
+            ),
+            rule::horizontal(1).style(theme::subtle_rule(mode)),
+            menu_item(
+                icons::LIST_TODO,
+                tasks_label,
+                "",
+                app.active_panel == Some(RightPanel::Tasks),
+                Message::TogglePanel(RightPanel::Tasks),
+            ),
+            menu_item(
+                icons::CLOCK,
+                "定时自动化 (Cron)".to_string(),
+                "",
+                app.active_panel == Some(RightPanel::Automations),
+                Message::TogglePanel(RightPanel::Automations),
+            ),
+            menu_item(
+                icons::INBOX,
+                inbox_label,
+                "",
+                app.active_panel == Some(RightPanel::Inbox),
+                Message::TogglePanel(RightPanel::Inbox),
+            ),
+            menu_item(
+                icons::NEW_WINDOW,
+                "新建独立窗口".to_string(),
+                "Ctrl+Shift+N",
+                false,
+                Message::OpenNewWindow,
+            ),
+            menu_item(
+                icons::KEYBOARD,
+                "快捷键速查".to_string(),
+                "Ctrl+/",
+                app.active_panel == Some(RightPanel::Shortcuts),
+                Message::TogglePanel(RightPanel::Shortcuts),
+            ),
+        ]
+        .spacing(2),
+    )
+    .width(Length::Fixed(242.0))
+    .padding(6)
+    .style(theme::popover_menu_card(mode))
+    .into()
+}
+
+fn view_command_palette(app: &App) -> Element<'_, Message> {
+    let mode = app.theme_mode;
+    let t = theme::tokens(mode);
+    let items = app.filtered_palette_items();
+
+    let search_bar = row![
+        icons::icon(icons::SEARCH, 15.0, t.text_muted),
+        text_input("搜索会话、切换模型或执行命令...", &app.cmd_palette_query)
+            .id(iced::widget::Id::new(CMD_PALETTE_INPUT_ID))
+            .on_input(Message::CommandPaletteQueryChanged)
+            .on_submit(Message::CommandPaletteConfirm)
+            .size(14)
+            .padding([6, 4])
+            .width(Length::Fill)
+            .style(theme::borderless_input_style(mode)),
+        status_pill("Esc".to_string(), t.bg_code, t.text_muted, t.border),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let mut list = column![].spacing(2).width(Length::Fill);
+    if items.is_empty() {
+        list = list.push(
+            container(
+                text("没有匹配的命令、模型或会话")
+                    .size(12.5)
+                    .color(t.text_muted),
+            )
+            .padding([16, 12])
+            .center_x(Length::Fill),
+        );
+    } else {
+        for (idx, item) in items.into_iter().enumerate() {
+            let selected = idx == app.cmd_palette_selected;
+            list = list.push(
+                button(
+                    row![
+                        column![
+                            text(truncate_display_width(&item.label, 44))
+                                .size(13)
+                                .color(t.text_primary),
+                            text(truncate_display_width(&item.subtitle, 48))
+                                .size(11.5)
+                                .color(t.text_muted),
+                        ]
+                        .spacing(1)
+                        .width(Length::Fill),
+                        text(item.badge)
+                            .size(11)
+                            .font(theme::mono_font())
+                            .color(if selected {
+                                t.claude_accent
+                            } else {
+                                t.text_muted
+                            }),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                )
+                .width(Length::Fill)
+                .padding([7, 10])
+                .style(theme::ghost_button(mode, selected))
+                .on_press(Message::CommandPaletteExecute(item.action)),
+            );
+        }
+    }
+
+    let modal = container(
+        column![
+            container(search_bar).padding([8, 14]),
+            rule::horizontal(1).style(theme::subtle_rule(mode)),
+            container(
+                scrollable(container(list).padding(6))
+                    .height(Length::Shrink)
+                    .style(theme::subtle_scrollable(mode)),
+            )
+            .width(Length::Fill)
+            .max_height(340.0),
+            rule::horizontal(1).style(theme::subtle_rule(mode)),
+            container(
+                row![
+                    text("↑↓ 选择 · Enter 执行 · Esc 关闭")
+                        .size(11)
+                        .color(t.text_muted),
+                    space::horizontal(),
+                    text("Ctrl+K")
+                        .size(11)
+                        .font(theme::mono_font())
+                        .color(t.text_muted),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([7, 14]),
+        ]
+        .max_width(560.0),
+    )
+    .width(Length::Fixed(560.0))
+    .style(theme::modal_card(mode));
+
+    let scrim_backdrop = button(space())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::transparent_backdrop_button())
+        .on_press(Message::CloseCommandPalette);
+
+    Stack::new()
+        .push(
+            container(scrim_backdrop)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::overlay_scrim()),
+        )
+        .push(
+            container(modal)
+                .width(Length::Fill)
+                .padding(Padding {
+                    top: 84.0,
+                    right: 24.0,
+                    bottom: 24.0,
+                    left: 24.0,
+                })
+                .center_x(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into()
 }
 
 // ── Shared styling & formatting helpers ─────────────────────────────────────
+
+pub fn icon_tooltip<'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: &'a str,
+    mode: ThemeMode,
+) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(text(label).size(11.5))
+            .padding([4, 8])
+            .style(theme::tooltip_card(mode)),
+        tooltip::Position::Bottom,
+    )
+    .delay(Duration::from_millis(450))
+    .into()
+}
 
 pub fn markdown_settings(mode: ThemeMode) -> markdown::Settings {
     let t = theme::tokens(mode);
@@ -210,7 +597,138 @@ pub fn markdown_settings(mode: ThemeMode) -> markdown::Settings {
         code_block_font: theme::mono_font(),
         link_color: t.link,
     };
-    markdown::Settings::with_text_size(14.5, style)
+    let mut settings = markdown::Settings::with_text_size(14.5, style);
+    settings.code_size = Pixels(12.5);
+    settings.h1_size = Pixels(21.0);
+    settings.h2_size = Pixels(18.0);
+    settings.h3_size = Pixels(16.0);
+    settings.h4_size = Pixels(14.5);
+    settings.h5_size = Pixels(13.5);
+    settings.h6_size = Pixels(13.0);
+    settings.spacing = Pixels(10.0);
+    settings
+}
+
+/// Custom Claude Desktop Markdown viewer with sleek syntax-highlighted code
+/// cards, language badges, per-block Copy buttons (`"复制"` / `"已复制 ✓"`),
+/// and warm hairline rules.
+pub struct ChatMarkdownViewer<'a> {
+    pub mode: ThemeMode,
+    pub copied_key: Option<&'a str>,
+    pub key_prefix: String,
+}
+
+impl<'a> markdown::Viewer<'a, Message> for ChatMarkdownViewer<'a> {
+    fn on_link_click(url: markdown::Uri) -> Message {
+        Message::OpenUrl(url.to_string())
+    }
+
+    fn code_block(
+        &self,
+        settings: markdown::Settings,
+        language: Option<&'a str>,
+        code: &'a str,
+        lines: &'a [markdown::Text],
+    ) -> Element<'a, Message> {
+        let mut hasher = DefaultHasher::new();
+        code.hash(&mut hasher);
+        let copy_key = format!("{}-cb-{:x}", self.key_prefix, hasher.finish());
+        let is_copied = self.copied_key.is_some_and(|k| k == copy_key);
+        let lang_label = language
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("code");
+
+        let copy_fg = if is_copied {
+            Color::from_rgb(
+                0x6f as f32 / 255.0,
+                0xbf as f32 / 255.0,
+                0x8b as f32 / 255.0,
+            )
+        } else {
+            Color::from_rgb(
+                0xb8 as f32 / 255.0,
+                0xb4 as f32 / 255.0,
+                0xaa as f32 / 255.0,
+            )
+        };
+        let copy_icon = if is_copied { icons::CHECK } else { icons::COPY };
+        let copy_text = if is_copied { "已复制" } else { "复制" };
+
+        let header = container(
+            row![
+                text(lang_label)
+                    .size(11.5)
+                    .font(theme::mono_font())
+                    .color(Color::from_rgb(
+                        0xb8 as f32 / 255.0,
+                        0xb4 as f32 / 255.0,
+                        0xaa as f32 / 255.0,
+                    )),
+                space::horizontal(),
+                button(
+                    row![
+                        icons::icon(copy_icon, 11.5, copy_fg),
+                        text(copy_text).size(11).color(copy_fg),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([2, 7])
+                .style(theme::ghost_button(ThemeMode::Dark, false))
+                .on_press(Message::CopyWithKey(copy_key, code.to_string())),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([5, 12])
+        .style(theme::code_block_header(self.mode));
+
+        let code_lines = column(lines.iter().map(|line| {
+            rich_text(line.spans(settings.style))
+                .on_link_click(Self::on_link_click)
+                .font(settings.style.code_block_font)
+                .size(settings.code_size)
+                .into()
+        }))
+        .spacing(2);
+
+        let body = scrollable(container(code_lines).padding([10, 14]))
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(5).scroller_width(5),
+            ))
+            .style(theme::subtle_scrollable(ThemeMode::Dark));
+
+        container(column![header, body].width(Length::Fill))
+            .width(Length::Fill)
+            .style(theme::code_block_card(self.mode))
+            .into()
+    }
+
+    fn rule(&self, _settings: markdown::Settings) -> Element<'a, Message> {
+        container(rule::horizontal(1).style(theme::subtle_rule(self.mode)))
+            .padding([6, 0])
+            .width(Length::Fill)
+            .into()
+    }
+}
+
+pub fn render_markdown<'a>(
+    app: &'a App,
+    content: &'a markdown::Content,
+    key_prefix: String,
+) -> Element<'a, Message> {
+    let copied_key = app
+        .copied_feedback
+        .as_ref()
+        .filter(|(_, at)| at.elapsed() < Duration::from_secs(2))
+        .map(|(k, _)| k.as_str());
+    let viewer = ChatMarkdownViewer {
+        mode: app.theme_mode,
+        copied_key,
+        key_prefix,
+    };
+    markdown::view_with(content.items(), markdown_settings(app.theme_mode), &viewer)
 }
 
 pub fn tab_chip<'a>(
@@ -229,9 +747,13 @@ pub fn tab_chip<'a>(
 }
 
 pub fn status_pill<'a>(label: String, bg: Color, fg: Color, border: Color) -> Element<'a, Message> {
+    let soft_border = Color {
+        a: border.a.min(0.24),
+        ..border
+    };
     container(text(label).size(11).color(fg))
         .padding([2, 7])
-        .style(theme::badge_style(bg, fg, border))
+        .style(theme::badge_style(bg, fg, soft_border))
         .into()
 }
 
@@ -335,7 +857,11 @@ impl PartialEq for ProjectChoice {
 
 impl ProjectChoice {
     pub fn from_path(path: String) -> Self {
-        let label = truncate_display_width(&short_dir_name(&path), 18);
+        let label = if path.trim().is_empty() {
+            "选择项目".to_string()
+        } else {
+            truncate_display_width(&short_dir_name(&path), 18)
+        };
         Self { path, label }
     }
 }

@@ -23,8 +23,8 @@ use crate::runtime::{
     infer_model_supports_thinking, normalize_thinking_level, spawn_runtime,
 };
 use crate::services::attachments::{
-    AttachmentKind, MAX_IMAGE_ATTACHMENTS, compose_prompt_with_attachments,
-    load_attachment_from_path, read_clipboard_image,
+    AttachmentKind, ClipboardPayload, MAX_IMAGE_ATTACHMENTS, compose_prompt_with_attachments,
+    load_attachment_from_path, read_clipboard_image, read_clipboard_smart,
 };
 use crate::services::git;
 use crate::services::legacy_sessions::{list_legacy_sessions, merge_all_sessions};
@@ -39,9 +39,10 @@ use crate::services::updater::{self, UpdateStatus};
 use crate::services::usage;
 use crate::services::window_state::{DesktopState, normalize_project_key};
 use crate::state::{
-    App, BackgroundSessionBuffer, ChatEntry, ExtensionsTab, GitTab, Message, PendingApproval,
-    PendingQuestionState, PurgeTab, RightPanel, SessionActivity, SettingsTab, ShortcutAction,
-    SidebarTab, TasksTab,
+    App, BackgroundSessionBuffer, CHAT_SEARCH_INPUT_ID, CMD_PALETTE_INPUT_ID, ChatEntry,
+    ExtensionsTab, GitTab, INLINE_TITLE_INPUT_ID, Message, PaletteAction, PendingApproval,
+    PendingQuestionState, PurgeTab, RightPanel, SLASH_COMMANDS, SessionActivity, SettingsTab,
+    ShortcutAction, SidebarTab, TasksTab,
 };
 
 pub fn boot_with_args(
@@ -117,19 +118,33 @@ pub fn boot_with_args(
         .default_permission_mode
         .unwrap_or(PermissionMode::Manual);
 
-    // Collapse every project group except the most recent active one so
+    // Collapse every project group except the active workspace so
     // browsing 500+ sessions stays snappy and clean.
     let mut collapsed_projects = HashSet::new();
-    let primary_group = initial_sessions
-        .first()
-        .map(|s| normalize_project_key(&s.work_dir))
-        .unwrap_or_default();
+    let initial_work_key = normalize_project_key(&initial_work_dir.to_string_lossy());
+    let has_initial_work_group = initial_sessions
+        .iter()
+        .any(|s| normalize_project_key(&s.work_dir) == initial_work_key);
+    let primary_group = if has_initial_work_group {
+        initial_work_key
+    } else {
+        initial_sessions
+            .first()
+            .map(|s| normalize_project_key(&s.work_dir))
+            .unwrap_or_default()
+    };
     for s in &initial_sessions {
         let key = normalize_project_key(&s.work_dir);
         if key != primary_group {
             collapsed_projects.insert(key);
         }
     }
+
+    let initial_max_ctx = raw_config
+        .models
+        .get(&initial_model)
+        .and_then(|m| m.max_context_size)
+        .unwrap_or(128_000);
 
     let loop_max_steps_input = raw_config
         .loop_control
@@ -155,7 +170,10 @@ pub fn boot_with_args(
         sidebar_search: String::new(),
         collapsed_projects,
         active_panel: None,
+        topbar_menu_open: false,
         toast: None,
+        toast_expires_at: None,
+        copied_feedback: None,
         runtime,
         runtime_rx: rx,
         os_handles,
@@ -168,6 +186,7 @@ pub fn boot_with_args(
             permission: initial_permission,
             plan_mode: false,
             goal: None,
+            max_context_tokens: initial_max_ctx,
             context_tokens: 0,
             total_tokens: 0,
             llm_steps: 0,
@@ -181,14 +200,30 @@ pub fn boot_with_args(
         last_chat_scroll_y: 0.0,
         pending_attachments: Vec::new(),
         turn_running: false,
+        switching_session: false,
+        step_start_len: None,
         retry_banner: None,
         pending_approval: None,
         pending_question: None,
         bg_sessions: HashMap::new(),
         slash_palette_open: false,
+        slash_selected_idx: 0,
+        prompt_history: Vec::new(),
+        prompt_history_idx: None,
+        prompt_draft_backup: String::new(),
+        file_drag_hovered: false,
+        expanded_tool_groups: HashSet::new(),
+        editing_user_msg: None,
         goal_bar_open: false,
         goal_draft: String::new(),
         renaming_session: None,
+        inline_title_editing: None,
+        pending_delete_session: None,
+        cmd_palette_open: false,
+        cmd_palette_query: String::new(),
+        cmd_palette_selected: 0,
+        chat_search_open: false,
+        chat_search_query: String::new(),
         git_tab: GitTab::Changes,
         git_repo: git::GitRepoSnapshot::default(),
         selected_git_file: None,
@@ -220,7 +255,10 @@ pub fn boot_with_args(
         subagents: Vec::new(),
         inbox: Vec::new(),
         artifacts: Vec::new(),
+        chat_artifacts: Vec::new(),
         selected_artifact_id: None,
+        selected_chat_artifact_id: None,
+        artifact_show_source: false,
         artifact_raw: String::new(),
         artifact_markdown: markdown::Content::new(),
         purge_tab: PurgeTab::Override,
@@ -253,13 +291,18 @@ pub fn boot_with_args(
         update_status: UpdateStatus::Idle,
     };
 
-    // Kick off silent background update check & initial git status.
+    // Kick off silent background update check, initial git status, & autofocus composer.
+    let git_wd = initial_work_dir.clone();
     let init_tasks = Task::batch([
         Task::perform(
-            async move { git::inspect_repo(&initial_work_dir).await },
-            Message::GitLoaded,
+            async move {
+                let snap = git::inspect_repo(&git_wd).await;
+                (git_wd, snap)
+            },
+            |(wd, snap)| Message::GitLoaded(wd, snap),
         ),
         Task::perform(updater::check_for_updates(), Message::UpdateChecked),
+        App::focus_composer(),
     ]);
 
     (app, init_tasks)
@@ -273,6 +316,12 @@ pub fn subscription(app: &App) -> Subscription<Message> {
         iced::time::every(Duration::from_millis(poll_ms)).map(|_| Message::SystemTick);
     let resize_sub = iced::window::resize_events().map(|(_, size)| Message::WindowResized(size));
     let close_sub = iced::window::close_requests().map(Message::WindowCloseRequested);
+    let dnd_sub = iced::window::events().filter_map(|(_, event)| match event {
+        iced::window::Event::FileHovered(_) => Some(Message::WindowFileHovered),
+        iced::window::Event::FileDropped(path) => Some(Message::WindowFileDropped(path)),
+        iced::window::Event::FilesHoveredLeft => Some(Message::WindowFilesLeft),
+        _ => None,
+    });
     let keys_sub = iced::keyboard::listen().filter_map(|event| match event {
         iced::keyboard::Event::KeyPressed {
             key,
@@ -284,6 +333,12 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                 match key.as_ref() {
                     iced::keyboard::Key::Character("b") => {
                         Some(Message::KeyboardShortcut(ShortcutAction::ToggleSidebar))
+                    }
+                    iced::keyboard::Key::Character("k") => {
+                        Some(Message::KeyboardShortcut(ShortcutAction::CommandPalette))
+                    }
+                    iced::keyboard::Key::Character("f") => {
+                        Some(Message::KeyboardShortcut(ShortcutAction::FindInChat))
                     }
                     iced::keyboard::Key::Character("n") if modifiers.shift() => {
                         Some(Message::KeyboardShortcut(ShortcutAction::NewWindow))
@@ -320,7 +375,25 @@ pub fn subscription(app: &App) -> Subscription<Message> {
         _ => None,
     });
 
-    Subscription::batch([runtime_sub, resize_sub, close_sub, keys_sub])
+    let mut subs = vec![runtime_sub, resize_sub, close_sub, dnd_sub, keys_sub];
+    if app.cmd_palette_open {
+        subs.push(iced::keyboard::listen().filter_map(|event| match event {
+            iced::keyboard::Event::KeyPressed {
+                key, repeat: false, ..
+            } => match key.as_ref() {
+                iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowDown) => {
+                    Some(Message::CommandPaletteMove(1))
+                }
+                iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowUp) => {
+                    Some(Message::CommandPaletteMove(-1))
+                }
+                _ => None,
+            },
+            _ => None,
+        }));
+    }
+
+    Subscription::batch(subs)
 }
 
 pub fn shutdown_app(app: &mut App, window_id: Option<iced::window::Id>) -> Task<Message> {
@@ -361,6 +434,7 @@ fn stash_active_session_to_bg(app: &mut App) {
         || app.turn_running
         || app.pending_approval.is_some()
         || app.pending_question.is_some()
+        || !app.pending_attachments.is_empty()
         || !draft.trim().is_empty();
     if !keep {
         app.bg_sessions.remove(&sid);
@@ -371,9 +445,11 @@ fn stash_active_session_to_bg(app: &mut App) {
         snapshot: app.snapshot.clone(),
         messages: std::mem::take(&mut app.messages),
         turn_running: app.turn_running,
+        step_start_len: app.step_start_len.take(),
         retry_banner: app.retry_banner.take(),
         pending_approval: app.pending_approval.take(),
         pending_question: app.pending_question.take(),
+        pending_attachments: std::mem::take(&mut app.pending_attachments),
         composer_draft: draft,
         activity,
     };
@@ -412,6 +488,7 @@ fn ensure_bg_session<'a>(app: &'a mut App, session_id: &str) -> &'a mut Backgrou
                 permission: PermissionMode::Manual,
                 plan_mode: false,
                 goal: None,
+                max_context_tokens: 128_000,
                 context_tokens: 0,
                 total_tokens: 0,
                 llm_steps: 0,
@@ -419,12 +496,44 @@ fn ensure_bg_session<'a>(app: &'a mut App, session_id: &str) -> &'a mut Backgrou
             },
             messages: Vec::new(),
             turn_running: false,
+            step_start_len: None,
             retry_banner: None,
             pending_approval: None,
             pending_question: None,
+            pending_attachments: Vec::new(),
             composer_draft: String::new(),
             activity: None,
         })
+}
+
+/// Coalesce consecutive streaming `TextDelta` or `ThinkDelta` events per `session_id`
+/// so `markdown::Content::push_str` executes once per frame batch instead of per token.
+fn coalesce_runtime_events(events: Vec<RuntimeEvent>) -> Vec<RuntimeEvent> {
+    let mut out: Vec<RuntimeEvent> = Vec::with_capacity(events.len());
+    for ev in events {
+        match (out.last_mut(), ev) {
+            (
+                Some(RuntimeEvent::TextDelta {
+                    session_id: prev_sid,
+                    delta: prev_delta,
+                }),
+                RuntimeEvent::TextDelta { session_id, delta },
+            ) if *prev_sid == session_id => {
+                prev_delta.push_str(&delta);
+            }
+            (
+                Some(RuntimeEvent::ThinkDelta {
+                    session_id: prev_sid,
+                    delta: prev_delta,
+                }),
+                RuntimeEvent::ThinkDelta { session_id, delta },
+            ) if *prev_sid == session_id => {
+                prev_delta.push_str(&delta);
+            }
+            (_, ev) => out.push(ev),
+        }
+    }
+    out
 }
 
 /// Apply one transcript/streaming event onto a session's mutable state (either
@@ -435,6 +544,7 @@ fn ensure_bg_session<'a>(app: &'a mut App, session_id: &str) -> &'a mut Backgrou
 fn apply_transcript_event(
     messages: &mut Vec<ChatEntry>,
     turn_running: &mut bool,
+    step_start_len: &mut Option<usize>,
     retry_banner: &mut Option<String>,
     pending_approval: &mut Option<PendingApproval>,
     pending_question: &mut Option<PendingQuestionState>,
@@ -443,13 +553,16 @@ fn apply_transcript_event(
 ) -> bool {
     match ev {
         RuntimeEvent::UserMessage { text, images, .. } => {
-            let labels = if images.is_empty() {
-                Vec::new()
-            } else {
-                vec![format!("🖼 {} 张图片", images.len())]
-            };
+            let (mut labels, clean) = crate::services::attachments::extract_attachment_blocks(text);
+            if !images.is_empty() {
+                labels.push(format!("{} 张图片", images.len()));
+            }
             messages.push(ChatEntry::User {
-                text: text.clone(),
+                text: if clean.is_empty() && !labels.is_empty() {
+                    "(附带文件/图片)".to_string()
+                } else {
+                    clean
+                },
                 attachment_labels: labels,
                 image_handles: Vec::new(),
             });
@@ -457,6 +570,7 @@ fn apply_transcript_event(
         }
         RuntimeEvent::TurnStarted { .. } => {
             *turn_running = true;
+            *step_start_len = Some(messages.len());
             *retry_banner = None;
             true
         }
@@ -528,8 +642,18 @@ fn apply_transcript_event(
             reason,
             ..
         } => {
-            if *turn_running && matches!(messages.last(), Some(ChatEntry::Assistant { .. })) {
-                messages.pop();
+            if *turn_running {
+                if let Some(start) = *step_start_len {
+                    if start <= messages.len()
+                        && messages[start..]
+                            .iter()
+                            .all(|e| matches!(e, ChatEntry::Assistant { .. }))
+                    {
+                        messages.truncate(start);
+                    }
+                } else if matches!(messages.last(), Some(ChatEntry::Assistant { .. })) {
+                    messages.pop();
+                }
             }
             *retry_banner = Some(format!(
                 "流式连接重试中（第 {attempt}/{max_attempts} 次，等待 {delay_ms}ms）：{reason}"
@@ -581,6 +705,7 @@ fn apply_transcript_event(
                     expanded: false,
                 });
             }
+            *step_start_len = Some(messages.len());
             true
         }
         RuntimeEvent::TurnFinished {
@@ -593,6 +718,7 @@ fn apply_transcript_event(
                 entry.finalize_thinking();
             }
             *turn_running = false;
+            *step_start_len = None;
             *pending_approval = None;
             *pending_question = None;
             *retry_banner = None;
@@ -636,7 +762,13 @@ fn apply_transcript_event(
     }
 }
 
-fn push_inbox_item(app: &mut App, title: String, body: String) {
+fn push_inbox_item(
+    app: &mut App,
+    title: String,
+    body: String,
+    session_id: Option<String>,
+    work_dir: Option<PathBuf>,
+) {
     app.inbox.insert(
         0,
         InboxItem {
@@ -645,16 +777,28 @@ fn push_inbox_item(app: &mut App, title: String, body: String) {
             body,
             created_at: chrono::Local::now().format("%H:%M:%S").to_string(),
             read: false,
+            session_id,
+            work_dir,
         },
     );
 }
 
-fn reset_session_ui_state(app: &mut App, dir_changed: bool) -> Task<Message> {
-    app.pending_attachments.clear();
+fn reset_session_ui_state(
+    app: &mut App,
+    dir_changed: bool,
+    preserve_attachments: bool,
+) -> Task<Message> {
+    if !preserve_attachments {
+        app.pending_attachments.clear();
+    }
     app.goal_bar_open = false;
     app.goal_draft.clear();
     app.slash_palette_open = false;
+    app.slash_selected_idx = 0;
     app.renaming_session = None;
+    app.inline_title_editing = None;
+    app.editing_user_msg = None;
+    app.expanded_tool_groups.clear();
     if dir_changed {
         app.selected_git_file = None;
         app.git_diff = None;
@@ -669,8 +813,11 @@ fn reset_session_ui_state(app: &mut App, dir_changed: bool) -> Task<Message> {
         app.terminal_output.clear();
         let wd = app.snapshot.work_dir.clone();
         return Task::perform(
-            async move { git::inspect_repo(&wd).await },
-            Message::GitLoaded,
+            async move {
+                let snap = git::inspect_repo(&wd).await;
+                (wd, snap)
+            },
+            |(wd, snap)| Message::GitLoaded(wd, snap),
         );
     }
     Task::none()
@@ -679,6 +826,31 @@ fn reset_session_ui_state(app: &mut App, dir_changed: bool) -> Task<Message> {
 pub fn update(app: &mut App, msg: Message) -> Task<Message> {
     match msg {
         Message::SystemTick => {
+            let now = Instant::now();
+            if app.toast.as_ref().is_some_and(|(_, is_err)| !is_err)
+                && app.toast_expires_at.is_none()
+            {
+                app.toast_expires_at = Some(now + Duration::from_secs(3));
+            }
+            if app.toast_expires_at.is_some_and(|exp| now >= exp) {
+                app.toast = None;
+                app.toast_expires_at = None;
+            }
+            if app
+                .copied_feedback
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(2))
+            {
+                app.copied_feedback = None;
+            }
+            if app
+                .pending_delete_session
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(4))
+            {
+                app.pending_delete_session = None;
+            }
+
             let mut tasks = Vec::new();
             // Drain runtime events directly (zero lock contention).
             let mut runtime_batch = Vec::new();
@@ -709,6 +881,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         }
 
         Message::RuntimeBatch(events) => {
+            let events = coalesce_runtime_events(events);
             let mut should_scroll = false;
             let mut follow_tasks = Vec::new();
             for ev in events {
@@ -723,6 +896,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                         already_live,
                         turn_running,
                     } => {
+                        app.switching_session = false;
                         let prev_sid = app.snapshot.session_id.clone();
                         let switching = !prev_sid.is_empty() && prev_sid != snapshot.session_id;
                         if switching {
@@ -745,8 +919,8 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                             app.mcp_servers = mcp_servers;
                         }
 
-                        if already_live && let Some(bg) = restored_bg {
-                            // Seamlessly restore the live streaming buffer & composer draft!
+                        let preserve_attachments = if already_live && let Some(bg) = restored_bg {
+                            // Seamlessly restore the live streaming buffer, attachments & composer draft!
                             if app.snapshot.total_tokens == 0 && bg.snapshot.total_tokens > 0 {
                                 app.snapshot.total_tokens = bg.snapshot.total_tokens;
                                 app.snapshot.context_tokens = bg.snapshot.context_tokens;
@@ -760,28 +934,78 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                             }
                             app.messages = bg.messages;
                             app.turn_running = bg.turn_running || turn_running;
+                            app.step_start_len = bg.step_start_len;
                             app.retry_banner = bg.retry_banner;
                             app.pending_approval = bg.pending_approval;
                             app.pending_question = bg.pending_question;
+                            app.pending_attachments = bg.pending_attachments;
                             app.composer = text_editor::Content::with_text(&bg.composer_draft);
+                            true
                         } else {
                             app.messages =
                                 history.into_iter().map(ChatEntry::from_history).collect();
                             app.turn_running = turn_running;
+                            app.step_start_len = None;
                             app.pending_approval = None;
                             app.pending_question = None;
                             app.retry_banner = None;
-                            app.composer = restored_bg
-                                .map(|bg| text_editor::Content::with_text(&bg.composer_draft))
-                                .unwrap_or_default();
-                        }
+                            if switching {
+                                if let Some(bg) = restored_bg {
+                                    app.composer =
+                                        text_editor::Content::with_text(&bg.composer_draft);
+                                    app.pending_attachments = bg.pending_attachments;
+                                    true
+                                } else {
+                                    app.composer = text_editor::Content::new();
+                                    false
+                                }
+                            } else {
+                                // Same session refreshed (e.g. Undo/Compact/Regenerate): keep user draft & attachments!
+                                true
+                            }
+                        };
+                        app.refresh_chat_artifacts();
                         app.chat_stick_to_bottom = true;
                         app.last_chat_scroll_y = 0.0;
-                        follow_tasks.push(reset_session_ui_state(app, dir_changed));
+                        follow_tasks.push(reset_session_ui_state(
+                            app,
+                            dir_changed,
+                            preserve_attachments,
+                        ));
+                        if switching {
+                            follow_tasks.push(App::focus_composer());
+                        }
                         should_scroll = true;
                     }
                     RuntimeEvent::SessionsUpdated(sessions) => {
                         app.sessions = sessions;
+                    }
+                    RuntimeEvent::AvailableModelsUpdated(models) => {
+                        app.available_models = models;
+                    }
+                    RuntimeEvent::SessionCompacted {
+                        session_id,
+                        snapshot,
+                        history,
+                    } => {
+                        if let Some(bg) = app.bg_sessions.get_mut(&session_id) {
+                            bg.snapshot = snapshot;
+                            bg.messages =
+                                history.into_iter().map(ChatEntry::from_history).collect();
+                            bg.turn_running = false;
+                            bg.step_start_len = None;
+                        }
+                    }
+                    RuntimeEvent::SessionEvicted(session_id) => {
+                        if session_id != app.snapshot.session_id
+                            && app.bg_sessions.get(&session_id).is_some_and(|bg| {
+                                !bg.turn_running
+                                    && bg.pending_approval.is_none()
+                                    && bg.pending_question.is_none()
+                            })
+                        {
+                            app.bg_sessions.remove(&session_id);
+                        }
                     }
                     RuntimeEvent::SnapshotUpdated {
                         session_id,
@@ -828,26 +1052,32 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                             if matches!(ev, RuntimeEvent::UserMessage { .. }) {
                                 app.chat_stick_to_bottom = true;
                             }
+                            let finished = matches!(ev, RuntimeEvent::TurnFinished { .. });
                             let wants_scroll = apply_transcript_event(
                                 &mut app.messages,
                                 &mut app.turn_running,
+                                &mut app.step_start_len,
                                 &mut app.retry_banner,
                                 &mut app.pending_approval,
                                 &mut app.pending_question,
                                 &mut app.snapshot,
                                 &ev,
                             );
+                            if finished {
+                                app.refresh_chat_artifacts();
+                            }
                             if wants_scroll {
                                 should_scroll = true;
                             }
                         } else {
                             // Route event seamlessly into the background session buffer!
-                            let mut bg_notify: Option<(String, String, String)> = None;
+                            let mut bg_notify: Option<(String, String, String, PathBuf)> = None;
                             {
                                 let bg = ensure_bg_session(app, ev_sid);
                                 let _ = apply_transcript_event(
                                     &mut bg.messages,
                                     &mut bg.turn_running,
+                                    &mut bg.step_start_len,
                                     &mut bg.retry_banner,
                                     &mut bg.pending_approval,
                                     &mut bg.pending_question,
@@ -863,24 +1093,26 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                                         bg_notify = Some((
                                             format!("后台任务需要审批：{}", bg.snapshot.title),
                                             format!(
-                                                "工具 `{tool}` 等待确认，请在左侧切换到该会话处理。"
+                                                "工具 `{tool}` 等待确认，点击跳转至该会话处理。"
                                             ),
                                             format!(
                                                 "后台会话「{}」请求执行 `{tool}`，请点击侧栏处理",
                                                 bg.snapshot.title
                                             ),
+                                            bg.snapshot.work_dir.clone(),
                                         ));
                                     }
                                     RuntimeEvent::QuestionRequest { .. } => {
                                         bg.activity = Some(SessionActivity::WaitingQuestion);
                                         bg_notify = Some((
                                             format!("后台任务等待回复：{}", bg.snapshot.title),
-                                            "Agent 向你提出了确认问题，请在左侧切换到该会话回复。"
+                                            "Agent 向你提出了确认问题，点击跳转至该会话回复。"
                                                 .to_string(),
                                             format!(
                                                 "后台会话「{}」等待你的回答",
                                                 bg.snapshot.title
                                             ),
+                                            bg.snapshot.work_dir.clone(),
                                         ));
                                     }
                                     RuntimeEvent::TurnFinished { interrupted, .. } => {
@@ -896,8 +1128,9 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                                         if !*interrupted {
                                             bg_notify = Some((
                                                 format!("后台任务已完成：{}", bg.snapshot.title),
-                                                "点击左侧该会话查看完整结果。".to_string(),
+                                                "点击跳转至该会话查看完整结果。".to_string(),
                                                 format!("后台会话「{}」已完成", bg.snapshot.title),
+                                                bg.snapshot.work_dir.clone(),
                                             ));
                                         }
                                     }
@@ -907,23 +1140,29 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                                     _ => {}
                                 }
                             }
-                            if let Some((title, body, toast_msg)) = bg_notify {
-                                push_inbox_item(app, title, body);
-                                app.toast = Some((toast_msg, false));
+                            if let Some((title, body, toast_msg, wd)) = bg_notify {
+                                push_inbox_item(
+                                    app,
+                                    title,
+                                    body,
+                                    Some(ev_sid.to_string()),
+                                    Some(wd),
+                                );
+                                app.set_toast(toast_msg, false);
                             }
                         }
                     }
                     RuntimeEvent::ApprovalResolved { session_id, allow } => {
                         if session_id == app.snapshot.session_id {
                             if app.pending_approval.take().is_some() {
-                                app.toast = Some((
+                                app.set_toast(
                                     if allow {
-                                        "已在远程端批准该操作".to_string()
+                                        "已在远程端批准该操作"
                                     } else {
-                                        "已在远程端拒绝该操作".to_string()
+                                        "已在远程端拒绝该操作"
                                     },
                                     false,
-                                ));
+                                );
                             }
                         } else if let Some(bg) = app.bg_sessions.get_mut(&session_id) {
                             bg.pending_approval = None;
@@ -933,12 +1172,13 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                         }
                     }
                     RuntimeEvent::Notice(text) => {
-                        app.toast = Some((text, false));
+                        app.set_toast(text, false);
                     }
                     RuntimeEvent::Error(text) => {
+                        app.switching_session = false;
                         // Operational/config/panel errors stay as a dismissible toast only
                         // and never kick the user off the Welcome screen.
-                        app.toast = Some((text, true));
+                        app.set_toast(text, true);
                     }
                     RuntimeEvent::PanelsRefreshed {
                         tasks,
@@ -962,8 +1202,13 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     RuntimeEvent::MemosLoaded(memos) => {
                         app.memos = memos;
                     }
-                    RuntimeEvent::InboxNotification { title, body } => {
-                        push_inbox_item(app, title, body);
+                    RuntimeEvent::InboxNotification {
+                        title,
+                        body,
+                        session_id,
+                        work_dir,
+                    } => {
+                        push_inbox_item(app, title, body, session_id, work_dir);
                     }
                 }
             }
@@ -1026,6 +1271,26 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         }
 
         Message::WindowCloseRequested(id) => shutdown_app(app, Some(id)),
+        Message::WindowFileHovered => {
+            app.file_drag_hovered = true;
+            Task::none()
+        }
+        Message::WindowFilesLeft => {
+            app.file_drag_hovered = false;
+            Task::none()
+        }
+        Message::WindowFileDropped(path) => {
+            app.file_drag_hovered = false;
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || load_attachment_from_path(&path))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("读取拖入文件失败: {e}")))
+                        .map(|att| vec![att])
+                },
+                Message::AttachmentsLoaded,
+            )
+        }
 
         Message::KeyboardShortcut(action) => match action {
             ShortcutAction::ToggleSidebar => update(app, Message::ToggleSidebar),
@@ -1039,9 +1304,27 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             ShortcutAction::OpenShortcuts => {
                 update(app, Message::TogglePanel(RightPanel::Shortcuts))
             }
+            ShortcutAction::CommandPalette => update(app, Message::OpenCommandPalette),
+            ShortcutAction::FindInChat => update(app, Message::OpenChatSearch),
             ShortcutAction::PasteClipboard => update(app, Message::PasteClipboardImage),
             ShortcutAction::CancelOrClose => {
-                if app.slash_palette_open {
+                if app.cmd_palette_open {
+                    app.cmd_palette_open = false;
+                    App::focus_composer()
+                } else if app.topbar_menu_open {
+                    app.topbar_menu_open = false;
+                    Task::none()
+                } else if app.chat_search_open {
+                    app.chat_search_open = false;
+                    app.chat_search_query.clear();
+                    App::focus_composer()
+                } else if app.inline_title_editing.is_some() {
+                    app.inline_title_editing = None;
+                    Task::none()
+                } else if app.editing_user_msg.is_some() {
+                    app.editing_user_msg = None;
+                    Task::none()
+                } else if app.slash_palette_open {
                     app.slash_palette_open = false;
                     Task::none()
                 } else if app.renaming_session.is_some() {
@@ -1090,6 +1373,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             Task::none()
         }
         Message::TogglePanel(panel) => {
+            app.topbar_menu_open = false;
             if app.active_panel == Some(panel) {
                 app.active_panel = None;
                 return Task::none();
@@ -1102,14 +1386,29 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     let wd2 = wd.clone();
                     Task::batch([
                         Task::perform(
-                            async move { git::inspect_repo(&wd).await },
-                            Message::GitLoaded,
+                            async move {
+                                let snap = git::inspect_repo(&wd).await;
+                                (wd, snap)
+                            },
+                            |(wd, snap)| Message::GitLoaded(wd, snap),
                         ),
                         Task::perform(
                             async move { git::list_worktrees(&wd2).await },
                             Message::WorktreesLoaded,
                         ),
                     ])
+                }
+                RightPanel::Artifacts => {
+                    app.refresh_chat_artifacts();
+                    if app.selected_chat_artifact_id.is_none() && app.selected_artifact_id.is_none()
+                    {
+                        if let Some(latest) = app.chat_artifacts.last().cloned() {
+                            return update(app, Message::OpenChatArtifact(latest.id));
+                        } else if let Some(first) = app.artifacts.first().cloned() {
+                            return update(app, Message::SelectArtifact(first.id));
+                        }
+                    }
+                    Task::none()
                 }
                 RightPanel::Purge => update(
                     app,
@@ -1125,55 +1424,155 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             app.active_panel = None;
             Task::none()
         }
+        Message::ToggleTopbarMenu => {
+            app.topbar_menu_open = !app.topbar_menu_open;
+            Task::none()
+        }
+        Message::CloseTopbarMenu => {
+            app.topbar_menu_open = false;
+            Task::none()
+        }
         Message::DismissToast => {
             app.toast = None;
+            app.toast_expires_at = None;
             Task::none()
         }
         Message::OpenUrl(url) => {
             if let Err(err) = open_external_url(&url) {
-                app.toast = Some((err, true));
+                app.set_toast(err, true);
             }
             Task::none()
         }
         Message::OpenLocalPath(path) => {
             if let Err(err) = open_local_path(&path) {
-                app.toast = Some((err, true));
+                app.set_toast(err, true);
             }
             Task::none()
         }
         Message::RevealInExplorer(path) => {
+            app.topbar_menu_open = false;
             if let Err(err) = reveal_in_file_manager(&path) {
-                app.toast = Some((err, true));
+                app.set_toast(err, true);
             }
             Task::none()
         }
         Message::OpenInVscode(path) => {
+            app.topbar_menu_open = false;
             if let Err(err) = open_in_vscode(&path) {
-                app.toast = Some((err, true));
+                app.set_toast(err, true);
             }
             Task::none()
         }
         Message::CopyText(text) => {
             match copy_to_clipboard(&text) {
-                Ok(()) => app.toast = Some(("已复制到剪贴板".to_string(), false)),
-                Err(err) => app.toast = Some((err, true)),
+                Ok(()) => app.set_toast("已复制到剪贴板", false),
+                Err(err) => app.set_toast(err, true),
+            }
+            Task::none()
+        }
+        Message::CopyWithKey(key, text) => {
+            match copy_to_clipboard(&text) {
+                Ok(()) => {
+                    app.copied_feedback = Some((key, Instant::now()));
+                }
+                Err(err) => app.set_toast(err, true),
             }
             Task::none()
         }
 
+        // ── Command Palette (Ctrl+K) & In-Chat Search (Ctrl+F) ──
+        Message::OpenCommandPalette => {
+            app.topbar_menu_open = false;
+            if app.cmd_palette_open {
+                app.cmd_palette_open = false;
+                return App::focus_composer();
+            }
+            app.cmd_palette_open = true;
+            app.cmd_palette_query.clear();
+            app.cmd_palette_selected = 0;
+            iced::widget::operation::focus(iced::widget::Id::new(CMD_PALETTE_INPUT_ID))
+        }
+        Message::CommandPaletteQueryChanged(val) => {
+            app.cmd_palette_query = val;
+            app.cmd_palette_selected = 0;
+            Task::none()
+        }
+        Message::CommandPaletteMove(delta) => {
+            let count = app.filtered_palette_items().len();
+            if count > 0 {
+                let next = (app.cmd_palette_selected as isize + delta).rem_euclid(count as isize);
+                app.cmd_palette_selected = next as usize;
+            }
+            Task::none()
+        }
+        Message::CommandPaletteConfirm => {
+            let items = app.filtered_palette_items();
+            let chosen = items
+                .get(app.cmd_palette_selected)
+                .or_else(|| items.first())
+                .cloned();
+            if let Some(item) = chosen {
+                update(app, Message::CommandPaletteExecute(item.action))
+            } else {
+                app.cmd_palette_open = false;
+                Task::none()
+            }
+        }
+        Message::CommandPaletteExecute(action) => {
+            app.cmd_palette_open = false;
+            app.cmd_palette_query.clear();
+            match action {
+                PaletteAction::NewSession => update(app, Message::NewSession),
+                PaletteAction::NewWindow => update(app, Message::OpenNewWindow),
+                PaletteAction::ToggleTheme => update(app, Message::ToggleTheme),
+                PaletteAction::ToggleSidebar => update(app, Message::ToggleSidebar),
+                PaletteAction::TogglePlanMode => update(app, Message::TogglePlanMode),
+                PaletteAction::CompactSession => update(app, Message::CompactSession),
+                PaletteAction::OpenPanel(p) => update(app, Message::TogglePanel(p)),
+                PaletteAction::SwitchModel(alias) => update(app, Message::SwitchModel(alias)),
+                PaletteAction::ResumeSession(wd, id) => update(app, Message::ResumeSession(wd, id)),
+            }
+        }
+        Message::CloseCommandPalette => {
+            app.cmd_palette_open = false;
+            App::focus_composer()
+        }
+        Message::OpenChatSearch => {
+            app.topbar_menu_open = false;
+            if app.chat_search_open {
+                app.chat_search_open = false;
+                app.chat_search_query.clear();
+                return App::focus_composer();
+            }
+            app.chat_search_open = true;
+            iced::widget::operation::focus(iced::widget::Id::new(CHAT_SEARCH_INPUT_ID))
+        }
+        Message::ChatSearchChanged(val) => {
+            app.chat_search_query = val;
+            Task::none()
+        }
+        Message::CloseChatSearch => {
+            app.chat_search_open = false;
+            app.chat_search_query.clear();
+            App::focus_composer()
+        }
+
         // ── Session lifecycle ───────────────────────────────────
         Message::NewSession => {
+            app.topbar_menu_open = false;
+            app.switching_session = true;
             let wd = app.snapshot.work_dir.clone();
             let _ = app
                 .runtime
                 .cmd_tx
                 .send(RuntimeCommand::NewSession { work_dir: wd });
-            Task::none()
+            App::focus_composer()
         }
         Message::OpenNewWindow => {
+            app.topbar_menu_open = false;
             match spawn_new_window(Some(&app.snapshot.work_dir)) {
-                Ok(()) => app.toast = Some(("已打开新独立窗口".to_string(), false)),
-                Err(err) => app.toast = Some((err, true)),
+                Ok(()) => app.set_toast("已打开新独立窗口", false),
+                Err(err) => app.set_toast(err, true),
             }
             Task::none()
         }
@@ -1200,38 +1599,51 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         Message::ProjectDirectoryPicked(Some(dir)) => {
             app.persisted.record_project(&dir.display().to_string());
             app.persisted.save();
-            let _ = app.runtime.cmd_tx.send(RuntimeCommand::NewSession {
-                work_dir: dir.clone(),
-            });
-            Task::perform(
-                async move { git::inspect_repo(&dir).await },
-                Message::GitLoaded,
-            )
+            app.switching_session = true;
+            let _ = app
+                .runtime
+                .cmd_tx
+                .send(RuntimeCommand::NewSession { work_dir: dir });
+            Task::none()
         }
         Message::ProjectDirectoryPicked(None) => Task::none(),
         Message::SelectProjectWorkDir(dir_str) => {
             let dir = PathBuf::from(&dir_str);
             app.persisted.record_project(&dir_str);
             app.persisted.save();
-            let _ = app.runtime.cmd_tx.send(RuntimeCommand::NewSession {
-                work_dir: dir.clone(),
-            });
-            Task::perform(
-                async move { git::inspect_repo(&dir).await },
-                Message::GitLoaded,
-            )
+            app.switching_session = true;
+            let _ = app
+                .runtime
+                .cmd_tx
+                .send(RuntimeCommand::NewSession { work_dir: dir });
+            Task::none()
         }
         Message::ResumeSession(work_dir, session_id) => {
+            if session_id == app.snapshot.session_id && !app.switching_session {
+                return Task::none();
+            }
+            app.switching_session = true;
             let _ = app.runtime.cmd_tx.send(RuntimeCommand::ResumeSession {
-                work_dir: work_dir.clone(),
+                work_dir,
                 session_id,
             });
-            Task::perform(
-                async move { git::inspect_repo(&work_dir).await },
-                Message::GitLoaded,
-            )
+            Task::none()
+        }
+        Message::ArmDeleteSession(work_dir, session_id) => {
+            let armed = app
+                .pending_delete_session
+                .as_ref()
+                .is_some_and(|(id, at)| id == &session_id && at.elapsed() < Duration::from_secs(4));
+            if armed {
+                app.pending_delete_session = None;
+                update(app, Message::DeleteSession(work_dir, session_id))
+            } else {
+                app.pending_delete_session = Some((session_id, Instant::now()));
+                Task::none()
+            }
         }
         Message::DeleteSession(work_dir, session_id) => {
+            app.pending_delete_session = None;
             app.bg_sessions.remove(&session_id);
             let _ = app.runtime.cmd_tx.send(RuntimeCommand::DeleteSession {
                 work_dir,
@@ -1268,7 +1680,39 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             app.renaming_session = None;
             Task::none()
         }
+        Message::StartInlineTitleEdit => {
+            if app.turn_running || app.snapshot.session_id.is_empty() {
+                return Task::none();
+            }
+            app.topbar_menu_open = false;
+            app.inline_title_editing = Some(app.snapshot.title.clone());
+            iced::widget::operation::focus(iced::widget::Id::new(INLINE_TITLE_INPUT_ID))
+        }
+        Message::InlineTitleChanged(val) => {
+            if let Some(draft) = &mut app.inline_title_editing {
+                *draft = val;
+            }
+            Task::none()
+        }
+        Message::ConfirmInlineTitle => {
+            if let Some(title) = app.inline_title_editing.take() {
+                let trimmed = title.trim().to_string();
+                if !trimmed.is_empty() && trimmed != app.snapshot.title {
+                    let _ = app.runtime.cmd_tx.send(RuntimeCommand::RenameSession {
+                        work_dir: app.snapshot.work_dir.clone(),
+                        session_id: app.snapshot.session_id.clone(),
+                        title: trimmed,
+                    });
+                }
+            }
+            Task::none()
+        }
+        Message::CancelInlineTitle => {
+            app.inline_title_editing = None;
+            Task::none()
+        }
         Message::ExportSessionDialog => {
+            app.topbar_menu_open = false;
             let default_name = format!("{}.zip", app.snapshot.session_id);
             Task::perform(
                 async move {
@@ -1295,17 +1739,12 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         Message::ChatScrolled(vp) => {
             let y = vp.absolute_offset().y;
             let overflow = vp.content_bounds().height - vp.bounds().height;
-            if overflow <= 4.0 {
-                app.chat_stick_to_bottom = true;
-            } else if y + 2.0 < app.last_chat_scroll_y {
-                // Immediately yield auto-scroll when the user rolls the wheel upward.
-                app.chat_stick_to_bottom = false;
-            } else {
-                let dist_from_bottom = overflow - y;
-                if dist_from_bottom <= 20.0 {
-                    app.chat_stick_to_bottom = true;
-                }
-            }
+            app.chat_stick_to_bottom = compute_stick_to_bottom(
+                app.chat_stick_to_bottom,
+                y,
+                app.last_chat_scroll_y,
+                overflow,
+            );
             app.last_chat_scroll_y = y;
             Task::none()
         }
@@ -1314,12 +1753,130 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             App::scroll_chat_to_bottom()
         }
         Message::ComposerAction(action) => {
+            let is_edit = matches!(action, text_editor::Action::Edit(_));
             app.composer.perform(action);
-            let txt = app.composer.text();
-            app.slash_palette_open = txt.starts_with('/') && !txt.contains('\n') && txt.len() < 24;
+            if is_edit {
+                app.prompt_history_idx = None;
+                let txt = app.composer.text();
+                let should_open = txt.starts_with('/') && !txt.contains('\n') && txt.len() < 24;
+                if should_open != app.slash_palette_open {
+                    app.slash_selected_idx = 0;
+                }
+                app.slash_palette_open = should_open;
+            }
             Task::none()
         }
+        Message::ComposerSmartPaste => Task::perform(
+            async move {
+                tokio::task::spawn_blocking(read_clipboard_smart)
+                    .await
+                    .unwrap_or_else(|e| Err(format!("读取剪贴板失败: {e}")))
+            },
+            Message::ClipboardSmartLoaded,
+        ),
+        Message::ClipboardSmartLoaded(res) => {
+            match res {
+                Ok(ClipboardPayload::Image(att)) => {
+                    let img_count = app
+                        .pending_attachments
+                        .iter()
+                        .filter(|a| a.is_image())
+                        .count();
+                    if img_count >= MAX_IMAGE_ATTACHMENTS {
+                        app.set_toast(format!("最多附加 {MAX_IMAGE_ATTACHMENTS} 张图片"), true);
+                    } else {
+                        app.set_toast(format!("已粘贴剪贴板图片 {}", att.name), false);
+                        app.pending_attachments.push(att);
+                    }
+                }
+                Ok(ClipboardPayload::Text(text)) => {
+                    app.composer
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                            Arc::new(text),
+                        )));
+                }
+                Ok(ClipboardPayload::Empty) => {}
+                Err(err) => app.set_toast(err, true),
+            }
+            Task::none()
+        }
+        Message::PromptHistoryPrev => {
+            if app.prompt_history.is_empty() {
+                return Task::none();
+            }
+            let next_idx = match app.prompt_history_idx {
+                None => {
+                    app.prompt_draft_backup = app.composer.text();
+                    app.prompt_history.len() - 1
+                }
+                Some(0) => 0,
+                Some(i) => i - 1,
+            };
+            app.prompt_history_idx = Some(next_idx);
+            if let Some(prev) = app.prompt_history.get(next_idx) {
+                app.composer = text_editor::Content::with_text(prev);
+            }
+            Task::none()
+        }
+        Message::PromptHistoryNext => {
+            let Some(cur) = app.prompt_history_idx else {
+                return Task::none();
+            };
+            if cur + 1 >= app.prompt_history.len() {
+                app.prompt_history_idx = None;
+                let backup = std::mem::take(&mut app.prompt_draft_backup);
+                app.composer = text_editor::Content::with_text(&backup);
+            } else {
+                let next_idx = cur + 1;
+                app.prompt_history_idx = Some(next_idx);
+                if let Some(entry) = app.prompt_history.get(next_idx) {
+                    app.composer = text_editor::Content::with_text(entry);
+                }
+            }
+            Task::none()
+        }
+        Message::SlashMoveSelection(delta) => {
+            if !app.slash_palette_open {
+                return Task::none();
+            }
+            let matches = filtered_slash_commands(&app.composer.text());
+            if !matches.is_empty() {
+                let next =
+                    (app.slash_selected_idx as isize + delta).rem_euclid(matches.len() as isize);
+                app.slash_selected_idx = next as usize;
+            }
+            Task::none()
+        }
+        Message::SlashConfirmSelected => {
+            let matches = filtered_slash_commands(&app.composer.text());
+            if let Some((cmd, _)) = matches
+                .get(app.slash_selected_idx)
+                .or_else(|| matches.first())
+            {
+                let cmd_str = (*cmd).to_string();
+                return update(app, Message::RunSlashCommand(cmd_str));
+            }
+            update(app, Message::SendOrSteer)
+        }
         Message::SendOrSteer => {
+            if app.switching_session {
+                return Task::none();
+            }
+            if app.slash_palette_open && app.pending_attachments.is_empty() {
+                let raw = app.composer.text();
+                let trimmed_slash = raw.trim();
+                // If the user typed a partial slash prefix like `/se`, execute the highlighted command.
+                if trimmed_slash.starts_with('/') && !trimmed_slash.contains(' ') {
+                    let matches = filtered_slash_commands(trimmed_slash);
+                    if let Some((cmd, _)) = matches
+                        .get(app.slash_selected_idx)
+                        .or_else(|| matches.first())
+                    {
+                        let cmd_str = (*cmd).to_string();
+                        return update(app, Message::RunSlashCommand(cmd_str));
+                    }
+                }
+            }
             let raw_text = app.composer.text();
             let trimmed = raw_text.trim().to_string();
             if trimmed.is_empty() && app.pending_attachments.is_empty() {
@@ -1338,11 +1895,22 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     .iter()
                     .any(|a| matches!(a.kind, AttachmentKind::Image { .. }))
             {
-                app.toast = Some((
-                    "当前轮次运行中，追问暂不支持附带图片，请等待本轮完成后再发送".to_string(),
+                app.set_toast(
+                    "当前轮次运行中，追问暂不支持附带图片，请等待本轮完成后再发送",
                     true,
-                ));
+                );
                 return Task::none();
+            }
+
+            if !trimmed.is_empty() {
+                if app.prompt_history.last().map(String::as_str) != Some(trimmed.as_str()) {
+                    app.prompt_history.push(trimmed.clone());
+                    if app.prompt_history.len() > 50 {
+                        app.prompt_history.remove(0);
+                    }
+                }
+                app.prompt_history_idx = None;
+                app.prompt_draft_backup.clear();
             }
 
             let attachments = std::mem::take(&mut app.pending_attachments);
@@ -1360,6 +1928,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
 
             app.composer = text_editor::Content::new();
             app.slash_palette_open = false;
+            app.slash_selected_idx = 0;
             app.chat_stick_to_bottom = true;
             app.messages.push(ChatEntry::User {
                 text: if trimmed.is_empty() {
@@ -1371,12 +1940,23 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 image_handles,
             });
 
+            let target_sid = if app.snapshot.session_id.is_empty() {
+                None
+            } else {
+                Some(app.snapshot.session_id.clone())
+            };
             if app.turn_running {
                 let _ = app.runtime.cmd_tx.send(RuntimeCommand::SteerPrompt {
+                    session_id: target_sid,
                     text: composed_text,
                 });
             } else {
+                // Optimistically mark turn_running so a double-Enter within 24ms steers
+                // instead of dispatching a duplicate turn.
+                app.turn_running = true;
+                app.step_start_len = Some(app.messages.len());
                 let _ = app.runtime.cmd_tx.send(RuntimeCommand::SendPrompt {
+                    session_id: target_sid,
                     text: composed_text,
                     images,
                 });
@@ -1384,10 +1964,82 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             App::scroll_chat_to_bottom()
         }
         Message::CancelTurn => {
+            let sid = if app.snapshot.session_id.is_empty() {
+                None
+            } else {
+                Some(app.snapshot.session_id.clone())
+            };
             let _ = app
                 .runtime
                 .cmd_tx
-                .send(RuntimeCommand::CancelTurn { session_id: None });
+                .send(RuntimeCommand::CancelTurn { session_id: sid });
+            Task::none()
+        }
+        Message::RegenerateLastTurn => {
+            if app.turn_running || app.switching_session {
+                return Task::none();
+            }
+            let sid = if app.snapshot.session_id.is_empty() {
+                None
+            } else {
+                Some(app.snapshot.session_id.clone())
+            };
+            let _ = app
+                .runtime
+                .cmd_tx
+                .send(RuntimeCommand::Regenerate { session_id: sid });
+            Task::none()
+        }
+        Message::StartEditUserMsg(idx) => {
+            if app.turn_running {
+                app.set_toast("当前回复运行中，请先停止再编辑重发", false);
+                return Task::none();
+            }
+            if let Some(ChatEntry::User { text, .. }) = app.messages.get(idx) {
+                app.editing_user_msg = Some((idx, text.clone()));
+            }
+            Task::none()
+        }
+        Message::EditUserDraftChanged(val) => {
+            if let Some((_, draft)) = &mut app.editing_user_msg {
+                *draft = val;
+            }
+            Task::none()
+        }
+        Message::ConfirmEditResend => {
+            let Some((idx, draft)) = app.editing_user_msg.take() else {
+                return Task::none();
+            };
+            let trimmed = draft.trim().to_string();
+            if trimmed.is_empty() {
+                return Task::none();
+            }
+            // Count how many user turns exist from `idx` to the end of the transcript.
+            let undo_count = app
+                .messages
+                .get(idx..)
+                .map(|slice| {
+                    slice
+                        .iter()
+                        .filter(|e| matches!(e, ChatEntry::User { .. }))
+                        .count()
+                })
+                .unwrap_or(1)
+                .max(1);
+            let sid = if app.snapshot.session_id.is_empty() {
+                None
+            } else {
+                Some(app.snapshot.session_id.clone())
+            };
+            let _ = app.runtime.cmd_tx.send(RuntimeCommand::EditResend {
+                session_id: sid,
+                undo_count,
+                text: trimmed,
+            });
+            Task::none()
+        }
+        Message::CancelEditResend => {
+            app.editing_user_msg = None;
             Task::none()
         }
         Message::PickAttachments => {
@@ -1506,6 +2158,12 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::ToggleToolGroup(start_idx) => {
+            if !app.expanded_tool_groups.remove(&start_idx) {
+                app.expanded_tool_groups.insert(start_idx);
+            }
+            Task::none()
+        }
         Message::SwitchModel(alias) => {
             let _ = app
                 .runtime
@@ -1540,6 +2198,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             Task::none()
         }
         Message::CompactSession => {
+            app.topbar_menu_open = false;
             let _ = app
                 .runtime
                 .cmd_tx
@@ -1547,10 +2206,12 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             Task::none()
         }
         Message::UndoTurn => {
+            app.topbar_menu_open = false;
             let _ = app.runtime.cmd_tx.send(RuntimeCommand::Undo { count: 1 });
             Task::none()
         }
         Message::ToggleGoalBar => {
+            app.topbar_menu_open = false;
             app.goal_bar_open = !app.goal_bar_open;
             Task::none()
         }
@@ -1632,18 +2293,38 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                         attachment_labels: Vec::new(),
                         image_handles: Vec::new(),
                     });
-                    let _ = app.runtime.cmd_tx.send(RuntimeCommand::SendPrompt {
-                        text: cmd,
-                        images: Vec::new(),
-                    });
+                    let sid = if app.snapshot.session_id.is_empty() {
+                        None
+                    } else {
+                        Some(app.snapshot.session_id.clone())
+                    };
+                    if app.turn_running {
+                        let _ = app.runtime.cmd_tx.send(RuntimeCommand::SteerPrompt {
+                            session_id: sid,
+                            text: cmd,
+                        });
+                    } else {
+                        app.turn_running = true;
+                        app.step_start_len = Some(app.messages.len());
+                        let _ = app.runtime.cmd_tx.send(RuntimeCommand::SendPrompt {
+                            session_id: sid,
+                            text: cmd,
+                            images: Vec::new(),
+                        });
+                    }
                     App::scroll_chat_to_bottom()
                 }
             }
         }
         Message::ApproveTool(allow) => {
             app.pending_approval = None;
+            let sid = if app.snapshot.session_id.is_empty() {
+                None
+            } else {
+                Some(app.snapshot.session_id.clone())
+            };
             let _ = app.runtime.cmd_tx.send(RuntimeCommand::RespondApproval {
-                session_id: None,
+                session_id: sid,
                 allow,
             });
             Task::none()
@@ -1682,8 +2363,13 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         Message::SubmitQuestion => {
             if let Some(pq) = app.pending_question.take() {
                 let payload = pq.build_answer_json();
+                let sid = if app.snapshot.session_id.is_empty() {
+                    None
+                } else {
+                    Some(app.snapshot.session_id.clone())
+                };
                 let _ = app.runtime.cmd_tx.send(RuntimeCommand::RespondQuestion {
-                    session_id: None,
+                    session_id: sid,
                     answer: AskUserAnswer::Payload(payload),
                 });
             }
@@ -1691,8 +2377,13 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         }
         Message::DismissQuestion => {
             app.pending_question = None;
+            let sid = if app.snapshot.session_id.is_empty() {
+                None
+            } else {
+                Some(app.snapshot.session_id.clone())
+            };
             let _ = app.runtime.cmd_tx.send(RuntimeCommand::RespondQuestion {
-                session_id: None,
+                session_id: sid,
                 answer: AskUserAnswer::Payload(serde_json::Value::Null),
             });
             Task::none()
@@ -1709,11 +2400,19 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         Message::RefreshGit => {
             let wd = app.snapshot.work_dir.clone();
             Task::perform(
-                async move { git::inspect_repo(&wd).await },
-                Message::GitLoaded,
+                async move {
+                    let snap = git::inspect_repo(&wd).await;
+                    (wd, snap)
+                },
+                |(wd, snap)| Message::GitLoaded(wd, snap),
             )
         }
-        Message::GitLoaded(snap) => {
+        Message::GitLoaded(req_dir, snap) => {
+            if normalize_project_key(&req_dir.to_string_lossy())
+                != normalize_project_key(&app.snapshot.work_dir.to_string_lossy())
+            {
+                return Task::none();
+            }
             if let Some((sel_path, _)) = &app.selected_git_file {
                 if let Some(found) = snap.changes.iter().find(|c| &c.path == sel_path) {
                     app.selected_git_file = Some((
@@ -1983,7 +2682,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     let _ = term.lock().await.write(&payload).await;
                 });
             }
-            Task::none()
+            App::scroll_terminal_to_bottom()
         }
         Message::TerminalClear => {
             app.terminal_output.clear();
@@ -2141,6 +2840,21 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::MarkAllInboxRead => {
+            for item in &mut app.inbox {
+                item.read = true;
+            }
+            Task::none()
+        }
+        Message::JumpToInboxSession(work_dir, session_id) => {
+            for item in &mut app.inbox {
+                if item.session_id.as_deref() == Some(session_id.as_str()) {
+                    item.read = true;
+                }
+            }
+            app.active_panel = None;
+            update(app, Message::ResumeSession(work_dir, session_id))
+        }
         Message::ClearInbox => {
             app.inbox.clear();
             Task::none()
@@ -2148,24 +2862,83 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         Message::SelectArtifact(id) => {
             if let Some(art) = app.artifacts.iter().find(|a| a.id == id) {
                 let raw = std::fs::read_to_string(&art.path).unwrap_or_default();
+                app.selected_chat_artifact_id = None;
                 app.selected_artifact_id = Some(id);
+                app.artifact_show_source = false;
                 app.artifact_markdown = markdown::Content::parse(&raw);
                 app.artifact_raw = raw;
             }
             Task::none()
         }
+        Message::OpenChatArtifact(id) => {
+            app.refresh_chat_artifacts();
+            if let Some(art) = app.chat_artifacts.iter().find(|a| a.id == id).cloned() {
+                app.selected_artifact_id = None;
+                app.selected_chat_artifact_id = Some(art.id.clone());
+                app.artifact_raw = art.content.clone();
+                if art.is_markdown() {
+                    app.artifact_markdown = markdown::Content::parse(&art.content);
+                    app.artifact_show_source = false;
+                } else {
+                    let fenced = format!("```{}\n{}\n```", art.language, art.content);
+                    app.artifact_markdown = markdown::Content::parse(&fenced);
+                    app.artifact_show_source = false;
+                }
+                app.active_panel = Some(RightPanel::Artifacts);
+            }
+            Task::none()
+        }
+        Message::ToggleArtifactSourceView => {
+            app.artifact_show_source = !app.artifact_show_source;
+            Task::none()
+        }
+        Message::OpenArtifactInBrowser => {
+            if let Some(sel) = &app.selected_chat_artifact_id
+                && let Some(art) = app.chat_artifacts.iter().find(|a| &a.id == sel)
+            {
+                let ext = art.suggested_extension();
+                let filename = format!("lmcode-artifact-{}.{ext}", art.id);
+                let path = std::env::temp_dir().join(filename);
+                match std::fs::write(&path, &art.content) {
+                    Ok(()) => {
+                        if let Err(err) = open_local_path(&path) {
+                            app.set_toast(err, true);
+                        } else {
+                            app.set_toast("已在系统浏览器打开交互预览", false);
+                        }
+                    }
+                    Err(err) => app.set_toast(format!("写入临时预览文件失败: {err}"), true),
+                }
+            }
+            Task::none()
+        }
+        Message::CopyArtifactSource => {
+            let content = app.artifact_raw.clone();
+            update(
+                app,
+                Message::CopyWithKey("artifact-source".to_string(), content),
+            )
+        }
         Message::SaveArtifactAs => {
             let content = app.artifact_raw.clone();
-            let name = app
-                .selected_artifact_id
-                .as_deref()
-                .map(|id| format!("{id}.md"))
-                .unwrap_or_else(|| "artifact.md".to_string());
+            let (name, ext) = if let Some(sel) = &app.selected_chat_artifact_id
+                && let Some(art) = app.chat_artifacts.iter().find(|a| &a.id == sel)
+            {
+                let ext = art.suggested_extension();
+                (format!("{}.{ext}", art.id), ext)
+            } else {
+                let n = app
+                    .selected_artifact_id
+                    .as_deref()
+                    .map(|id| format!("{id}.md"))
+                    .unwrap_or_else(|| "artifact.md".to_string());
+                (n, "md")
+            };
             Task::perform(
                 async move {
                     let Some(file) = rfd::AsyncFileDialog::new()
                         .set_file_name(name)
-                        .add_filter("Markdown", &["md"])
+                        .add_filter("Artifact", &[ext])
                         .save_file()
                         .await
                     else {
@@ -2180,12 +2953,12 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         }
         Message::ArtifactSaved(Ok(msg)) => {
             if !msg.is_empty() {
-                app.toast = Some((msg, false));
+                app.set_toast(msg, false);
             }
             Task::none()
         }
         Message::ArtifactSaved(Err(err)) => {
-            app.toast = Some((err, true));
+            app.set_toast(err, true);
             Task::none()
         }
 
@@ -2884,6 +3657,34 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
     }
 }
 
+fn compute_stick_to_bottom(current_stick: bool, y: f32, last_y: f32, overflow: f32) -> bool {
+    let dist_from_bottom = overflow - y;
+    if overflow <= 4.0 || dist_from_bottom <= 24.0 {
+        true
+    } else if y + 2.0 < last_y {
+        false
+    } else {
+        current_stick
+    }
+}
+
+fn filtered_slash_commands(composer_text: &str) -> Vec<(&'static str, &'static str)> {
+    let query = composer_text
+        .trim()
+        .strip_prefix('/')
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    SLASH_COMMANDS
+        .iter()
+        .copied()
+        .filter(|(cmd, desc)| {
+            query.is_empty()
+                || cmd.to_ascii_lowercase().contains(&query)
+                || desc.to_ascii_lowercase().contains(&query)
+        })
+        .collect()
+}
+
 fn guard_broken_config(app: &mut App) -> bool {
     if let Some(err) = &app.config_load_error {
         app.toast = Some((
@@ -3040,7 +3841,10 @@ mod tests {
             sidebar_search: String::new(),
             collapsed_projects: HashSet::new(),
             active_panel: None,
+            topbar_menu_open: false,
             toast: None,
+            toast_expires_at: None,
+            copied_feedback: None,
             runtime: RuntimeHandles {
                 cmd_tx,
                 remote_events_tx,
@@ -3057,6 +3861,7 @@ mod tests {
                 permission: PermissionMode::Manual,
                 plan_mode: false,
                 goal: None,
+                max_context_tokens: 128_000,
                 context_tokens: 0,
                 total_tokens: 0,
                 llm_steps: 0,
@@ -3074,14 +3879,30 @@ mod tests {
             last_chat_scroll_y: 0.0,
             pending_attachments: Vec::new(),
             turn_running: false,
+            switching_session: false,
+            step_start_len: None,
             retry_banner: None,
             pending_approval: None,
             pending_question: None,
             bg_sessions: HashMap::new(),
             slash_palette_open: false,
+            slash_selected_idx: 0,
+            prompt_history: Vec::new(),
+            prompt_history_idx: None,
+            prompt_draft_backup: String::new(),
+            file_drag_hovered: false,
+            expanded_tool_groups: HashSet::new(),
+            editing_user_msg: None,
             goal_bar_open: false,
             goal_draft: String::new(),
             renaming_session: None,
+            inline_title_editing: None,
+            pending_delete_session: None,
+            cmd_palette_open: false,
+            cmd_palette_query: String::new(),
+            cmd_palette_selected: 0,
+            chat_search_open: false,
+            chat_search_query: String::new(),
             git_tab: GitTab::Changes,
             git_repo: git::GitRepoSnapshot::default(),
             selected_git_file: None,
@@ -3113,7 +3934,10 @@ mod tests {
             subagents: Vec::new(),
             inbox: Vec::new(),
             artifacts: Vec::new(),
+            chat_artifacts: Vec::new(),
             selected_artifact_id: None,
+            selected_chat_artifact_id: None,
+            artifact_show_source: false,
             artifact_raw: String::new(),
             artifact_markdown: markdown::Content::new(),
             purge_tab: PurgeTab::Override,
@@ -3259,7 +4083,7 @@ mod tests {
         assert!(app.pending_approval.is_none());
         match cmd_rx.try_recv().expect("approval command sent") {
             RuntimeCommand::RespondApproval { session_id, allow } => {
-                assert!(session_id.is_none());
+                assert_eq!(session_id.as_deref(), Some("sess-1"));
                 assert!(allow);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -3319,7 +4143,7 @@ mod tests {
                 session_id,
                 answer: AskUserAnswer::Payload(val),
             } => {
-                assert!(session_id.is_none());
+                assert_eq!(session_id.as_deref(), Some("sess-1"));
                 assert_eq!(val["answers"]["选择框架"], "iced");
                 let multi = val["answers"]["附带能力"].as_str().unwrap_or("");
                 assert!(multi.contains("NSIS"));
@@ -3667,5 +4491,300 @@ mod tests {
             }]),
         );
         assert!(app.mcp_servers.is_empty());
+    }
+
+    #[test]
+    fn chat_scrolled_keeps_sticky_when_content_shrinks_and_yields_on_upward_wheel() {
+        // Content shrinks (e.g. thinking collapses): y dropped from 1000 to 600,
+        // but new overflow is 600 so user is still at bottom -> MUST stay sticky!
+        assert!(compute_stick_to_bottom(true, 600.0, 1000.0, 600.0));
+        // User actively scrolls up away from bottom (overflow = 1000, y = 700 < 1000) -> unstick!
+        assert!(!compute_stick_to_bottom(true, 700.0, 1000.0, 1000.0));
+        // Scrolling back down within 24px of bottom re-sticks!
+        assert!(compute_stick_to_bottom(false, 980.0, 700.0, 1000.0));
+    }
+
+    #[test]
+    fn multi_burst_step_retrying_truncates_only_current_step_and_coalesces_deltas() {
+        let (mut app, _rx) = test_app();
+        let sid = "sess-1".to_string();
+
+        // Coalescing merges consecutive TextDelta / ThinkDelta per session.
+        let coalesced = coalesce_runtime_events(vec![
+            RuntimeEvent::TextDelta {
+                session_id: sid.clone(),
+                delta: "a".to_string(),
+            },
+            RuntimeEvent::TextDelta {
+                session_id: sid.clone(),
+                delta: "b".to_string(),
+            },
+            RuntimeEvent::ThinkDelta {
+                session_id: sid.clone(),
+                delta: "t1".to_string(),
+            },
+            RuntimeEvent::ThinkDelta {
+                session_id: sid.clone(),
+                delta: "t2".to_string(),
+            },
+        ]);
+        assert_eq!(coalesced.len(), 2);
+
+        // Simulate step 1 (assistant + completed tool) followed by step 2 with TWO assistant entries
+        // (text then second thinking burst) before StepRetrying!
+        let _ = update(
+            &mut app,
+            Message::RuntimeBatch(vec![
+                RuntimeEvent::TurnStarted {
+                    session_id: sid.clone(),
+                },
+                RuntimeEvent::TextDelta {
+                    session_id: sid.clone(),
+                    delta: "step 1".to_string(),
+                },
+                RuntimeEvent::ToolStart {
+                    session_id: sid.clone(),
+                    id: "t1".to_string(),
+                    name: "Read".to_string(),
+                    arguments: "{}".to_string(),
+                },
+                RuntimeEvent::ToolEnd {
+                    session_id: sid.clone(),
+                    id: "t1".to_string(),
+                    name: "Read".to_string(),
+                    ok: true,
+                    result: "ok".to_string(),
+                },
+                // Step 2 begins here (step_start_len == 2):
+                RuntimeEvent::TextDelta {
+                    session_id: sid.clone(),
+                    delta: "partial 2".to_string(),
+                },
+                RuntimeEvent::ThinkDelta {
+                    session_id: sid.clone(),
+                    delta: "burst 2".to_string(),
+                },
+                RuntimeEvent::StepRetrying {
+                    session_id: sid.clone(),
+                    attempt: 2,
+                    max_attempts: 3,
+                    delay_ms: 200,
+                    reason: "502".to_string(),
+                },
+            ]),
+        );
+        // Step 1 assistant + tool MUST survive; BOTH partial step-2 entries MUST be wiped.
+        assert_eq!(app.messages.len(), 2);
+        assert!(matches!(app.messages[1], ChatEntry::ToolCall { .. }));
+    }
+
+    #[test]
+    fn send_or_steer_guards_switching_sets_optimistic_running_and_tracks_prompt_history() {
+        let (mut app, mut cmd_rx) = test_app();
+        app.composer = text_editor::Content::with_text("第一条问题");
+        app.switching_session = true;
+        let _ = update(&mut app, Message::SendOrSteer);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "must not dispatch prompt while switching_session is true"
+        );
+
+        app.switching_session = false;
+        let _ = update(&mut app, Message::SendOrSteer);
+        assert!(
+            app.turn_running,
+            "must optimistically mark turn_running to prevent double-Enter race"
+        );
+        match cmd_rx.try_recv().expect("SendPrompt sent") {
+            RuntimeCommand::SendPrompt {
+                session_id, text, ..
+            } => {
+                assert_eq!(session_id.as_deref(), Some("sess-1"));
+                assert_eq!(text, "第一条问题");
+            }
+            other => panic!("expected SendPrompt, got {other:?}"),
+        }
+
+        // Rapid second SendOrSteer steers into the same session instead of spawning a duplicate turn.
+        app.composer = text_editor::Content::with_text("追问补充");
+        let _ = update(&mut app, Message::SendOrSteer);
+        match cmd_rx.try_recv().expect("SteerPrompt sent") {
+            RuntimeCommand::SteerPrompt { session_id, text } => {
+                assert_eq!(session_id.as_deref(), Some("sess-1"));
+                assert_eq!(text, "追问补充");
+            }
+            other => panic!("expected SteerPrompt, got {other:?}"),
+        }
+
+        // Unknown slash command while running also steers cleanly.
+        let _ = update(
+            &mut app,
+            Message::RunSlashCommand("/custom-skill".to_string()),
+        );
+        match cmd_rx.try_recv().expect("SteerPrompt for unknown slash") {
+            RuntimeCommand::SteerPrompt { session_id, text } => {
+                assert_eq!(session_id.as_deref(), Some("sess-1"));
+                assert_eq!(text, "/custom-skill");
+            }
+            other => panic!("expected SteerPrompt for unknown slash while running, got {other:?}"),
+        }
+
+        // Prompt history recalls previous entries and restores unsent draft on Down.
+        app.composer = text_editor::Content::with_text("草稿");
+        let _ = update(&mut app, Message::PromptHistoryPrev);
+        assert_eq!(app.composer.text().trim(), "追问补充");
+        let _ = update(&mut app, Message::PromptHistoryPrev);
+        assert_eq!(app.composer.text().trim(), "第一条问题");
+        let _ = update(&mut app, Message::PromptHistoryNext);
+        assert_eq!(app.composer.text().trim(), "追问补充");
+        let _ = update(&mut app, Message::PromptHistoryNext);
+        assert_eq!(app.composer.text().trim(), "草稿");
+    }
+
+    #[test]
+    fn resumed_history_strips_attached_document_xml_into_clean_badges() {
+        let raw_xml = "<attached_document name=\"spec.pdf\" kind=\"pdf\" size=\"12KB\">\nPage 1 huge content\n</attached_document>\n\n请总结这份文档";
+        let entry = ChatEntry::from_history(crate::runtime::HistoryBubble {
+            role: "user".to_string(),
+            text: raw_xml.to_string(),
+            thinking: String::new(),
+            tool_name: None,
+            tool_arguments: None,
+            tool_ok: None,
+        });
+        match entry {
+            ChatEntry::User {
+                text,
+                attachment_labels,
+                ..
+            } => {
+                assert_eq!(text, "请总结这份文档");
+                assert_eq!(attachment_labels.len(), 1);
+                assert!(attachment_labels[0].contains("spec.pdf"));
+            }
+            other => panic!("expected User entry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chat_artifacts_extract_open_and_command_palette_and_safe_delete_work() {
+        let (mut app, mut cmd_rx) = test_app();
+        let html_reply = "这里是一个交互页面：\n```html\n<!doctype html>\n<html>\n<head><title>太阳系模拟</title></head>\n<body>\n<h1>Solar System</h1>\n<canvas id=\"c\"></canvas>\n</body>\n</html>\n```\n完毕。";
+        app.messages.push(ChatEntry::User {
+            text: "做个页面".to_string(),
+            attachment_labels: vec![],
+            image_handles: vec![],
+        });
+        app.messages.push(ChatEntry::Assistant {
+            raw_text: html_reply.to_string(),
+            markdown: Box::new(markdown::Content::parse(html_reply)),
+            thinking: String::new(),
+            thinking_expanded: false,
+            thinking_user_toggled: false,
+            thinking_started_at: None,
+            thinking_duration_ms: None,
+        });
+        app.refresh_chat_artifacts();
+        assert_eq!(app.chat_artifacts.len(), 1);
+        assert_eq!(app.chat_artifacts[0].title, "太阳系模拟");
+        assert!(app.chat_artifacts[0].is_web_previewable());
+
+        let art_id = app.chat_artifacts[0].id.clone();
+        let _ = update(&mut app, Message::OpenChatArtifact(art_id.clone()));
+        assert_eq!(app.active_panel, Some(RightPanel::Artifacts));
+        assert_eq!(
+            app.selected_chat_artifact_id.as_deref(),
+            Some(art_id.as_str())
+        );
+
+        // Edit & resend counts user turns accurately (1 turn here).
+        let _ = update(&mut app, Message::StartEditUserMsg(0));
+        let _ = update(
+            &mut app,
+            Message::EditUserDraftChanged("改个需求".to_string()),
+        );
+        let _ = update(&mut app, Message::ConfirmEditResend);
+        match cmd_rx.try_recv().expect("EditResend sent") {
+            RuntimeCommand::EditResend {
+                session_id,
+                undo_count,
+                text,
+            } => {
+                assert_eq!(session_id.as_deref(), Some("sess-1"));
+                assert_eq!(undo_count, 1);
+                assert_eq!(text, "改个需求");
+            }
+            other => panic!("expected EditResend, got {other:?}"),
+        }
+
+        // 2-click armed delete safety: first click only arms; second click emits DeleteSession.
+        let wd = PathBuf::from(".");
+        let _ = update(
+            &mut app,
+            Message::ArmDeleteSession(wd.clone(), "s9".to_string()),
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "first click must only arm delete"
+        );
+        let _ = update(&mut app, Message::ArmDeleteSession(wd, "s9".to_string()));
+        match cmd_rx.try_recv().expect("second click deletes") {
+            RuntimeCommand::DeleteSession { session_id, .. } => assert_eq!(session_id, "s9"),
+            other => panic!("expected DeleteSession, got {other:?}"),
+        }
+
+        // Ctrl+K Command Palette filters and executes actions.
+        let _ = update(&mut app, Message::OpenCommandPalette);
+        assert!(app.cmd_palette_open);
+        let _ = update(
+            &mut app,
+            Message::CommandPaletteQueryChanged("浅色".to_string()),
+        );
+        let _ = update(&mut app, Message::CommandPaletteConfirm);
+        assert!(!app.cmd_palette_open);
+        assert_eq!(app.theme_mode, ThemeMode::Light);
+    }
+
+    #[test]
+    fn git_loaded_ignores_stale_work_dir_and_eviction_releases_idle_bg_buffer() {
+        let (mut app, _rx) = test_app();
+        app.snapshot.work_dir = PathBuf::from("E:/project-a");
+        let stale_snap = git::GitRepoSnapshot {
+            is_repo: true,
+            branch: Some("stale-branch".to_string()),
+            ..Default::default()
+        };
+        let _ = update(
+            &mut app,
+            Message::GitLoaded(PathBuf::from("E:/project-b"), stale_snap),
+        );
+        assert!(
+            app.git_repo.branch.is_none(),
+            "stale git snapshot must be ignored"
+        );
+
+        let fresh_snap = git::GitRepoSnapshot {
+            is_repo: true,
+            branch: Some("main".to_string()),
+            ..Default::default()
+        };
+        let _ = update(
+            &mut app,
+            Message::GitLoaded(PathBuf::from("E:\\project-a"), fresh_snap),
+        );
+        assert_eq!(app.git_repo.branch.as_deref(), Some("main"));
+
+        // Eviction drops idle bg buffer while never evicting a running one.
+        ensure_bg_session(&mut app, "idle-1");
+        ensure_bg_session(&mut app, "busy-2").turn_running = true;
+        let _ = update(
+            &mut app,
+            Message::RuntimeBatch(vec![
+                RuntimeEvent::SessionEvicted("idle-1".to_string()),
+                RuntimeEvent::SessionEvicted("busy-2".to_string()),
+            ]),
+        );
+        assert!(!app.bg_sessions.contains_key("idle-1"));
+        assert!(app.bg_sessions.contains_key("busy-2"));
     }
 }

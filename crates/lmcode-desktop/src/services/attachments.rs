@@ -48,14 +48,82 @@ impl PendingAttachment {
         match &self.kind {
             AttachmentKind::Image { mime, .. } => {
                 let short_mime = mime.strip_prefix("image/").unwrap_or(mime);
-                format!("🖼 {} ({short_mime}, {size_kb:.0} KB)", self.name)
+                format!("{} ({short_mime}, {size_kb:.0} KB)", self.name)
             }
             AttachmentKind::Document { format, .. } => {
-                format!("📄 {} ({format}, {size_kb:.0} KB)", self.name)
+                format!("{} ({format}, {size_kb:.0} KB)", self.name)
             }
-            AttachmentKind::Text { .. } => format!("📝 {} ({size_kb:.0} KB)", self.name),
+            AttachmentKind::Text { .. } => format!("{} ({size_kb:.0} KB)", self.name),
         }
     }
+
+    pub fn is_image(&self) -> bool {
+        matches!(self.kind, AttachmentKind::Image { .. })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ClipboardPayload {
+    Image(PendingAttachment),
+    Text(String),
+    Empty,
+}
+
+/// Smart Claude-Desktop paste: prefers clipboard image if present, otherwise returns text.
+pub fn read_clipboard_smart() -> Result<ClipboardPayload, String> {
+    if let Ok(Some(img)) = read_clipboard_image() {
+        return Ok(ClipboardPayload::Image(img));
+    }
+    let mut cb = arboard::Clipboard::new().map_err(|err| format!("剪贴板不可用: {err}"))?;
+    match cb.get_text() {
+        Ok(text) if !text.is_empty() => Ok(ClipboardPayload::Text(text)),
+        _ => Ok(ClipboardPayload::Empty),
+    }
+}
+
+/// Parse persisted `<attached_document name="...">...</attached_document>` and
+/// `<attached_file name="...">...</attached_file>` wrappers out of historical user
+/// messages so resumed sessions display crisp attachment chips instead of raw XML.
+pub fn extract_attachment_blocks(raw: &str) -> (Vec<String>, String) {
+    let mut labels = Vec::new();
+    let mut rest = raw;
+    loop {
+        let trimmed = rest.trim_start();
+        let (close_tag, is_doc) = if trimmed.starts_with("<attached_document ") {
+            ("</attached_document>", true)
+        } else if trimmed.starts_with("<attached_file ") {
+            ("</attached_file>", false)
+        } else {
+            break;
+        };
+        let Some(open_end) = trimmed.find('>') else {
+            break;
+        };
+        let Some(close_pos) = trimmed[open_end + 1..].find(close_tag) else {
+            break;
+        };
+        let header = &trimmed[..open_end];
+        let name = extract_xml_attr(header, "name").unwrap_or("附件");
+        let fmt = extract_xml_attr(header, "format");
+        let label = match (is_doc, fmt) {
+            (true, Some(f)) if !f.is_empty() => format!("{name} ({f})"),
+            _ => name.to_string(),
+        };
+        labels.push(label);
+        rest = &trimmed[open_end + 1 + close_pos + close_tag.len()..];
+    }
+    if labels.is_empty() {
+        (labels, raw.to_string())
+    } else {
+        (labels, rest.trim().to_string())
+    }
+}
+
+fn extract_xml_attr<'a>(header: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}=\"");
+    let start = header.find(&needle)? + needle.len();
+    let end = header[start..].find('"')?;
+    Some(&header[start..start + end])
 }
 
 pub fn load_attachment_from_path(path: &Path) -> Result<PendingAttachment, String> {

@@ -1,14 +1,14 @@
-//! Sleek matte left sidebar faithful to LMCODE Desktop:
-//! brand header, New Chat / Open Project buttons, project picker, search pill,
-//! Recent / collapsible Projects session list (supporting 500+ sessions smoothly),
-//! and bottom icon-led utility navigation.
+//! Sleek matte left sidebar aligned with Claude Desktop:
+//! brand header, New Chat / Open Project buttons, search pill (`Ctrl+K` hint),
+//! live Parallel Tasks strip, time-bucketed Recent (`今天 / 昨天 / 近 7 天 / 近 30 天 / 更早`)
+//! & collapsible Projects session list, full-width active session title with 2-click safe delete,
+//! and bottom utility navigation.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
-use iced::widget::{
-    button, column, container, pick_list, row, rule, scrollable, space, text, text_input,
-};
+use iced::widget::{button, column, container, row, rule, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Length, Padding};
 use lmcode_core::session::SessionState;
 
@@ -17,7 +17,7 @@ use crate::services::window_state::normalize_project_key;
 use crate::state::{App, Message, RightPanel, SessionActivity, SidebarTab};
 use crate::theme::{self, ThemeMode};
 use crate::views::{
-    ProjectChoice, icons, relative_time_label, short_dir_name, status_pill, tab_chip,
+    icon_tooltip, icons, relative_time_label, short_dir_name, status_pill, tab_chip,
     truncate_display_width,
 };
 
@@ -38,14 +38,26 @@ pub fn view(app: &App) -> Element<'_, Message> {
         icons::icon(icons::LOGO_MARK, 18.0, t.claude_accent),
         text("LMCODE").size(14.5).color(t.text_primary),
         space::horizontal(),
-        button(icons::icon(icons::NEW_WINDOW, 14.0, t.text_muted))
-            .padding([5, 6])
-            .style(theme::ghost_button(mode, false))
-            .on_press(Message::OpenNewWindow),
-        button(icons::icon(theme_icon, 14.5, t.text_muted))
-            .padding([5, 6])
-            .style(theme::ghost_button(mode, false))
-            .on_press(Message::ToggleTheme),
+        icon_tooltip(
+            button(icons::icon(icons::NEW_WINDOW, 14.0, t.text_muted))
+                .padding([5, 6])
+                .style(theme::ghost_button(mode, false))
+                .on_press(Message::OpenNewWindow),
+            "新建独立窗口 (Ctrl+Shift+N)",
+            mode,
+        ),
+        icon_tooltip(
+            button(icons::icon(theme_icon, 14.5, t.text_muted))
+                .padding([5, 6])
+                .style(theme::ghost_button(mode, false))
+                .on_press(Message::ToggleTheme),
+            if mode == ThemeMode::Dark {
+                "切换为浅色主题"
+            } else {
+                "切换为深色主题"
+            },
+            mode,
+        ),
     ]
     .spacing(4)
     .padding([2, 4])
@@ -80,41 +92,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     ]
     .spacing(6);
 
-    // 3. Project quick selector (quiet borderless row with folder SVG)
-    let current_dir_str = app.snapshot.work_dir.display().to_string();
-    let mut extra_dirs: Vec<String> = app
-        .sessions
-        .iter()
-        .take(40)
-        .map(|s| s.work_dir.clone())
-        .filter(|d| !d.trim().is_empty())
-        .collect();
-    extra_dirs.insert(0, current_dir_str.clone());
-    let project_choices: Vec<ProjectChoice> = app
-        .persisted
-        .deduped_projects(&extra_dirs)
-        .into_iter()
-        .map(ProjectChoice::from_path)
-        .collect();
-    let selected_project = Some(ProjectChoice::from_path(current_dir_str));
-
-    let project_picker = row![
-        icons::icon(icons::FOLDER, 13.5, t.text_muted),
-        pick_list(project_choices, selected_project, |choice| {
-            Message::SelectProjectWorkDir(choice.path)
-        })
-        .placeholder("选择项目")
-        .text_size(12.5)
-        .padding([5, 6])
-        .width(Length::Fill)
-        .style(theme::ghost_pick_list_style(mode))
-        .menu_style(theme::pick_list_menu_style(mode)),
-    ]
-    .spacing(6)
-    .padding([0, 4])
-    .align_y(Alignment::Center);
-
-    // 4. Clean search pill
+    // 3. Clean search pill (with Ctrl+K quick-palette trigger)
     let search_box = container(
         row![
             icons::icon(icons::SEARCH, 13.0, t.text_muted),
@@ -124,15 +102,28 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .size(12.5)
                 .style(theme::borderless_input_style(mode))
                 .width(Length::Fill),
+            button(
+                text(if cfg!(target_os = "macos") {
+                    "⌘K"
+                } else {
+                    "Ctrl+K"
+                })
+                .size(10.0)
+                .font(theme::mono_font())
+                .color(t.text_muted),
+            )
+            .padding([2, 5])
+            .style(theme::ghost_button(mode, false))
+            .on_press(Message::OpenCommandPalette),
         ]
-        .spacing(7)
+        .spacing(6)
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .padding([2, 10])
+    .padding([2, 8])
     .style(theme::code_box(mode));
 
-    // 5. Session list header + segmented [最近 | 项目] toggle
+    // 4. Session list header + segmented [最近 | 项目] toggle
     let segmented = container(
         row![
             tab_chip(
@@ -161,7 +152,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .padding([2, 4])
     .align_y(Alignment::Center);
 
-    // 6. Filtered sessions list
+    // 5. Filtered sessions list
     let query = app.sidebar_search.trim().to_ascii_lowercase();
     let filtered: Vec<&SessionState> = app
         .sessions
@@ -202,13 +193,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
             for s in pinned {
                 sessions_col = sessions_col.push(session_row(app, s, true));
             }
-            if !normal.is_empty() {
-                sessions_col = sessions_col
-                    .push(container(text("最近").size(11).color(t.text_muted)).padding([6, 6]));
-            }
         }
         let total_normal = normal.len();
+        let mut last_bucket: Option<&'static str> = None;
         for s in normal.into_iter().take(MAX_RECENT_VISIBLE) {
+            let bucket = time_bucket_label(&s.updated_at);
+            if last_bucket != Some(bucket) {
+                last_bucket = Some(bucket);
+                sessions_col = sessions_col
+                    .push(container(text(bucket).size(11).color(t.text_muted)).padding([6, 6]));
+            }
             sessions_col = sessions_col.push(session_row(app, s, false));
         }
         if total_normal > MAX_RECENT_VISIBLE {
@@ -322,7 +316,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .height(Length::Fill)
     .style(theme::subtle_scrollable(mode));
 
-    // 7. Bottom utility navigation with crisp SVG icons
+    // 6. Bottom utility navigation with crisp SVG icons
     let has_update = matches!(
         app.update_status,
         UpdateStatus::Available(_) | UpdateStatus::ReadyToInstall { .. }
@@ -354,7 +348,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     ]
     .spacing(2);
 
-    let mut sidebar_content = column![brand_bar, action_row, project_picker, search_box,]
+    let mut sidebar_content = column![brand_bar, action_row, search_box]
         .spacing(8)
         .padding([10, 10])
         .width(Length::Fill)
@@ -362,10 +356,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     // Claude Desktop style parallel running/waiting/unread tasks quick-switcher
     let parallel_rows = app.parallel_sessions_summary();
+    let total_parallel = parallel_rows.len();
     if !parallel_rows.is_empty() {
         let mut active_col = column![
             row![
-                text(format!("并行任务 ({})", parallel_rows.len()))
+                text(format!("并行任务 ({total_parallel})"))
                     .size(11)
                     .color(t.text_muted),
                 space::horizontal(),
@@ -427,6 +422,20 @@ pub fn view(app: &App) -> Element<'_, Message> {
             active_col = active_col.push(item_row);
         }
 
+        if total_parallel > 4 {
+            active_col = active_col.push(
+                button(
+                    text(format!("查看全部 ({total_parallel}) →"))
+                        .size(11)
+                        .color(t.claude_accent),
+                )
+                .width(Length::Fill)
+                .padding([3, 6])
+                .style(theme::ghost_button(mode, false))
+                .on_press(Message::TogglePanel(RightPanel::Tasks)),
+            );
+        }
+
         sidebar_content = sidebar_content.push(
             container(active_col)
                 .width(Length::Fill)
@@ -446,6 +455,28 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .height(Length::Fill)
         .style(theme::sidebar_style(mode))
         .into()
+}
+
+fn time_bucket_label(iso: &str) -> &'static str {
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(iso) else {
+        return "更早";
+    };
+    let local_dt = parsed.with_timezone(&chrono::Local);
+    let today = chrono::Local::now().date_naive();
+    let days = today
+        .signed_duration_since(local_dt.date_naive())
+        .num_days();
+    if days <= 0 {
+        "今天"
+    } else if days == 1 {
+        "昨天"
+    } else if days <= 7 {
+        "近 7 天"
+    } else if days <= 30 {
+        "近 30 天"
+    } else {
+        "更早"
+    }
 }
 
 fn session_row<'a>(app: &'a App, s: &'a SessionState, pinned: bool) -> Element<'a, Message> {
@@ -484,8 +515,7 @@ fn session_row<'a>(app: &'a App, s: &'a SessionState, pinned: bool) -> Element<'
         .as_deref()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or("新对话");
-    let max_cols = if active { 10 } else { 18 };
-    let display_title = truncate_display_width(raw_title, max_cols);
+    let display_title = truncate_display_width(raw_title, 18);
     let ts = relative_time_label(&s.updated_at);
 
     let activity = app.session_activity(&s.id);
@@ -544,32 +574,70 @@ fn session_row<'a>(app: &'a App, s: &'a SessionState, pinned: bool) -> Element<'
     .on_press(Message::ResumeSession(work_dir.clone(), s.id.clone()));
 
     if active {
-        row![
-            main_btn,
-            button(icons::icon(
-                icons::PIN,
-                12.0,
-                if pinned { t.warning } else { t.text_muted },
-            ))
-            .padding([5, 5])
+        let delete_armed = app
+            .pending_delete_session
+            .as_ref()
+            .is_some_and(|(id, at)| id == &s.id && at.elapsed() < Duration::from_secs(4));
+        let delete_btn = if delete_armed {
+            button(text("确认删除?").size(10.5).color(t.error))
+                .padding([2, 7])
+                .style(theme::danger_button(mode))
+                .on_press(Message::ArmDeleteSession(work_dir.clone(), s.id.clone()))
+        } else {
+            button(
+                row![
+                    icons::icon(icons::TRASH, 11.0, t.text_muted),
+                    text("删除").size(10.5).color(t.text_muted),
+                ]
+                .spacing(3)
+                .align_y(Alignment::Center),
+            )
+            .padding([2, 6])
+            .style(theme::ghost_button(mode, false))
+            .on_press(Message::ArmDeleteSession(work_dir.clone(), s.id.clone()))
+        };
+
+        let micro_actions = row![
+            button(
+                row![
+                    icons::icon(
+                        icons::PIN,
+                        11.0,
+                        if pinned { t.warning } else { t.text_muted }
+                    ),
+                    text(if pinned { "取消置顶" } else { "置顶" })
+                        .size(10.5)
+                        .color(if pinned { t.warning } else { t.text_muted }),
+                ]
+                .spacing(3)
+                .align_y(Alignment::Center),
+            )
+            .padding([2, 6])
             .style(theme::ghost_button(mode, false))
             .on_press(Message::TogglePinSession(s.id.clone())),
-            button(icons::icon(icons::PENCIL, 12.0, t.text_muted))
-                .padding([5, 5])
-                .style(theme::ghost_button(mode, false))
-                .on_press(Message::StartRenameSession(
-                    work_dir.clone(),
-                    s.id.clone(),
-                    raw_title.to_string(),
-                )),
-            button(icons::icon(icons::TRASH, 12.0, t.error))
-                .padding([5, 5])
-                .style(theme::ghost_button(mode, false))
-                .on_press(Message::DeleteSession(work_dir, s.id.clone())),
+            button(
+                row![
+                    icons::icon(icons::PENCIL, 11.0, t.text_muted),
+                    text("重命名").size(10.5).color(t.text_muted),
+                ]
+                .spacing(3)
+                .align_y(Alignment::Center),
+            )
+            .padding([2, 6])
+            .style(theme::ghost_button(mode, false))
+            .on_press(Message::StartRenameSession(
+                work_dir,
+                s.id.clone(),
+                raw_title.to_string(),
+            )),
+            space::horizontal(),
+            delete_btn,
         ]
         .spacing(2)
-        .align_y(Alignment::Center)
-        .into()
+        .padding([0, 6])
+        .align_y(Alignment::Center);
+
+        column![main_btn, micro_actions].spacing(2).into()
     } else {
         main_btn.into()
     }
