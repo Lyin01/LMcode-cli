@@ -30,6 +30,10 @@ pub struct McpToolDefinition {
 pub struct StdioMcpClient {
     #[allow(dead_code)] // kept alive for `kill_on_drop`
     child: Child,
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    // kept alive to kill grandchild trees (e.g. cmd.exe -> node.exe) on drop
+    job_guard: Option<WinJobGuard>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
@@ -54,19 +58,22 @@ impl StdioMcpClient {
         let mut command = {
             #[cfg(windows)]
             {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let lower = executable.to_ascii_lowercase();
                 let needs_cmd = lower.ends_with(".cmd")
                     || lower.ends_with(".bat")
                     || matches!(lower.as_str(), "npx" | "npm" | "pnpm" | "yarn");
-                if needs_cmd {
-                    let mut cmd = Command::new("cmd");
-                    cmd.arg("/C").arg(executable).args(&config.args);
-                    cmd
+                let mut cmd = if needs_cmd {
+                    let mut c = Command::new("cmd");
+                    c.arg("/C").arg(executable).args(&config.args);
+                    c
                 } else {
-                    let mut cmd = Command::new(executable);
-                    cmd.args(&config.args);
-                    cmd
-                }
+                    let mut c = Command::new(executable);
+                    c.args(&config.args);
+                    c
+                };
+                cmd.creation_flags(CREATE_NO_WINDOW);
+                cmd
             }
             #[cfg(not(windows))]
             {
@@ -88,6 +95,8 @@ impl StdioMcpClient {
             server: name.to_string(),
             message: error.to_string(),
         })?;
+        #[cfg(windows)]
+        let job_guard = child.id().and_then(WinJobGuard::assign);
         let stdin = child.stdin.take().ok_or_else(|| McpError::Spawn {
             server: name.to_string(),
             message: "no stdin pipe".to_string(),
@@ -99,6 +108,8 @@ impl StdioMcpClient {
 
         Ok(Self {
             child,
+            #[cfg(windows)]
+            job_guard,
             stdin,
             stdout: BufReader::new(stdout),
             next_id: 1,
@@ -366,6 +377,124 @@ impl McpClient {
         }
     }
 }
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null_mut;
+
+    type Handle = *mut c_void;
+    type Bool = i32;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(job_attributes: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            info_class: u32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> Bool;
+        fn OpenProcess(desired_access: u32, inherit_handle: Bool, process_id: u32) -> Handle;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> Bool;
+        fn CloseHandle(object: Handle) -> Bool;
+    }
+
+    pub(crate) struct WinJobGuard {
+        handle: isize,
+    }
+
+    impl WinJobGuard {
+        pub(crate) fn assign(pid: u32) -> Option<Self> {
+            if pid == 0 {
+                return None;
+            }
+            unsafe {
+                let job = CreateJobObjectW(null_mut(), std::ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                let guard = Self {
+                    handle: job as isize,
+                };
+                let mut info: JobObjectExtendedLimitInformation = zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&raw const info).cast::<c_void>(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                ) == 0
+                {
+                    return None;
+                }
+                let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+                if proc_handle.is_null() {
+                    return None;
+                }
+                let assigned = AssignProcessToJobObject(job, proc_handle);
+                CloseHandle(proc_handle);
+                if assigned == 0 {
+                    return None;
+                }
+                Some(guard)
+            }
+        }
+    }
+
+    impl Drop for WinJobGuard {
+        fn drop(&mut self) {
+            if self.handle != 0 {
+                unsafe {
+                    CloseHandle(self.handle as Handle);
+                }
+                self.handle = 0;
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+use win_job::WinJobGuard;
 
 #[cfg(test)]
 mod tests {

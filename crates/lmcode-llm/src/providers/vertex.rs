@@ -43,6 +43,7 @@ pub struct VertexProvider {
     api_key: Option<String>,
     credentials: Option<PathBuf>,
     headers: HashMap<String, String>,
+    max_output_size: Option<u64>,
     client: reqwest::Client,
     token: AsyncMutex<Option<CachedToken>>,
 }
@@ -96,6 +97,7 @@ impl VertexProvider {
             api_key,
             credentials: credentials.map(PathBuf::from),
             headers: config.headers,
+            max_output_size: config.max_output_size,
             client: super::build_http_client(),
             token: AsyncMutex::new(None),
         })
@@ -140,7 +142,14 @@ impl ChatProvider for VertexProvider {
         history: &[Message],
         options: GenerateOptions,
     ) -> Result<StreamedMessage, LlmError> {
-        let body = genai::build_request_body(system_prompt, tools, history);
+        let body = genai::build_request_body_with_options(
+            &self.model,
+            system_prompt,
+            tools,
+            history,
+            self.max_output_size,
+            options.thinking_effort.as_deref(),
+        );
         let url = format!(
             "{}/v1/projects/{}/locations/{}/publishers/google/models/{}:streamGenerateContent?alt=sse",
             self.base_url.trim_end_matches('/'),

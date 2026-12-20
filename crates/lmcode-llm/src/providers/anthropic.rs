@@ -43,6 +43,7 @@ pub struct AnthropicProvider {
     base_url: String,
     api_key: Option<String>,
     headers: HashMap<String, String>,
+    max_output_size: Option<u64>,
     client: reqwest::Client,
 }
 
@@ -63,6 +64,7 @@ impl AnthropicProvider {
                 .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
             api_key: config.api_key,
             headers: config.headers,
+            max_output_size: config.max_output_size,
             client: super::build_http_client(),
         })
     }
@@ -85,7 +87,14 @@ impl ChatProvider for AnthropicProvider {
         history: &[Message],
         options: GenerateOptions,
     ) -> Result<StreamedMessage, LlmError> {
-        let body = build_request_body(&self.model, system_prompt, tools, history);
+        let body = build_request_body_with_options(
+            &self.model,
+            system_prompt,
+            tools,
+            history,
+            self.max_output_size,
+            options.thinking_effort.as_deref(),
+        );
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
 
         let mut request = self
@@ -371,11 +380,23 @@ fn inject_cache_control_on_last_block(message: &mut Value) {
     }
 }
 
+#[allow(dead_code)]
 fn build_request_body(
     model: &str,
     system_prompt: &str,
     tools: &[Tool],
     history: &[Message],
+) -> Value {
+    build_request_body_with_options(model, system_prompt, tools, history, None, None)
+}
+
+fn build_request_body_with_options(
+    model: &str,
+    system_prompt: &str,
+    tools: &[Tool],
+    history: &[Message],
+    max_output_size: Option<u64>,
+    thinking_effort: Option<&str>,
 ) -> Value {
     let mut messages = build_messages(history);
     // Prompt caching breakpoints on the last two turns (breakpoints 3 & 4),
@@ -388,12 +409,46 @@ fn build_request_body(
         inject_cache_control_on_last_block(&mut messages[len - 1]);
     }
 
+    let mut max_tokens = max_output_size
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| default_max_tokens(model));
+    let thinking_budget = thinking_effort.map(str::trim).and_then(|effort| {
+        match effort.to_ascii_lowercase().as_str() {
+            "low" => Some(4_096u64),
+            "medium" | "med" => Some(10_000u64),
+            "high" => Some(24_000u64),
+            "xhigh" | "max" => Some(32_000u64),
+            _ => None,
+        }
+    });
+    let thinking_budget = thinking_budget.map(|desired| {
+        if max_tokens <= desired {
+            let cap = default_max_tokens(model).max(max_tokens);
+            if cap > desired {
+                max_tokens = cap;
+                desired
+            } else {
+                max_tokens.saturating_sub(1024).max(1024)
+            }
+        } else {
+            desired
+        }
+    });
+
     let mut body = json!({
         "model": model,
-        "max_tokens": default_max_tokens(model),
+        "max_tokens": max_tokens,
         "messages": messages,
         "stream": true,
     });
+    if let Some(budget) = thinking_budget
+        && budget < max_tokens
+    {
+        body["thinking"] = json!({
+            "type": "enabled",
+            "budget_tokens": budget,
+        });
+    }
     if !system_prompt.is_empty() {
         // Breakpoint 1: static system prompt block.
         body["system"] = json!([{

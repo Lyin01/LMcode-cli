@@ -330,6 +330,12 @@ impl GoalMode {
         })
     }
 
+    /// Clear the current goal and delete the persisted `goal.json` file.
+    pub fn clear(&mut self) {
+        self.current = None;
+        self.save();
+    }
+
     /// Raw state (None when no goal exists).
     pub fn current(&self) -> Option<&GoalState> {
         self.current.as_ref()

@@ -30,6 +30,7 @@ pub struct ResponsesProvider {
     base_url: String,
     api_key: Option<String>,
     headers: HashMap<String, String>,
+    max_output_size: Option<u64>,
     client: reqwest::Client,
 }
 
@@ -50,6 +51,7 @@ impl ResponsesProvider {
                 .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
             api_key: config.api_key,
             headers: config.headers,
+            max_output_size: config.max_output_size,
             client: super::build_http_client(),
         })
     }
@@ -72,7 +74,14 @@ impl ChatProvider for ResponsesProvider {
         history: &[Message],
         options: GenerateOptions,
     ) -> Result<StreamedMessage, LlmError> {
-        let body = build_request_body(&self.model, system_prompt, tools, history);
+        let body = build_request_body_with_options(
+            &self.model,
+            system_prompt,
+            tools,
+            history,
+            self.max_output_size,
+            options.thinking_effort.as_deref(),
+        );
         let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
 
         let mut request = self
@@ -361,11 +370,23 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
     }
 }
 
+#[allow(dead_code)]
 fn build_request_body(
     model: &str,
     system_prompt: &str,
     tools: &[Tool],
     history: &[Message],
+) -> Value {
+    build_request_body_with_options(model, system_prompt, tools, history, None, None)
+}
+
+fn build_request_body_with_options(
+    model: &str,
+    system_prompt: &str,
+    tools: &[Tool],
+    history: &[Message],
+    max_output_size: Option<u64>,
+    thinking_effort: Option<&str>,
 ) -> Value {
     let mut body = json!({
         "model": model,
@@ -373,6 +394,24 @@ fn build_request_body(
         "stream": true,
         "store": false,
     });
+    if let Some(max_out) = max_output_size.filter(|&v| v > 0) {
+        body["max_output_tokens"] = json!(max_out);
+    }
+    if let Some(effort) =
+        thinking_effort
+            .map(str::trim)
+            .and_then(|e| match e.to_ascii_lowercase().as_str() {
+                "low" => Some("low"),
+                "medium" | "med" => Some("medium"),
+                "high" | "xhigh" | "max" => Some("high"),
+                _ => None,
+            })
+    {
+        body["reasoning"] = json!({
+            "effort": effort,
+            "summary": "auto",
+        });
+    }
     if !system_prompt.is_empty() {
         body["instructions"] = json!(system_prompt);
     }

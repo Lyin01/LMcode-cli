@@ -74,7 +74,7 @@ cargo test -p lmcode-core --release --test bench_harness -- --nocapture
 
 配置：`~/.lmcode/config.toml`（`default_model = "provider/model"` + `[providers.<name>]`）；
 MCP 服务器：`~/.lmcode/mcp.json`；记忆库与 TS 版共用 `~/.lmcode/memory/memos.sqlite`。
-桌面端（Tauri，需要 WebView2）：`cargo run -p lmcode-desktop`。
+桌面端（纯原生 Rust GPU，`iced 0.14`，零 Electron/WebView2）：`cargo run -p lmcode-desktop`（Release 打包：`crates/lmcode-desktop/installer/build-release.ps1`）。
 
 ### 从 TS 版迁移
 

@@ -209,6 +209,15 @@ impl Session {
             let text = first_user.text();
             if !text.trim().is_empty() {
                 self.state.title = Some(text.chars().take(TITLE_MAX_CHARS).collect());
+            } else if first_user.content.iter().any(|part| {
+                matches!(
+                    part,
+                    lmcode_llm::ContentPart::ImageUrl { .. }
+                        | lmcode_llm::ContentPart::VideoUrl { .. }
+                        | lmcode_llm::ContentPart::AudioUrl { .. }
+                )
+            }) {
+                self.state.title = Some("(图片)".to_string());
             }
         }
 
@@ -222,6 +231,9 @@ impl Session {
         }
         // Write messages before state so `state.json` never points to truncated
         // or unsaved history after a crash.
+        std::fs::create_dir_all(&self.dir).map_err(|error| {
+            CoreError::Session(format!("failed to create session dir: {error}"))
+        })?;
         write_atomic(&self.dir.join(MESSAGES_FILE), buffer.as_bytes()).map_err(|error| {
             CoreError::Session(format!("failed to write session messages: {error}"))
         })?;
@@ -312,6 +324,23 @@ impl SessionStore {
         };
         session.save(&[])?;
         Ok(session)
+    }
+
+    /// Construct an in-memory session (e.g. imported from legacy `wire.jsonl`)
+    /// targeting this store's bucket without touching disk until [`Session::save`]
+    /// is called on the next turn.
+    pub fn open_in_memory(
+        &self,
+        state: SessionState,
+        messages: Vec<Message>,
+    ) -> Result<Session, CoreError> {
+        validate_session_id(&state.id)?;
+        let dir = self.bucket_dir(Path::new(&state.work_dir)).join(&state.id);
+        Ok(Session {
+            state,
+            messages,
+            dir,
+        })
     }
 
     /// Load a session by id.

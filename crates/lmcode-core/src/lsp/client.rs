@@ -57,13 +57,22 @@ fn spawn_lsp_command(program: &str, args: &[&str]) -> Command {
                 "typescript-language-server" | "pyright-langserver" | "npx"
             );
         if needs_cmd {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let mut cmd = Command::new("cmd");
-            cmd.arg("/C").arg(program).args(args);
+            cmd.arg("/C")
+                .arg(program)
+                .args(args)
+                .creation_flags(CREATE_NO_WINDOW);
             return cmd;
         }
     }
     let mut cmd = Command::new(program);
     cmd.args(args);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd
 }
 

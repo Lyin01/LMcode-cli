@@ -31,6 +31,7 @@ pub struct GenaiProvider {
     base_url: String,
     api_key: Option<String>,
     headers: HashMap<String, String>,
+    max_output_size: Option<u64>,
     client: reqwest::Client,
 }
 
@@ -51,6 +52,7 @@ impl GenaiProvider {
                 .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
             api_key: config.api_key,
             headers: config.headers,
+            max_output_size: config.max_output_size,
             client: super::build_http_client(),
         })
     }
@@ -73,7 +75,14 @@ impl ChatProvider for GenaiProvider {
         history: &[Message],
         options: GenerateOptions,
     ) -> Result<StreamedMessage, LlmError> {
-        let body = build_request_body(system_prompt, tools, history);
+        let body = build_request_body_with_options(
+            &self.model,
+            system_prompt,
+            tools,
+            history,
+            self.max_output_size,
+            options.thinking_effort.as_deref(),
+        );
         let url = format!(
             "{}/{API_VERSION}/models/{}:streamGenerateContent?alt=sse",
             self.base_url.trim_end_matches('/'),
@@ -304,14 +313,67 @@ fn map_genai_finish_reason(raw: &str) -> FinishReason {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn build_request_body(
     system_prompt: &str,
     tools: &[Tool],
     history: &[Message],
 ) -> Value {
+    build_request_body_with_options("", system_prompt, tools, history, None, None)
+}
+
+pub(crate) fn build_request_body_with_options(
+    model: &str,
+    system_prompt: &str,
+    tools: &[Tool],
+    history: &[Message],
+    max_output_size: Option<u64>,
+    thinking_effort: Option<&str>,
+) -> Value {
     let mut body = json!({ "contents": build_contents(history) });
     if !system_prompt.is_empty() {
         body["systemInstruction"] = json!({ "parts": [{ "text": system_prompt }] });
+    }
+    let mut gen_config = serde_json::Map::new();
+    if let Some(max_out) = max_output_size.filter(|&v| v > 0) {
+        gen_config.insert("maxOutputTokens".to_string(), json!(max_out));
+    }
+    if let Some(raw_effort) = thinking_effort.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw_effort.to_ascii_lowercase();
+        let is_gemini_3 = model.to_ascii_lowercase().contains("gemini-3");
+        let thinking_cfg = if is_gemini_3 {
+            match lower.as_str() {
+                "off" | "none" => {
+                    Some(json!({ "thinkingLevel": "MINIMAL", "includeThoughts": false }))
+                }
+                "low" => Some(json!({ "thinkingLevel": "LOW", "includeThoughts": true })),
+                "medium" | "med" => {
+                    Some(json!({ "thinkingLevel": "MEDIUM", "includeThoughts": true }))
+                }
+                "high" | "xhigh" | "max" => {
+                    Some(json!({ "thinkingLevel": "HIGH", "includeThoughts": true }))
+                }
+                _ => None,
+            }
+        } else {
+            match lower.as_str() {
+                "off" | "none" => Some(json!({ "thinkingBudget": 0, "includeThoughts": false })),
+                "low" => Some(json!({ "thinkingBudget": 1024, "includeThoughts": true })),
+                "medium" | "med" => {
+                    Some(json!({ "thinkingBudget": 4096, "includeThoughts": true }))
+                }
+                "high" | "xhigh" | "max" => {
+                    Some(json!({ "thinkingBudget": 24576, "includeThoughts": true }))
+                }
+                _ => None,
+            }
+        };
+        if let Some(cfg) = thinking_cfg {
+            gen_config.insert("thinkingConfig".to_string(), cfg);
+        }
+    }
+    if !gen_config.is_empty() {
+        body["generationConfig"] = Value::Object(gen_config);
     }
     if !tools.is_empty() {
         body["tools"] = json!([{

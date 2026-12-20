@@ -1,26 +1,61 @@
 [package]
 name = "lmcode-desktop"
-description = "LMcode desktop app — Tauri front end over the shared agent core"
-version.workspace = true
+description = "LMcode desktop app — pure native Rust GPU GUI (iced) over lmcode-core"
+version = "0.10.3"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [dependencies]
 lmcode-llm = { path = "../lmcode-llm" }
 lmcode-core = { path = "../lmcode-core" }
 lmcode-memory = { path = "../lmcode-memory" }
 lmcode-mcp = { path = "../lmcode-mcp" }
-tauri = { version = "2", features = ["protocol-asset"] }
-tauri-plugin-dialog = "2"
+lmcode-app-server = { path = "../lmcode-app-server" }
+
+iced = { version = "0.14", features = [
+    "tokio",
+    "wgpu",
+    "tiny-skia",
+    "crisp",
+    "advanced",
+    "markdown",
+    "highlighter",
+    "image",
+    "svg",
+    "qr_code",
+    "canvas",
+] }
+
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+toml = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+dirs = { workspace = true }
+reqwest = { workspace = true }
+zip = { workspace = true }
+futures-util = { workspace = true }
+
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+sha2 = "0.10"
 axum = "0.8"
-tokio-stream = { version = "0.1.19", features = ["sync"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
 getrandom = "0.2"
+rfd = "0.17"
+arboard = "3.7"
+open = "5.4"
+tray-icon = "0.26"
+global-hotkey = "0.11"
+quick-xml = "0.42"
+pdf-extract = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "ico"] }
+regex = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -30,6 +30,8 @@ pub struct OpenAiChatProvider {
     base_url: String,
     api_key: Option<String>,
     headers: HashMap<String, String>,
+    max_output_size: Option<u64>,
+    reasoning_key: Option<String>,
     client: reqwest::Client,
 }
 
@@ -50,6 +52,11 @@ impl OpenAiChatProvider {
                 .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
             api_key: config.api_key,
             headers: config.headers,
+            max_output_size: config.max_output_size,
+            reasoning_key: config
+                .reasoning_key
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty()),
             client: super::build_http_client(),
         })
     }
@@ -72,7 +79,16 @@ impl ChatProvider for OpenAiChatProvider {
         history: &[Message],
         options: GenerateOptions,
     ) -> Result<StreamedMessage, LlmError> {
-        let body = build_request_body(&self.model, system_prompt, tools, history);
+        let body = build_request_body_with_options(
+            &self.model,
+            &self.base_url,
+            system_prompt,
+            tools,
+            history,
+            self.max_output_size,
+            self.reasoning_key.as_deref(),
+            options.thinking_effort.as_deref(),
+        );
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
 
         let mut request = self
@@ -100,7 +116,8 @@ impl ChatProvider for OpenAiChatProvider {
         }
 
         let summary = Arc::new(Mutex::new(StreamSummary::default()));
-        let parts = build_parts_stream(response, Arc::clone(&summary));
+        let parts =
+            build_parts_stream_with_key(response, Arc::clone(&summary), self.reasoning_key.clone());
         Ok(StreamedMessage::new(parts, summary))
     }
 }
@@ -124,11 +141,21 @@ struct StreamState {
     emitted_tool_calls: HashSet<u64>,
     finished: bool,
     summary: Arc<Mutex<StreamSummary>>,
+    reasoning_key: Option<String>,
 }
 
+#[allow(dead_code)]
 pub(crate) fn build_parts_stream(
     response: reqwest::Response,
     summary: Arc<Mutex<StreamSummary>>,
+) -> BoxStream<Result<StreamedMessagePart, LlmError>> {
+    build_parts_stream_with_key(response, summary, None)
+}
+
+pub(crate) fn build_parts_stream_with_key(
+    response: reqwest::Response,
+    summary: Arc<Mutex<StreamSummary>>,
+    reasoning_key: Option<String>,
 ) -> BoxStream<Result<StreamedMessagePart, LlmError>> {
     let state = StreamState {
         byte_stream: Box::pin(response.bytes_stream()),
@@ -139,6 +166,7 @@ pub(crate) fn build_parts_stream(
         emitted_tool_calls: HashSet::new(),
         finished: false,
         summary,
+        reasoning_key,
     };
 
     Box::pin(stream::unfold(state, |mut state| async move {
@@ -231,13 +259,13 @@ fn handle_sse_data(state: &mut StreamState, data: &str) {
         }
         if let Some(reasoning) = choice
             .delta
-            .reasoning()
+            .reasoning(state.reasoning_key.as_deref())
             .filter(|reasoning| !reasoning.is_empty())
         {
             state
                 .pending
                 .push_back(Ok(StreamedMessagePart::Content(ContentPart::Think {
-                    think: reasoning.to_string(),
+                    think: reasoning,
                     encrypted: None,
                     redacted: false,
                     provider: Some("openai".to_string()),
@@ -347,17 +375,41 @@ fn handle_tool_call_delta(state: &mut StreamState, delta: ChunkToolCall) {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn build_request_body(
     model: &str,
     system_prompt: &str,
     tools: &[Tool],
     history: &[Message],
 ) -> Value {
+    build_request_body_with_options(
+        model,
+        DEFAULT_BASE_URL,
+        system_prompt,
+        tools,
+        history,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_request_body_with_options(
+    model: &str,
+    base_url: &str,
+    system_prompt: &str,
+    tools: &[Tool],
+    history: &[Message],
+    max_output_size: Option<u64>,
+    reasoning_key: Option<&str>,
+    thinking_effort: Option<&str>,
+) -> Value {
     let mut messages: Vec<Value> = Vec::with_capacity(history.len() + 1);
     if !system_prompt.is_empty() {
         messages.push(json!({ "role": "system", "content": system_prompt }));
     }
-    messages.extend(history_to_wire(history));
+    messages.extend(history_to_wire(history, reasoning_key));
 
     let mut body = json!({
         "model": model,
@@ -365,6 +417,41 @@ pub(crate) fn build_request_body(
         "stream": true,
         "stream_options": { "include_usage": true },
     });
+    if let Some(max_out) = max_output_size.filter(|&v| v > 0) {
+        let lower = model.to_ascii_lowercase();
+        let uses_max_completion = lower == "o1"
+            || lower.starts_with("o1-")
+            || lower == "o3"
+            || lower.starts_with("o3-")
+            || lower == "o4"
+            || lower.starts_with("o4-")
+            || lower == "gpt-5"
+            || lower.starts_with("gpt-5-");
+        if uses_max_completion {
+            body["max_completion_tokens"] = json!(max_out);
+        } else {
+            body["max_tokens"] = json!(max_out);
+        }
+    }
+    if let Some(raw_effort) = thinking_effort.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = raw_effort.to_ascii_lowercase();
+        let mapped_effort = match normalized.as_str() {
+            "low" => Some("low"),
+            "medium" | "med" => Some("medium"),
+            "high" | "xhigh" | "max" => Some("high"),
+            _ => None,
+        };
+        if let Some(effort) = mapped_effort {
+            body["reasoning_effort"] = json!(effort);
+        }
+        if base_url.to_ascii_lowercase().contains("deepseek") {
+            body["thinking"] = if normalized == "off" || normalized == "none" {
+                json!({ "type": "disabled" })
+            } else {
+                json!({ "type": "enabled" })
+            };
+        }
+    }
     if !tools.is_empty() {
         body["tools"] = Value::Array(
             tools
@@ -389,16 +476,16 @@ pub(crate) fn build_request_body(
 /// the tool message so every `tool_call_id` is answered in place, and the
 /// images (plus audio and video) are re-sent as one user message after the
 /// tool group — the role this API accepts media on.
-fn history_to_wire(history: &[Message]) -> Vec<Value> {
+fn history_to_wire(history: &[Message], reasoning_key: Option<&str>) -> Vec<Value> {
     let mut messages = Vec::with_capacity(history.len());
     let mut pending_media = Vec::new();
     for message in history {
         if message.role != Role::Tool {
             flush_tool_media(&mut messages, &mut pending_media);
-            messages.push(message_to_wire(message));
+            messages.push(message_to_wire(message, reasoning_key));
             continue;
         }
-        messages.push(message_to_wire(message));
+        messages.push(message_to_wire(message, reasoning_key));
         pending_media.extend(media_wire_parts(message));
     }
     flush_tool_media(&mut messages, &mut pending_media);
@@ -435,7 +522,7 @@ fn media_wire_parts(message: &Message) -> Vec<Value> {
         .collect()
 }
 
-fn message_to_wire(message: &Message) -> Value {
+fn message_to_wire(message: &Message, reasoning_key: Option<&str>) -> Value {
     match message.role {
         Role::System => json!({ "role": "system", "content": message.text() }),
         Role::User => {
@@ -479,6 +566,20 @@ fn message_to_wire(message: &Message) -> Value {
                 "role": "assistant",
                 "content": if text.is_empty() { Value::Null } else { json!(text) },
             });
+            let mut reasoning = String::new();
+            for part in &message.content {
+                if let ContentPart::Think {
+                    think, redacted, ..
+                } = part
+                    && !*redacted
+                {
+                    reasoning.push_str(think);
+                }
+            }
+            if !reasoning.is_empty() {
+                let key = reasoning_key.unwrap_or("reasoning_content");
+                value[key] = json!(reasoning);
+            }
             if !message.tool_calls.is_empty() {
                 value["tool_calls"] = Value::Array(
                     message
@@ -499,9 +600,6 @@ fn message_to_wire(message: &Message) -> Value {
             }
             value
         }
-        // Think parts are intentionally not echoed back: OpenAI-compatible
-        // reasoners (DeepSeek and friends) reject or ignore historical
-        // reasoning content.
         Role::Tool => json!({
             "role": "tool",
             "tool_call_id": message.tool_call_id.clone().unwrap_or_default(),
@@ -567,15 +665,61 @@ struct ChunkDelta {
     /// Alternative reasoning field used by some gateways.
     #[serde(default)]
     reasoning: Option<String>,
+    /// OpenRouter / gateway reasoning details array.
+    #[serde(default)]
+    reasoning_details: Option<Value>,
     #[serde(default)]
     tool_calls: Option<Vec<ChunkToolCall>>,
+    /// Any custom vendor reasoning key (configured via `reasoning_key`).
+    #[serde(flatten)]
+    extra: HashMap<String, Value>,
 }
 
 impl ChunkDelta {
-    fn reasoning(&self) -> Option<&str> {
-        self.reasoning_content
-            .as_deref()
-            .or(self.reasoning.as_deref())
+    fn reasoning(&self, reasoning_key: Option<&str>) -> Option<String> {
+        if let Some(key) = reasoning_key {
+            let from_key = match key {
+                "reasoning_content" => self.reasoning_content.clone(),
+                "reasoning" => self.reasoning.clone(),
+                "reasoning_details" => self
+                    .reasoning_details
+                    .as_ref()
+                    .and_then(extract_reasoning_value),
+                other => self.extra.get(other).and_then(extract_reasoning_value),
+            };
+            if from_key.as_deref().is_some_and(|s| !s.is_empty()) {
+                return from_key;
+            }
+        }
+        if let Some(s) = self.reasoning_content.as_deref().filter(|s| !s.is_empty()) {
+            return Some(s.to_string());
+        }
+        if let Some(s) = self.reasoning.as_deref().filter(|s| !s.is_empty()) {
+            return Some(s.to_string());
+        }
+        self.reasoning_details
+            .as_ref()
+            .and_then(extract_reasoning_value)
+    }
+}
+
+fn extract_reasoning_value(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Array(items) => {
+            let mut out = String::new();
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    out.push_str(s);
+                } else if let Some(s) = item.get("text").and_then(Value::as_str) {
+                    out.push_str(s);
+                } else if let Some(s) = item.get("summary").and_then(Value::as_str) {
+                    out.push_str(s);
+                }
+            }
+            if out.is_empty() { None } else { Some(out) }
+        }
+        _ => None,
     }
 }
 
@@ -707,7 +851,7 @@ mod tests {
             partial: None,
             origin: None,
         };
-        let wire = message_to_wire(&message);
+        let wire = message_to_wire(&message, None);
         assert_eq!(wire["role"], "user");
         assert_eq!(
             wire["content"][0],
@@ -733,14 +877,14 @@ mod tests {
             partial: None,
             origin: None,
         };
-        let wire = message_to_wire(&audio);
+        let wire = message_to_wire(&audio, None);
         assert_eq!(
             wire["content"][0],
             json!({ "type": "audio_url", "audio_url": { "url": "ms://audio-2" } })
         );
 
         // Plain text messages keep the string form.
-        let plain = message_to_wire(&Message::user("hi"));
+        let plain = message_to_wire(&Message::user("hi"), None);
         assert_eq!(plain["content"], "hi");
     }
 
@@ -821,5 +965,73 @@ mod tests {
             history[2].content[1],
             ContentPart::ImageUrl { .. }
         ));
+    }
+
+    #[test]
+    fn round_trips_thinking_content_effort_and_max_output_size() {
+        let history = vec![
+            Message::user("solve"),
+            Message::assistant(
+                vec![
+                    ContentPart::Think {
+                        think: "chain of thought".to_string(),
+                        encrypted: None,
+                        redacted: false,
+                        provider: Some("openai".to_string()),
+                    },
+                    ContentPart::Text {
+                        text: "answer".to_string(),
+                    },
+                ],
+                vec![ToolCall::new("c1", "Read", Some("{}".to_string()))],
+            ),
+        ];
+        let body = build_request_body_with_options(
+            "deepseek-reasoner",
+            "https://api.deepseek.com/v1",
+            "",
+            &[],
+            &history,
+            Some(16384),
+            Some("custom_reasoning"),
+            Some("high"),
+        );
+        assert_eq!(body["max_tokens"], 16384);
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["messages"][1]["custom_reasoning"], "chain of thought");
+
+        let off_body = build_request_body_with_options(
+            "o3-mini",
+            "https://api.deepseek.com/v1",
+            "",
+            &[],
+            &history,
+            Some(8192),
+            None,
+            Some("off"),
+        );
+        assert_eq!(off_body["max_completion_tokens"], 8192);
+        assert!(off_body.get("reasoning_effort").is_none());
+        assert_eq!(off_body["thinking"]["type"], "disabled");
+        assert_eq!(
+            off_body["messages"][1]["reasoning_content"],
+            "chain of thought"
+        );
+    }
+
+    #[test]
+    fn inbound_chunk_delta_reads_custom_reasoning_key_and_details() {
+        let custom: ChunkDelta = serde_json::from_value(json!({ "my_thought": "step 1" })).unwrap();
+        assert_eq!(
+            custom.reasoning(Some("my_thought")).as_deref(),
+            Some("step 1")
+        );
+
+        let details: ChunkDelta = serde_json::from_value(json!({
+            "reasoning_details": [{ "type": "reasoning.text", "text": "part A" }, { "summary": " part B" }]
+        }))
+        .unwrap();
+        assert_eq!(details.reasoning(None).as_deref(), Some("part A part B"));
     }
 }

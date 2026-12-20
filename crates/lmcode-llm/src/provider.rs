@@ -84,6 +84,8 @@ pub struct GenerateOptions {
     pub api_key: Option<String>,
     /// Request-scoped headers; override provider-level headers.
     pub headers: HashMap<String, String>,
+    /// Optional thinking / reasoning effort (`"off"`, `"low"`, `"medium"`, `"high"`, `"max"`).
+    pub thinking_effort: Option<String>,
 }
 
 /// Unified interface for an LLM chat provider.

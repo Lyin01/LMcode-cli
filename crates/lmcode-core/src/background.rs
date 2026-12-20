@@ -130,8 +130,9 @@ impl BackgroundTaskManager {
 
         #[cfg(windows)]
         let mut cmd = {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let mut cmd = tokio::process::Command::new("cmd");
-            cmd.args(["/C", command]);
+            cmd.args(["/C", command]).creation_flags(CREATE_NO_WINDOW);
             cmd
         };
         #[cfg(not(windows))]
@@ -494,8 +495,11 @@ unsafe extern "C" {
 pub(crate) fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();

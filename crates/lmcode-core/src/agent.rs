@@ -334,6 +334,8 @@ pub struct Agent {
     loop_control: Option<crate::config::LoopControlConfig>,
     /// Whether the active model accepts image inputs directly.
     image_in: bool,
+    /// Optional thinking/reasoning effort forwarded to providers (`"off"`, `"low"`, `"medium"`, `"high"`, `"max"`).
+    thinking_effort: Option<String>,
     /// Shared with anything that needs to steer while `run_turn` holds `&mut self`.
     steer: Arc<SteerSlot>,
     /// When true, the turn restates the desktop operating contract.
@@ -384,6 +386,7 @@ impl Agent {
             stream_idle_timeout_ms: None,
             loop_control: None,
             image_in: true,
+            thinking_effort: None,
             steer: Arc::new(SteerSlot::new()),
             computer_use_active: false,
             computer_use_injector: crate::injection::ComputerUseInjector::new(),
@@ -606,6 +609,18 @@ impl Agent {
     /// When false, attached images are saved locally and degraded into a text note.
     pub fn set_image_in(&mut self, image_in: bool) {
         self.image_in = image_in;
+    }
+
+    /// Set the per-call thinking / reasoning effort forwarded to providers.
+    pub fn set_thinking_level(&mut self, level: Option<String>) {
+        self.thinking_effort = level
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+    }
+
+    /// Current thinking / reasoning effort, when configured.
+    pub fn thinking_level(&self) -> Option<&str> {
+        self.thinking_effort.as_deref()
     }
 
     /// Apply `[loop_control]` tuning overrides from `config.toml`.
@@ -924,6 +939,13 @@ impl Agent {
         self.session.as_ref().map(|session| session.directory())
     }
 
+    /// In-memory title of the attached session, when available.
+    pub fn session_title(&self) -> Option<&str> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.state.title.as_deref())
+    }
+
     /// Update the attached session's model and write `state.json`.
     pub fn persist_model(&mut self, model: &str) -> Result<(), CoreError> {
         self.persist_with(|state| state.apply_model(model))
@@ -1123,6 +1145,15 @@ impl Agent {
             // then append volatile state at the tail so `self.system_prompt`
             // remains byte-identical across steps for KV-cache reuse.
             let mut projected = self.prepare_history(ui).await?;
+            if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                self.steer.clear();
+                self.rollback_active_turn();
+                return Ok(TurnOutcome {
+                    steps: steps - 1,
+                    interrupted: true,
+                    hit_step_limit: false,
+                });
+            }
             self.append_dynamic_injections(&mut projected).await;
 
             let mut stream_attempt = 1u32;
@@ -1162,6 +1193,15 @@ impl Agent {
                                     ui.notice("compacted conversation after context overflow")
                                         .await;
                                     continue 'step;
+                                }
+                                Ok(false) if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) => {
+                                    self.steer.clear();
+                                    self.rollback_active_turn();
+                                    return Ok(TurnOutcome {
+                                        steps: steps - 1,
+                                        interrupted: true,
+                                        hit_step_limit: false,
+                                    });
                                 }
                                 Ok(false) => {
                                     self.steer.clear();
@@ -1482,19 +1522,30 @@ impl Agent {
 
     /// Resolves when an external cancel signal fires (never, when unset).
     async fn wait_cancel(&self) {
-        if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
         match &self.cancel {
             Some(cancel) => {
+                let mut ext = std::pin::pin!(cancel.notified());
+                let mut int = std::pin::pin!(self.internal_cancel.notified());
+                // Register waiters BEFORE reading `self.cancelled` so a cancel
+                // arriving between the flag check and polling cannot be lost.
+                ext.as_mut().enable();
+                int.as_mut().enable();
+                if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 tokio::select! {
-                    () = cancel.notified() => {
+                    () = ext => {
                         self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
-                    () = self.internal_cancel.notified() => {}
+                    () = int => {}
                 }
             }
-            None => std::future::pending().await,
+            None => {
+                if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                std::future::pending().await
+            }
         }
     }
 
@@ -1571,7 +1622,11 @@ impl Agent {
         let instruction = include_str!("compaction.md");
         let prompt = format!("{instruction}\n\n<conversation>\n{rendered}\n</conversation>");
 
-        let summary = self.collect_completion(&prompt).await?;
+        let summary = tokio::select! {
+            biased;
+            () = self.wait_cancel() => return Ok(false),
+            res = self.collect_completion(&prompt) => res?,
+        };
         self.commit_compaction(split, &summary);
         Ok(true)
     }
@@ -1817,6 +1872,7 @@ impl Agent {
         let system_prompt = system_prompt.to_string();
         let tools = tools.to_vec();
         let history = history.to_vec();
+        let thinking_effort = self.thinking_effort.clone();
         chat_with_retry(
             max_attempts,
             true,
@@ -1826,9 +1882,18 @@ impl Agent {
                 let system_prompt = system_prompt.clone();
                 let tools = tools.clone();
                 let history = history.clone();
+                let thinking_effort = thinking_effort.clone();
                 async move {
                     provider
-                        .generate(&system_prompt, &tools, &history, GenerateOptions::default())
+                        .generate(
+                            &system_prompt,
+                            &tools,
+                            &history,
+                            GenerateOptions {
+                                thinking_effort,
+                                ..Default::default()
+                            },
+                        )
                         .await
                 }
             },

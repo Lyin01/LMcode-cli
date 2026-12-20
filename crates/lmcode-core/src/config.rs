@@ -197,20 +197,106 @@ pub struct RawProvider {
     /// Vertex AI: path to a service account JSON key file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials: Option<String>,
+    /// Optional custom reasoning field key for OpenAI-compatible gateways.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_key: Option<String>,
     /// Unmodeled provider keys (e.g. TS `oauth`, `auth`) preserved across save.
     #[serde(flatten)]
     pub extra: HashMap<String, toml::Value>,
 }
 
-/// Optional capability flags declared on a model alias (`[models.<alias>.capabilities]`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Optional capability flags declared on a model alias.
+///
+/// Accepts both the TypeScript/Electron array syntax (`capabilities = ["thinking", "tool_use", "image_in"]`)
+/// and the structured table syntax (`capabilities = { image_in = true, thinking = true }`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelCapabilities {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_in: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_in: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
+    /// Original capability tag list when parsed from a TOML string array,
+    /// preserved across `save_config` so TS/Electron configs round-trip cleanly.
+    pub raw_tags: Option<Vec<String>>,
+}
+
+impl Serialize for ModelCapabilities {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if let Some(tags) = &self.raw_tags {
+            return tags.serialize(serializer);
+        }
+        #[derive(Serialize)]
+        struct TableCaps {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            image_in: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            video_in: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            thinking: Option<bool>,
+        }
+        TableCaps {
+            image_in: self.image_in,
+            video_in: self.video_in,
+            thinking: self.thinking,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelCapabilities {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct CapabilitiesVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for CapabilitiesVisitor {
+            type Value = ModelCapabilities;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a capability tag array (e.g. [\"thinking\", \"image_in\"]) or a capabilities table")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut tags = Vec::new();
+                while let Some(tag) = seq.next_element::<String>()? {
+                    tags.push(tag);
+                }
+                let has = |needle: &str| tags.iter().any(|t| t.eq_ignore_ascii_case(needle));
+                Ok(ModelCapabilities {
+                    image_in: Some(has("image_in") || has("vision")),
+                    video_in: Some(has("video_in")),
+                    thinking: Some(has("thinking") || has("reasoning")),
+                    raw_tags: Some(tags),
+                })
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut caps = ModelCapabilities::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "image_in" => caps.image_in = map.next_value()?,
+                        "video_in" => caps.video_in = map.next_value()?,
+                        "thinking" => caps.thinking = map.next_value()?,
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(caps)
+            }
+        }
+
+        deserializer.deserialize_any(CapabilitiesVisitor)
+    }
 }
 
 /// One `[models."<alias>"]` entry.
@@ -228,6 +314,9 @@ pub struct RawModelAlias {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<ModelCapabilities>,
+    /// Optional custom reasoning field key overriding the provider-level setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_key: Option<String>,
     /// Unmodeled model keys (e.g. TS `thinking`, `service_tier`) preserved across save.
     #[serde(flatten)]
     pub extra: HashMap<String, toml::Value>,
@@ -601,6 +690,8 @@ pub struct ResolvedModel {
     pub max_context_size: Option<u64>,
     /// Output budget in tokens (from the model alias), when configured.
     pub max_output_size: Option<u64>,
+    /// Optional custom reasoning field key for OpenAI-compatible gateways.
+    pub reasoning_key: Option<String>,
     /// Whether this model accepts image inputs (defaults to true when unspecified).
     pub image_in: bool,
     /// Whether this model accepts video inputs (defaults to false when unspecified).
@@ -620,6 +711,8 @@ impl ResolvedModel {
             project: self.project,
             location: self.location,
             credentials: self.credentials,
+            max_output_size: self.max_output_size,
+            reasoning_key: self.reasoning_key,
         }
     }
 }
@@ -652,13 +745,14 @@ pub fn resolve_model(
             alias.max_context_size,
             alias.max_output_size,
             alias.capabilities.as_ref(),
+            alias.reasoning_key.as_deref(),
         );
     }
 
     if let Some((provider_name, model)) = requested.split_once('/')
         && let Some(provider) = config.providers.get(provider_name)
     {
-        return build_resolved(provider_name, provider, model, None, None, None, None);
+        return build_resolved(provider_name, provider, model, None, None, None, None, None);
     }
 
     if let Some(provider_name) = &config.default_provider {
@@ -666,12 +760,22 @@ pub fn resolve_model(
             .providers
             .get(provider_name)
             .ok_or_else(|| CoreError::UnknownProvider(provider_name.clone()))?;
-        return build_resolved(provider_name, provider, &requested, None, None, None, None);
+        return build_resolved(
+            provider_name,
+            provider,
+            &requested,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
     }
 
     Err(CoreError::NoProvider(requested))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_resolved(
     name: &str,
     provider: &RawProvider,
@@ -680,6 +784,7 @@ fn build_resolved(
     max_context_size: Option<u64>,
     max_output_size: Option<u64>,
     capabilities: Option<&ModelCapabilities>,
+    model_reasoning_key: Option<&str>,
 ) -> Result<ResolvedModel, CoreError> {
     if provider.enabled == Some(false) {
         return Err(CoreError::ProviderDisabled(name.to_string()));
@@ -691,6 +796,11 @@ fn build_resolved(
     }
     let provider_type = ProviderType::parse(&provider.provider_type)
         .map_err(|error| CoreError::Config(format!("provider `{name}`: {error}")))?;
+    let reasoning_key = model_reasoning_key
+        .or(provider.reasoning_key.as_deref())
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string);
     Ok(ResolvedModel {
         provider_name: name.to_string(),
         provider_type,
@@ -704,6 +814,7 @@ fn build_resolved(
         display_name: display_name.unwrap_or_else(|| format!("{name}/{model}")),
         max_context_size,
         max_output_size,
+        reasoning_key,
         image_in: capabilities.and_then(|c| c.image_in).unwrap_or(true),
         video_in: capabilities.and_then(|c| c.video_in).unwrap_or(false),
     })
@@ -712,6 +823,65 @@ fn build_resolved(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_legacy_array_capabilities_and_preserves_roundtrip() {
+        let toml_text = r#"
+default_model = "commandcode/deepseek/deepseek-v4.1-flash"
+default_provider = "commandcode"
+
+[providers.commandcode]
+type = "openai"
+api_key = "sk-test"
+base_url = "https://api.commandcode.ai/provider/v1"
+enabled = true
+
+[models."commandcode/deepseek/deepseek-v4.1-flash"]
+provider = "commandcode"
+model = "deepseek/deepseek-v4.1-flash"
+max_context_size = 1000000
+max_output_size = 32768
+capabilities = [ "thinking", "tool_use", "image_in" ]
+display_name = "DeepSeek V4.1 Flash (Command)"
+
+[models."commandcode/text-only"]
+provider = "commandcode"
+model = "text-only"
+capabilities = { image_in = false, thinking = true }
+"#;
+        let parsed = validate_config_text(Path::new("config.toml"), toml_text)
+            .expect("should parse TS array capabilities cleanly");
+        assert_eq!(parsed.models.len(), 2);
+        let m1 = &parsed.models["commandcode/deepseek/deepseek-v4.1-flash"];
+        let caps = m1.capabilities.as_ref().expect("capabilities present");
+        assert_eq!(caps.thinking, Some(true));
+        assert_eq!(caps.image_in, Some(true));
+        assert_eq!(caps.video_in, Some(false));
+        assert_eq!(
+            caps.raw_tags.as_deref(),
+            Some(
+                &[
+                    "thinking".to_string(),
+                    "tool_use".to_string(),
+                    "image_in".to_string()
+                ][..]
+            )
+        );
+
+        let resolved = resolve_model(&parsed, None).expect("default model resolves");
+        assert_eq!(resolved.display_name, "DeepSeek V4.1 Flash (Command)");
+        assert!(resolved.image_in);
+        assert!(!resolved.video_in);
+
+        let m2 = &parsed.models["commandcode/text-only"];
+        assert_eq!(
+            m2.capabilities.as_ref().and_then(|c| c.image_in),
+            Some(false)
+        );
+
+        let rendered = render_config(&parsed).expect("render roundtrip");
+        assert!(rendered.contains("tool_use"));
+    }
 
     const FIXTURE: &str = r#"
 default_thinking = true

@@ -30,6 +30,8 @@ pub struct LmcodeProvider {
     base_url: String,
     api_key: Option<String>,
     headers: HashMap<String, String>,
+    max_output_size: Option<u64>,
+    reasoning_key: Option<String>,
     client: reqwest::Client,
 }
 
@@ -101,6 +103,11 @@ impl LmcodeProvider {
             base_url,
             api_key: config.api_key,
             headers: config.headers,
+            max_output_size: config.max_output_size,
+            reasoning_key: config
+                .reasoning_key
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty()),
             client: super::build_http_client(),
         })
     }
@@ -204,7 +211,16 @@ impl ChatProvider for LmcodeProvider {
         history: &[Message],
         options: GenerateOptions,
     ) -> Result<StreamedMessage, LlmError> {
-        let mut body = openai::build_request_body(&self.model, system_prompt, tools, history);
+        let mut body = openai::build_request_body_with_options(
+            &self.model,
+            &self.base_url,
+            system_prompt,
+            tools,
+            history,
+            self.max_output_size,
+            self.reasoning_key.as_deref(),
+            options.thinking_effort.as_deref(),
+        );
         body["stream_options"] = json!({ "include_usage": true });
         if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
             for tool in tools {
@@ -240,7 +256,11 @@ impl ChatProvider for LmcodeProvider {
         }
 
         let summary = Arc::new(Mutex::new(StreamSummary::default()));
-        let parts = openai::build_parts_stream(response, Arc::clone(&summary));
+        let parts = openai::build_parts_stream_with_key(
+            response,
+            Arc::clone(&summary),
+            self.reasoning_key.clone(),
+        );
         Ok(StreamedMessage::new(parts, summary))
     }
 }

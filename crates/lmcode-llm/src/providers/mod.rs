@@ -72,6 +72,10 @@ pub struct ProviderConfig {
     pub location: Option<String>,
     /// Vertex AI: path to a service account JSON key file.
     pub credentials: Option<String>,
+    /// Optional configured output token budget (from `[models.<alias>].max_output_size`).
+    pub max_output_size: Option<u64>,
+    /// Optional custom wire field name for reasoning deltas/round-trip on OpenAI-compatible gateways.
+    pub reasoning_key: Option<String>,
 }
 
 /// Parse `retry-after-ms` or numeric `retry-after` (seconds) HTTP response

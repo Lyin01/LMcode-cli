@@ -334,14 +334,16 @@ fn is_wsl_bash_launcher(path: &Path) -> bool {
 }
 
 fn shell_command() -> tokio::process::Command {
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         for path in [
             r"C:\Program Files\Git\bin\bash.exe",
             r"C:\Program Files (x86)\Git\bin\bash.exe",
         ] {
             if std::path::Path::new(path).exists() {
                 let mut command = tokio::process::Command::new(path);
-                command.arg("-c");
+                command.arg("-c").creation_flags(CREATE_NO_WINDOW);
                 return command;
             }
         }
@@ -350,15 +352,19 @@ fn shell_command() -> tokio::process::Command {
                 let bash = entry.join("bash.exe");
                 if bash.is_file() && !is_wsl_bash_launcher(&bash) {
                     let mut command = tokio::process::Command::new(bash);
-                    command.arg("-c");
+                    command.arg("-c").creation_flags(CREATE_NO_WINDOW);
                     return command;
                 }
             }
         }
         let mut command = tokio::process::Command::new("powershell");
-        command.args(["-NoProfile", "-Command"]);
         command
-    } else {
+            .args(["-NoProfile", "-Command"])
+            .creation_flags(CREATE_NO_WINDOW);
+        command
+    }
+    #[cfg(not(windows))]
+    {
         let mut command = tokio::process::Command::new("sh");
         command.arg("-c");
         command
