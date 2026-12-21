@@ -68,6 +68,33 @@ impl ComputerUseInjector {
         self.injected_at = None;
     }
 
+    /// Reconcile remembered state when `history` is truncated by a turn rollback.
+    pub fn on_history_truncated(&mut self, history: &[Message]) {
+        if !self.injected_at.is_some_and(|idx| idx >= history.len()) {
+            return;
+        }
+        let last_idx = history.iter().rposition(|message| {
+            matches!(
+                &message.origin,
+                Some(MessageOrigin::Injection { variant: Some(variant) }) if variant == "computer_use"
+            )
+        });
+        match last_idx {
+            Some(idx) if history[idx].text() == EXIT_REMINDER => {
+                self.was_active = false;
+                self.injected_at = None;
+            }
+            Some(idx) => {
+                self.was_active = true;
+                self.injected_at = Some(idx);
+            }
+            None => {
+                self.was_active = false;
+                self.injected_at = None;
+            }
+        }
+    }
+
     pub fn inject(&mut self, active: bool, history: &mut Vec<Message>) {
         let Some(text) = self.prepare(active, history) else {
             return;
@@ -282,6 +309,17 @@ impl UserPreferencesInjector {
         self.injected_at = None;
     }
 
+    /// Reconcile cached state when `history` is truncated by a turn rollback.
+    /// Returns `true` if the tracked preference injection was removed.
+    pub fn on_history_truncated(&mut self, history_len: usize) -> bool {
+        if self.injected_at.is_some_and(|idx| idx >= history_len) {
+            self.last_injected = None;
+            self.injected_at = None;
+            return true;
+        }
+        false
+    }
+
     pub fn collect(
         &mut self,
         kind: AgentKind,
@@ -397,6 +435,7 @@ fn truncate_tail(text: &str, max_chars: usize) -> String {
 #[derive(Debug, Default)]
 pub struct PendingTasksInjector {
     has_published: bool,
+    injected_at: Option<usize>,
 }
 
 impl PendingTasksInjector {
@@ -410,6 +449,18 @@ impl PendingTasksInjector {
 
     pub fn reset(&mut self) {
         self.has_published = false;
+        self.injected_at = None;
+    }
+
+    pub fn record_injected_at(&mut self, index: usize) {
+        self.injected_at = Some(index);
+    }
+
+    pub fn on_history_truncated(&mut self, history_len: usize) {
+        if self.injected_at.is_some_and(|idx| idx >= history_len) {
+            self.has_published = false;
+            self.injected_at = None;
+        }
     }
 
     /// `render` is called only for a fresh main session that has not been briefed.
@@ -825,5 +876,48 @@ mod tests {
         );
         assert!(!pending_lines.contains("升级依赖"));
         assert!(!pending_lines.contains("回复用中文"));
+    }
+
+    #[test]
+    fn injectors_reset_when_history_truncates_past_injected_position() {
+        let mut history = vec![Message::user("first")];
+
+        let mut prefs = UserPreferencesInjector::new();
+        prefs.inject(AgentKind::Main, &mut history, Ok("- 中文回复".to_string()));
+        assert!(prefs.is_current());
+
+        let mut pending = PendingTasksInjector::new();
+        let idx = history.len();
+        assert!(
+            pending
+                .collect(AgentKind::Main, 1, || Ok("- 未完成任务".to_string()))
+                .is_some()
+        );
+        pending.record_injected_at(idx);
+        history.push(injection_message("pending", "pending_tasks"));
+        assert!(pending.has_published());
+
+        let mut cu = ComputerUseInjector::new();
+        cu.inject(true, &mut history);
+        assert_eq!(history.len(), 4);
+
+        // Simulate turn rollback truncating history back to 0.
+        history.clear();
+        assert!(prefs.on_history_truncated(history.len()));
+        assert!(!prefs.is_current());
+        pending.on_history_truncated(history.len());
+        assert!(!pending.has_published());
+        cu.on_history_truncated(&history);
+
+        // Next turn must re-inject all three cleanly.
+        prefs.inject(AgentKind::Main, &mut history, Ok("- 中文回复".to_string()));
+        assert_eq!(history.len(), 1);
+        assert!(
+            pending
+                .collect(AgentKind::Main, 1, || Ok("- 未完成任务".to_string()))
+                .is_some()
+        );
+        cu.inject(true, &mut history);
+        assert_eq!(history.len(), 2);
     }
 }

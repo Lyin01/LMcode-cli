@@ -607,7 +607,7 @@ fn view_general(app: &App) -> Element<'_, Message> {
             setting_row(
                 mode,
                 "首轮锚定引导 (Anchored Bootstrap)",
-                "首轮请求精简上下文与工具声明，稳定 DeepSeek 等模型的思维链轨迹；首轮完成后自动恢复全量工具",
+                "写入 config.toml 供 CLI / 旧版桌面端读取（当前 Rust 桌面运行时默认保留全量工具）",
                 toggler(app.anchored_bootstrap_enabled())
                     .on_toggle(Message::ToggleAnchoredBootstrap)
                     .size(22.0)
@@ -2081,7 +2081,7 @@ fn view_computer_use(app: &App) -> Element<'_, Message> {
             setting_row(
                 mode,
                 "启用电脑操作 (Computer Use)",
-                "允许 Agent 通过无障碍树与桌面驱动观察屏幕、点击按钮、输入文本与管理窗口",
+                "在 Agent 会话中启用桌面操作协议注入并保存驱动配置（需配合 MCP 桌面驱动或 agent-desktop 技能执行实际 GUI 操作）",
                 toggler(cu_enabled)
                     .on_toggle(Message::ToggleComputerUse)
                     .size(22.0)

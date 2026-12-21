@@ -333,7 +333,7 @@ fn is_wsl_bash_launcher(path: &Path) -> bool {
     lower.ends_with(r"\system32\bash.exe") || lower.contains(r"\windowsapps\bash.exe")
 }
 
-fn shell_command() -> tokio::process::Command {
+pub(crate) fn shell_command() -> tokio::process::Command {
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;

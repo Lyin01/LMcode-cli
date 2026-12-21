@@ -282,6 +282,7 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
                         id: block["id"].as_str().unwrap_or_default().to_string(),
                         name: block["name"].as_str().unwrap_or_default().to_string(),
                         arguments: None,
+                        thought_signature: None,
                         stream_index: value["index"].as_u64(),
                     })));
             } else if block["type"] == "redacted_thinking"

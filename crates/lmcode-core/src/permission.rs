@@ -100,6 +100,8 @@ fn strip_windows_verbatim(path: &str) -> String {
     }
 }
 
+const MAX_SYMLINK_DEPTH: usize = 40;
+
 /// Resolve symlinks and `..` components accurately even when the leaf or
 /// intermediate suffix does not yet exist on disk.
 ///
@@ -108,6 +110,15 @@ fn strip_windows_verbatim(path: &str) -> String {
 /// and follows dangling leaf symlinks via `read_link` so a dangling link to
 /// `.env` or `/etc/passwd` cannot escape sensitive-file or sandbox checks.
 pub fn canonicalize_for_containment(path: &str) -> String {
+    let mut visited = HashSet::new();
+    canonicalize_for_containment_inner(path, 0, &mut visited)
+}
+
+fn canonicalize_for_containment_inner(
+    path: &str,
+    depth: usize,
+    visited: &mut HashSet<std::path::PathBuf>,
+) -> String {
     let candidate = std::path::Path::new(path);
     if let Ok(canon) = std::fs::canonicalize(candidate) {
         return strip_windows_verbatim(&canon.to_string_lossy());
@@ -145,9 +156,13 @@ pub fn canonicalize_for_containment(path: &str) -> String {
                 } else if let Ok(meta) = std::fs::symlink_metadata(&current)
                     && meta.file_type().is_symlink()
                     && let Ok(link_target) = std::fs::read_link(&current)
+                    && depth < MAX_SYMLINK_DEPTH
+                    && visited.insert(current.clone())
                 {
                     // Dangling symlink: resolve its target relative to parent so
-                    // containment and sensitive-file checks inspect the real target.
+                    // containment and sensitive-file checks inspect the real target,
+                    // while guarding against cyclic symlink chains.
+                    let link_key = current.clone();
                     let target_path = if link_target.is_absolute() {
                         link_target
                     } else {
@@ -156,9 +171,13 @@ pub fn canonicalize_for_containment(path: &str) -> String {
                             .map(|p| p.join(&link_target))
                             .unwrap_or(link_target)
                     };
-                    current = std::path::PathBuf::from(canonicalize_for_containment(
+                    let resolved = canonicalize_for_containment_inner(
                         &target_path.to_string_lossy(),
-                    ));
+                        depth + 1,
+                        visited,
+                    );
+                    visited.remove(&link_key);
+                    current = std::path::PathBuf::from(resolved);
                     resolved_existing = true;
                 }
             }
@@ -414,5 +433,23 @@ mod tests {
         assert!(sensitive_file_block_in(".env", dir.path()).is_some());
         assert!(sensitive_file_block_in("../.env", &nested).is_some());
         assert!(sensitive_file_block_in("src/main.rs", dir.path()).is_none());
+    }
+
+    #[test]
+    fn canonicalize_for_containment_bounds_cyclic_symlinks_without_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("loop_a");
+        let b = dir.path().join("loop_b");
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&b, &a).is_ok()
+            && std::os::unix::fs::symlink(&a, &b).is_ok();
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&b, &a).is_ok()
+            && std::os::windows::fs::symlink_file(&a, &b).is_ok();
+        if created {
+            // Must terminate cleanly instead of recursing infinitely and overflowing the stack.
+            let resolved = canonicalize_for_containment(&a.to_string_lossy());
+            assert!(!resolved.is_empty());
+        }
     }
 }

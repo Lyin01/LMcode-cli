@@ -12,6 +12,7 @@ use crate::config::McpServerConfig;
 use crate::error::McpError;
 
 pub const DEFAULT_TOOL_TIMEOUT_MS: u64 = 60_000;
+const MAX_STDIO_LINE_BYTES: usize = 16 * 1024 * 1024;
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const CLIENT_NAME: &str = "lmcode";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -36,6 +37,9 @@ pub struct StdioMcpClient {
     job_guard: Option<WinJobGuard>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    /// Persistent cancel-safe line assembly buffer so a timeout mid-frame never
+    /// discards partial bytes and desynchronizes the JSON-RPC stream.
+    read_buf: Vec<u8>,
     next_id: u64,
     tool_timeout: Duration,
     server_name: String,
@@ -112,6 +116,7 @@ impl StdioMcpClient {
             job_guard,
             stdin,
             stdout: BufReader::new(stdout),
+            read_buf: Vec::new(),
             next_id: 1,
             tool_timeout: Duration::from_millis(
                 config.tool_timeout_ms.unwrap_or(DEFAULT_TOOL_TIMEOUT_MS),
@@ -247,30 +252,69 @@ impl StdioMcpClient {
         let mut line = serde_json::to_string(message)
             .map_err(|error| McpError::Protocol(format!("failed to serialize request: {error}")))?;
         line.push('\n');
-        self.stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|error| McpError::Io(error.to_string()))?;
-        self.stdin
-            .flush()
-            .await
-            .map_err(|error| McpError::Io(error.to_string()))?;
-        Ok(())
+        let write_fut = async {
+            self.stdin.write_all(line.as_bytes()).await?;
+            self.stdin.flush().await
+        };
+        match tokio::time::timeout(self.tool_timeout, write_fut).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(McpError::Io(error.to_string())),
+            Err(_) => Err(McpError::Timeout {
+                server: self.server_name.clone(),
+                ms: self.tool_timeout.as_millis() as u64,
+            }),
+        }
     }
 
     async fn read_line_until(
         &mut self,
         deadline: tokio::time::Instant,
     ) -> Result<String, McpError> {
-        let mut line = String::new();
-        match tokio::time::timeout_at(deadline, self.stdout.read_line(&mut line)).await {
-            Ok(Ok(0)) => Err(McpError::Disconnected(self.server_name.clone())),
-            Ok(Ok(_)) => Ok(line),
-            Ok(Err(error)) => Err(McpError::Io(error.to_string())),
-            Err(_) => Err(McpError::Timeout {
-                server: self.server_name.clone(),
-                ms: self.tool_timeout.as_millis() as u64,
-            }),
+        loop {
+            if let Some(nl) = self.read_buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = self.read_buf.drain(..=nl).collect();
+                return Ok(String::from_utf8_lossy(&line_bytes).into_owned());
+            }
+            if self.read_buf.len() > MAX_STDIO_LINE_BYTES {
+                self.read_buf.clear();
+                return Err(McpError::Protocol(format!(
+                    "stdio frame from `{}` exceeded {MAX_STDIO_LINE_BYTES} bytes limit",
+                    self.server_name
+                )));
+            }
+            let consumed = match tokio::time::timeout_at(deadline, self.stdout.fill_buf()).await {
+                Ok(Ok(buf)) => {
+                    if buf.is_empty() {
+                        if !self.read_buf.is_empty() {
+                            let tail = std::mem::take(&mut self.read_buf);
+                            return Ok(String::from_utf8_lossy(&tail).into_owned());
+                        }
+                        return Err(McpError::Disconnected(self.server_name.clone()));
+                    }
+                    let take = buf
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map(|p| p + 1)
+                        .unwrap_or(buf.len());
+                    if self.read_buf.len().saturating_add(take) > MAX_STDIO_LINE_BYTES {
+                        self.read_buf.clear();
+                        return Err(McpError::Protocol(format!(
+                            "stdio frame from `{}` exceeded {MAX_STDIO_LINE_BYTES} bytes limit",
+                            self.server_name
+                        )));
+                    }
+                    self.read_buf.extend_from_slice(&buf[..take]);
+                    take
+                }
+                Ok(Err(error)) => return Err(McpError::Io(error.to_string())),
+                Err(_) => {
+                    return Err(McpError::Timeout {
+                        server: self.server_name.clone(),
+                        ms: self.tool_timeout.as_millis() as u64,
+                    });
+                }
+            };
+            self.stdout.consume(consumed);
         }
     }
 }

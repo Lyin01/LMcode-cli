@@ -454,22 +454,26 @@ const token = new URLSearchParams(location.search).get('token') || '';
 const authHeaders = { 'Authorization': 'Bearer ' + token };
 const log = document.getElementById('log');
 let cur = null;
+let pendingApprovalSid = null;
 function add(text, cls='msg'){ const d=document.createElement('div'); d.className=cls; d.textContent=text; log.appendChild(d); log.scrollTop=log.scrollHeight; return d; }
-fetch('/api/state', { headers: authHeaders }).then(r=>r.ok?r.json():Promise.reject(r.status)).then(s=>{ document.getElementById('meta').textContent=(s.model||'')+' · '+(s.sessionId||''); }).catch(()=>{ document.getElementById('meta').textContent='未认证（请扫码访问）'; });
+function loadState(){ fetch('/api/state', { headers: authHeaders }).then(r=>r.ok?r.json():Promise.reject(r.status)).then(s=>{ document.getElementById('meta').textContent=(s.model||'')+' · '+(s.sessionId||''); }).catch(()=>{ document.getElementById('meta').textContent='未认证（请扫码访问）'; }); }
+loadState();
 const es = new EventSource('/api/events?token='+encodeURIComponent(token));
+es.onopen = ()=>{ loadState(); };
+es.onerror = ()=>{ document.getElementById('meta').textContent='连接已断开（请检查网络或重新扫码）'; };
 es.onmessage = (e)=>{
   try {
     const ev = JSON.parse(e.data);
     if (ev.type === 'text_delta') { if (!cur) cur = add(''); cur.textContent += ev.delta; log.scrollTop=log.scrollHeight; }
     else if (ev.type === 'turn_done') { cur = null; }
-    else if (ev.type === 'approval') { document.getElementById('approve').style.display='flex'; document.getElementById('approve-text').textContent='请求批准工具: '+ev.tool; }
-    else if (ev.type === 'approval_resolved') { document.getElementById('approve').style.display='none'; }
+    else if (ev.type === 'approval') { pendingApprovalSid = ev.session_id || null; document.getElementById('approve').style.display='flex'; document.getElementById('approve-text').textContent='请求批准工具: '+ev.tool; }
+    else if (ev.type === 'approval_resolved') { pendingApprovalSid = null; document.getElementById('approve').style.display='none'; }
     else if (ev.type === 'tool_start') { cur = null; add('⚙ '+ev.tool+': '+ev.summary, 'msg sys'); }
     else if (ev.type === 'error') { cur = null; add(ev.message || '执行失败', 'msg err'); }
   } catch {}
 };
-function send(e){ e.preventDefault(); const v=document.getElementById('inp').value.trim(); if(!v) return; document.getElementById('inp').value=''; add('你: '+v); cur=null; fetch('/api/message',{method:'POST',headers:{...authHeaders,'Content-Type':'application/json'},body:JSON.stringify({text:v})}); }
-function act(allow){ document.getElementById('approve').style.display='none'; fetch('/api/approve',{method:'POST',headers:{...authHeaders,'Content-Type':'application/json'},body:JSON.stringify({allow})}); }
+function send(e){ e.preventDefault(); const v=document.getElementById('inp').value.trim(); if(!v) return; document.getElementById('inp').value=''; add('你: '+v); cur=null; fetch('/api/message',{method:'POST',headers:{...authHeaders,'Content-Type':'application/json'},body:JSON.stringify({text:v})}).then(r=>{ if(!r.ok) add('消息发送失败 ('+r.status+')，请确认连接与认证状态','msg err'); }).catch(()=>{ add('消息发送失败：无法连接到桌面端','msg err'); }); }
+function act(allow){ const sid = pendingApprovalSid; pendingApprovalSid = null; document.getElementById('approve').style.display='none'; fetch('/api/approve',{method:'POST',headers:{...authHeaders,'Content-Type':'application/json'},body:JSON.stringify({allow, session_id: sid})}).then(r=>{ if(!r.ok) add('审批响应失败 ('+r.status+')','msg err'); }).catch(()=>{ add('审批响应失败：网络已断开','msg err'); }); }
 </script>
 </body>
 </html>"#;

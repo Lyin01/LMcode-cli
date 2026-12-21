@@ -46,13 +46,44 @@ enum UsageQuery {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsageHost {
+    DeepSeek,
+    MoonshotCn,
+    MoonshotAi,
+    KimiCode,
+    OpenCodeGo,
+}
+
+/// Strictly classify a provider `base_url` by parsing it and checking `https`
+/// plus exact hostname — never matching substrings in paths or query params.
+pub(crate) fn classify_usage_host(base_url: &str) -> Option<UsageHost> {
+    let url = reqwest::Url::parse(base_url.trim()).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    match url.host_str()?.to_ascii_lowercase().as_str() {
+        "api.deepseek.com" => Some(UsageHost::DeepSeek),
+        "api.moonshot.cn" => Some(UsageHost::MoonshotCn),
+        "api.moonshot.ai" => Some(UsageHost::MoonshotAi),
+        "api.kimi.com" => Some(UsageHost::KimiCode),
+        "opencode.ai" | "api.opencode.ai" => Some(UsageHost::OpenCodeGo),
+        _ => None,
+    }
+}
+
 pub async fn fetch_provider_usage(raw: &RawConfig) -> ProviderUsageSnapshot {
-    let client = reqwest::Client::builder()
+    let Ok(client) = reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("LMCODE-Desktop/{}", env!("CARGO_PKG_VERSION")))
         .build()
-        .unwrap_or_default();
+    else {
+        return ProviderUsageSnapshot {
+            entries: Vec::new(),
+            fetched_at: chrono::Local::now().format("%H:%M:%S").to_string(),
+        };
+    };
 
     let mut keys: Vec<String> = raw.providers.keys().cloned().collect();
     keys.sort();
@@ -68,37 +99,33 @@ pub async fn fetch_provider_usage(raw: &RawConfig) -> ProviderUsageSnapshot {
         let Some(api_key) = resolve_provider_key(provider) else {
             continue;
         };
-        let base = provider
-            .base_url
-            .as_deref()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if base.contains("api.deepseek.com") {
-            queries.push(UsageQuery::DeepSeek {
+        let Some(host) = classify_usage_host(provider.base_url.as_deref().unwrap_or_default())
+        else {
+            continue;
+        };
+        match host {
+            UsageHost::DeepSeek => queries.push(UsageQuery::DeepSeek {
                 provider_id,
                 api_key,
-            });
-        } else if base.contains("api.moonshot.cn") || base.contains("api.moonshot.ai") {
-            let host = if base.contains("api.moonshot.ai") {
-                "https://api.moonshot.ai"
-            } else {
-                "https://api.moonshot.cn"
-            };
-            queries.push(UsageQuery::Moonshot {
+            }),
+            UsageHost::MoonshotCn => queries.push(UsageQuery::Moonshot {
                 provider_id,
-                host,
+                host: "https://api.moonshot.cn",
                 api_key,
-            });
-        } else if base.contains("api.kimi.com") {
-            queries.push(UsageQuery::KimiCode {
+            }),
+            UsageHost::MoonshotAi => queries.push(UsageQuery::Moonshot {
+                provider_id,
+                host: "https://api.moonshot.ai",
+                api_key,
+            }),
+            UsageHost::KimiCode => queries.push(UsageQuery::KimiCode {
                 provider_id,
                 api_key,
-            });
-        } else if base.contains("opencode.ai") {
-            queries.push(UsageQuery::OpenCodeGo {
+            }),
+            UsageHost::OpenCodeGo => queries.push(UsageQuery::OpenCodeGo {
                 provider_id,
                 api_key,
-            });
+            }),
         }
     }
 
@@ -329,5 +356,44 @@ fn err_entry(provider_id: &str, label: &str, msg: &str) -> ProviderUsageEntry {
         label: label.to_string(),
         summary: format!("查询失败: {msg}"),
         is_error: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_usage_host_requires_https_and_exact_hostname() {
+        assert_eq!(
+            classify_usage_host("https://api.deepseek.com/v1"),
+            Some(UsageHost::DeepSeek)
+        );
+        assert_eq!(
+            classify_usage_host("https://api.moonshot.cn/v1"),
+            Some(UsageHost::MoonshotCn)
+        );
+        assert_eq!(
+            classify_usage_host("https://api.moonshot.ai/v1"),
+            Some(UsageHost::MoonshotAi)
+        );
+        assert_eq!(
+            classify_usage_host("https://api.kimi.com/coding/v1"),
+            Some(UsageHost::KimiCode)
+        );
+        assert_eq!(
+            classify_usage_host("https://opencode.ai/zen/go/v1"),
+            Some(UsageHost::OpenCodeGo)
+        );
+        // Relay / proxy / HTTP URLs containing vendor domains in path or subdomain must be rejected!
+        assert_eq!(
+            classify_usage_host("https://evil.example/api.deepseek.com/v1"),
+            None
+        );
+        assert_eq!(
+            classify_usage_host("https://api.deepseek.com.evil.example/v1"),
+            None
+        );
+        assert_eq!(classify_usage_host("http://api.deepseek.com/v1"), None);
     }
 }

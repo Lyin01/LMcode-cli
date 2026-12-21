@@ -671,6 +671,7 @@ pub fn parse_wire_jsonl(wire_path: &Path) -> ParsedWire {
                                 id,
                                 name,
                                 arguments: Some(args),
+                                thought_signature: None,
                                 stream_index: None,
                             });
                         }

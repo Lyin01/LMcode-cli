@@ -217,7 +217,11 @@ fn detect_file_type(path: &str, header: &[u8]) -> FileType {
     if matches!(
         extension.as_str(),
         "txt" | "md" | "rs" | "ts" | "js" | "json" | "toml" | "py" | "html" | "css" | "csv"
-    ) || (!header.contains(&0) && std::str::from_utf8(header).is_ok())
+    ) || (!header.contains(&0)
+        && match std::str::from_utf8(header) {
+            Ok(_) => true,
+            Err(err) => err.error_len().is_none(),
+        })
     {
         return FileType {
             kind: MediaKind::Text,
@@ -732,5 +736,20 @@ mod tests {
         ];
         assert_eq!(sniff_image_dimensions(&jpeg), Some((320, 240)));
         assert_eq!(escape_xml_attr(r#"a&b"c<d>e"#), "a&amp;b&quot;c&lt;d&gt;e");
+    }
+
+    #[test]
+    fn utf8_multibyte_char_split_across_header_boundary_is_still_text() {
+        // 511 ASCII bytes + first 1 byte of a 3-byte Chinese character '中' (0xE4 0xB8 0xAD).
+        let mut header = vec![b'a'; 511];
+        header.push(0xE4);
+        assert_eq!(
+            classify_for_read("notes.conf", &header),
+            ReadFileClass::Text
+        );
+
+        // Truly invalid UTF-8 mid-buffer must still classify as Binary.
+        let bad = [b'a', b'b', 0xFF, 0xFE, b'c'];
+        assert_eq!(classify_for_read("blob.bin", &bad), ReadFileClass::Binary);
     }
 }

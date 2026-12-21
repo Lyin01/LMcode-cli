@@ -193,6 +193,7 @@ async fn parallel_concurrent_safe_tools_execute_in_parallel_and_preserve_order()
                 id: format!("c{i}"),
                 name: "SlowRead".to_string(),
                 arguments: Some(format!(r#"{{"id":{i}}}"#)),
+                thought_signature: None,
                 stream_index: Some(i),
             })
         })
@@ -341,6 +342,7 @@ async fn kv_cache_prefix_stays_static_and_idle_state_gated_tools_are_omitted() {
                 id: "call_plan".to_string(),
                 name: "EnterPlanMode".to_string(),
                 arguments: Some("{}".to_string()),
+                thought_signature: None,
                 stream_index: Some(0),
             })],
             vec![StreamedMessagePart::Content(ContentPart::Text {

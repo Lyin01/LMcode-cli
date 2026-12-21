@@ -188,7 +188,7 @@ pub fn decide(request: &PermissionRequest<'_>, state: &PermissionState) -> Permi
     if let Some(decision) = user_rule(request, state, RuleDecision::Deny) {
         return decision;
     }
-    if let Some(decision) = mcp_tool_policy(request, state) {
+    if let Some(decision) = mcp_tool_policy_blocked(request) {
         return decision;
     }
     if let Some(decision) = file_sandbox(request, state) {
@@ -204,6 +204,9 @@ pub fn decide(request: &PermissionRequest<'_>, state: &PermissionState) -> Permi
         if let Some(decision) = cwd_outside_write_ask(request, state) {
             return decision;
         }
+    }
+    if let Some(decision) = mcp_tool_policy_allow_or_ask(request, state) {
+        return decision;
     }
     if state.mode == PermissionMode::Auto {
         return PermissionDecision::approve();
@@ -284,16 +287,23 @@ fn plan_mode_guard(
     None
 }
 
-fn mcp_tool_policy(
+fn mcp_tool_policy_blocked(request: &PermissionRequest<'_>) -> Option<PermissionDecision> {
+    if request.mcp_policy == Some(lmcode_mcp::McpToolPolicyMode::Blocked) {
+        return Some(PermissionDecision::deny(format!(
+            "MCP tool \"{}\" is blocked by server toolPolicy. Change its policy to ask or allow before invoking it.",
+            request.tool_name
+        )));
+    }
+    None
+}
+
+fn mcp_tool_policy_allow_or_ask(
     request: &PermissionRequest<'_>,
     state: &PermissionState,
 ) -> Option<PermissionDecision> {
     let mode = request.mcp_policy?;
     match mode {
-        lmcode_mcp::McpToolPolicyMode::Blocked => Some(PermissionDecision::deny(format!(
-            "MCP tool \"{}\" is blocked by server toolPolicy. Change its policy to ask or allow before invoking it.",
-            request.tool_name
-        ))),
+        lmcode_mcp::McpToolPolicyMode::Blocked => None,
         lmcode_mcp::McpToolPolicyMode::Allow => {
             if state.plan_active {
                 None
@@ -1109,5 +1119,33 @@ mod tests {
         let mut plan = manual;
         plan.plan_active = true;
         assert_eq!(decide(&req, &plan).kind, PermissionOutcome::Ask);
+
+        // MCP `Allow` must NEVER bypass a restrictive file sandbox (ReadOnly / WorkspaceWrite).
+        let mut unrestricted_mcp = request("mcp__srv__exec", &[], true);
+        unrestricted_mcp.mcp_policy = Some(lmcode_mcp::McpToolPolicyMode::Allow);
+        assert_eq!(
+            decide(
+                &unrestricted_mcp,
+                &state(PermissionMode::Manual, FileSandboxMode::ReadOnly)
+            )
+            .kind,
+            PermissionOutcome::Deny
+        );
+        assert_eq!(
+            decide(
+                &unrestricted_mcp,
+                &state(PermissionMode::Manual, FileSandboxMode::WorkspaceWrite)
+            )
+            .kind,
+            PermissionOutcome::Deny
+        );
+        assert_eq!(
+            decide(
+                &unrestricted_mcp,
+                &state(PermissionMode::Manual, FileSandboxMode::FullAccess)
+            )
+            .kind,
+            PermissionOutcome::Approve
+        );
     }
 }

@@ -207,8 +207,8 @@ impl Session {
                 .find(|message| message.is_real_user_prompt())
         {
             let text = first_user.text();
-            if !text.trim().is_empty() {
-                self.state.title = Some(text.chars().take(TITLE_MAX_CHARS).collect());
+            if let Some(derived) = derive_auto_title(&text) {
+                self.state.title = Some(derived);
             } else if first_user.content.iter().any(|part| {
                 matches!(
                     part,
@@ -296,6 +296,23 @@ impl SessionStore {
         self.root.join(encode_workdir_key(work_dir))
     }
 
+    /// Fallback scan across all workdir buckets when a session's stored bucket
+    /// differs from `work_dir` (e.g. after worktree switch or path normalization).
+    fn find_dir_by_id(&self, id: &str) -> Option<PathBuf> {
+        let entries = std::fs::read_dir(&self.root).ok()?;
+        for entry in entries.flatten() {
+            let bucket = entry.path();
+            if !bucket.is_dir() {
+                continue;
+            }
+            let candidate = bucket.join(id);
+            if candidate.join(STATE_FILE).is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
     /// Create a fresh session for `work_dir` and persist its state.
     pub fn create(&self, work_dir: &Path, model: &str) -> Result<Session, CoreError> {
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -346,7 +363,14 @@ impl SessionStore {
     /// Load a session by id.
     pub fn load(&self, work_dir: &Path, id: &str) -> Result<Session, CoreError> {
         validate_session_id(id)?;
-        let dir = self.bucket_dir(work_dir).join(id);
+        let primary = self.bucket_dir(work_dir).join(id);
+        let dir = if primary.join(STATE_FILE).is_file() {
+            primary
+        } else if let Some(found) = self.find_dir_by_id(id) {
+            found
+        } else {
+            primary
+        };
         let state_path = dir.join(STATE_FILE);
         let state_text = std::fs::read_to_string(&state_path).map_err(|error| {
             CoreError::Session(format!(
@@ -414,7 +438,14 @@ impl SessionStore {
     /// Remove the session directory. A session that is already gone is success.
     pub fn delete(&self, work_dir: &Path, id: &str) -> Result<(), CoreError> {
         validate_session_id(id)?;
-        let dir = self.bucket_dir(work_dir).join(id);
+        let primary = self.bucket_dir(work_dir).join(id);
+        let dir = if primary.exists() {
+            primary
+        } else if let Some(found) = self.find_dir_by_id(id) {
+            found
+        } else {
+            primary
+        };
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -601,6 +632,58 @@ fn read_states(bucket: &Path) -> Vec<SessionState> {
     }
     states.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     states
+}
+
+fn derive_auto_title(raw: &str) -> Option<String> {
+    let mut first_attachment_name: Option<String> = None;
+    let mut had_attachment = false;
+    let mut rest = raw;
+    loop {
+        let trimmed = rest.trim_start();
+        let close_tag = if trimmed.starts_with("<attached_document ") {
+            "</attached_document>"
+        } else if trimmed.starts_with("<attached_file ") {
+            "</attached_file>"
+        } else {
+            break;
+        };
+        let Some(open_end) = trimmed.find('>') else {
+            break;
+        };
+        let Some(close_pos) = trimmed[open_end + 1..].find(close_tag) else {
+            break;
+        };
+        had_attachment = true;
+        if first_attachment_name.is_none() {
+            let header = &trimmed[..open_end];
+            if let Some(start) = header.find("name=\"") {
+                let after = &header[start + 6..];
+                if let Some(end) = after.find('"') {
+                    let name = after[..end].trim();
+                    if !name.is_empty() {
+                        first_attachment_name = Some(name.to_string());
+                    }
+                }
+            }
+        }
+        rest = &trimmed[open_end + 1 + close_pos + close_tag.len()..];
+    }
+    let prose = rest.trim();
+    if !prose.is_empty() {
+        return Some(prose.chars().take(TITLE_MAX_CHARS).collect());
+    }
+    if let Some(name) = first_attachment_name {
+        return Some(
+            format!("[附件] {name}")
+                .chars()
+                .take(TITLE_MAX_CHARS)
+                .collect(),
+        );
+    }
+    if had_attachment {
+        return Some("(附件)".to_string());
+    }
+    None
 }
 
 fn read_messages(dir: &Path) -> Result<Vec<Message>, CoreError> {
@@ -897,5 +980,46 @@ mod tests {
 
         assert!(store.load(work_dir.path(), &session.state.id).is_err());
         assert!(store.list(work_dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn load_rename_delete_fallback_across_buckets_and_strip_attachment_title() {
+        let root = tempfile::tempdir().unwrap();
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let store = SessionStore::with_root(root.path());
+
+        let mut session = store.create(dir_a.path(), "m").unwrap();
+        let id = session.id().to_string();
+        let msg = Message::user(
+            "<attached_document name=\"spec.pdf\" format=\"PDF\">\nHuge PDF text\n</attached_document>\n\n帮我总结要点",
+        );
+        session.save(&[msg]).unwrap();
+        assert_eq!(session.state.title.as_deref(), Some("帮我总结要点"));
+
+        // Attachment-only prompt derives `[附件] <name>` instead of `<attached_document...`.
+        let mut att_only = store.create(dir_a.path(), "m").unwrap();
+        att_only
+            .save(&[Message::user(
+                "<attached_file name=\"report.csv\">\na,b\n1,2\n</attached_file>",
+            )])
+            .unwrap();
+        assert_eq!(att_only.state.title.as_deref(), Some("[附件] report.csv"));
+
+        // Passing a different work_dir still resolves via `find_dir_by_id` for load, rename, and delete!
+        let loaded = store.load(dir_b.path(), &id).unwrap();
+        assert_eq!(loaded.id(), id);
+        store.rename(dir_b.path(), &id, "跨目录重命名").unwrap();
+        assert_eq!(
+            store
+                .load(dir_a.path(), &id)
+                .unwrap()
+                .state
+                .title
+                .as_deref(),
+            Some("跨目录重命名")
+        );
+        store.delete(dir_b.path(), &id).unwrap();
+        assert!(store.load(dir_a.path(), &id).is_err());
     }
 }

@@ -44,9 +44,21 @@ pub const CHAT_SCROLL_ID: &str = "lmcode-chat-scroll";
 pub const TERMINAL_SCROLL_ID: &str = "lmcode-terminal-scroll";
 pub const COMPOSER_ID: &str = "lmcode-composer";
 pub const CMD_PALETTE_INPUT_ID: &str = "lmcode-cmd-palette-input";
+pub const CMD_PALETTE_SCROLL_ID: &str = "lmcode-cmd-palette-scroll";
+pub const SLASH_PALETTE_SCROLL_ID: &str = "lmcode-slash-palette-scroll";
 pub const CHAT_SEARCH_INPUT_ID: &str = "lmcode-chat-search-input";
 pub const INLINE_TITLE_INPUT_ID: &str = "lmcode-inline-title-input";
 pub const SETTINGS_SCROLL_ID: &str = "lmcode-settings-scroll";
+
+/// Stable confirmation key for 2-click Git hunk discard safety.
+pub fn git_hunk_confirm_key(patch: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in patch.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("git-hunk-discard:{hash:016x}:{}", patch.len())
+}
 
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/plan", "切换 Plan 只读规划模式"),
@@ -364,6 +376,9 @@ pub enum ChatEntry {
         text: String,
         attachment_labels: Vec<String>,
         image_handles: Vec<image::Handle>,
+        /// True when the corresponding backend turn failed or was cancelled at step 0
+        /// and rolled back in `Agent::history`, so `EditResend` won't over-undo earlier turns.
+        rolled_back: bool,
     },
     Assistant {
         raw_text: String,
@@ -402,6 +417,7 @@ impl ChatEntry {
                     },
                     attachment_labels,
                     image_handles: Vec::new(),
+                    rolled_back: false,
                 }
             }
             "tool" => Self::ToolCall {
@@ -643,6 +659,7 @@ pub enum Message {
     GitStageFile(String, bool),
     GitStageAll(bool),
     GitHunkAction(DiffSectionKind, String, HunkAction),
+    ArmGitHunkDiscard(DiffSectionKind, String),
     ArmGitDiscardFile(String, bool),
     GitDiscardFile(String, bool),
     GitCommitMsgChanged(String),
@@ -870,6 +887,9 @@ pub struct App {
     pub pending_question: Option<PendingQuestionState>,
     /// Live background session buffers (running, waiting, or warm-cached) keyed by `session_id`.
     pub bg_sessions: HashMap<String, BackgroundSessionBuffer>,
+    /// Tombstones for sessions deleted during this process so late in-flight
+    /// `RuntimeEvent`s can never resurrect them in `bg_sessions` or the sidebar.
+    pub deleted_sessions: HashSet<String>,
     pub slash_palette_open: bool,
     pub slash_selected_idx: usize,
     pub prompt_history: Vec<String>,

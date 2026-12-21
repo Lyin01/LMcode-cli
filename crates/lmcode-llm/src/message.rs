@@ -92,6 +92,13 @@ pub struct ToolCall {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments: Option<String>,
+    /// Optional Gemini/Vertex thought signature attached to a `functionCall` part.
+    #[serde(
+        default,
+        rename = "thoughtSignature",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub thought_signature: Option<String>,
     /// Provider streaming index used to route argument deltas to the correct
     /// parallel tool call. Internal — never serialized.
     #[serde(skip)]
@@ -105,6 +112,7 @@ impl ToolCall {
             id: id.into(),
             name: name.into(),
             arguments,
+            thought_signature: None,
             stream_index: None,
         }
     }

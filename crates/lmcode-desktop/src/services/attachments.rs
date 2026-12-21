@@ -20,7 +20,9 @@ pub enum AttachmentKind {
     Image {
         mime: String,
         data_url: String,
-        preview_bytes: Vec<u8>,
+        /// Cached GPU texture handle created once on load/paste so `view_composer`
+        /// never re-decodes & re-uploads image bytes on every redraw frame.
+        preview_handle: iced::widget::image::Handle,
     },
     Document {
         format: String,
@@ -154,6 +156,7 @@ pub fn load_attachment_from_path(path: &Path) -> Result<PendingAttachment, Strin
         let mime = sniff_image_mime(&bytes)
             .ok_or_else(|| format!("文件 {name} 不是有效的 PNG/JPEG/GIF/WebP 图片"))?;
         let data_url = format!("data:{mime};base64,{}", encode_base64(&bytes));
+        let preview_handle = iced::widget::image::Handle::from_bytes(bytes);
         return Ok(PendingAttachment {
             id,
             name,
@@ -162,7 +165,7 @@ pub fn load_attachment_from_path(path: &Path) -> Result<PendingAttachment, Strin
             kind: AttachmentKind::Image {
                 mime: mime.to_string(),
                 data_url,
-                preview_bytes: bytes,
+                preview_handle,
             },
         });
     }
@@ -258,6 +261,7 @@ pub fn read_clipboard_image() -> Result<Option<PendingAttachment>, String> {
     let timestamp = chrono::Local::now().format("%H%M%S");
     let name = format!("clipboard-{timestamp}.png");
     let data_url = format!("data:image/png;base64,{}", encode_base64(&png_bytes));
+    let preview_handle = iced::widget::image::Handle::from_bytes(png_bytes);
     Ok(Some(PendingAttachment {
         id: uuid::Uuid::new_v4().to_string(),
         name,
@@ -266,7 +270,7 @@ pub fn read_clipboard_image() -> Result<Option<PendingAttachment>, String> {
         kind: AttachmentKind::Image {
             mime: "image/png".to_string(),
             data_url,
-            preview_bytes: png_bytes,
+            preview_handle,
         },
     }))
 }

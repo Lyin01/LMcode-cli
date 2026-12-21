@@ -553,10 +553,21 @@ pub async fn discard_file(work_dir: &Path, path: &str, is_untracked: bool) -> Re
         return Ok(());
     }
     let (ok2, _, stderr) = run_git(work_dir, &["checkout", "--", path], None).await?;
-    if !ok2 {
-        return Err(stderr.trim().to_string());
+    if ok2 {
+        return Ok(());
     }
-    Ok(())
+    // Staged new file (`A `): absent from HEAD, so remove from both index and worktree.
+    let (ok3, _, _) = run_git(work_dir, &["rm", "-f", "--", path], None).await?;
+    if ok3 {
+        return Ok(());
+    }
+    // Fallback for unborn HEAD: unstage and remove from disk.
+    let (ok4, _, _) = run_git(work_dir, &["reset", "HEAD", "--", path], None).await?;
+    let target = work_dir.join(path);
+    if ok4 && (!target.exists() || std::fs::remove_file(&target).is_ok()) {
+        return Ok(());
+    }
+    Err(stderr.trim().to_string())
 }
 
 pub async fn commit_changes(work_dir: &Path, message: &str) -> Result<String, String> {
@@ -617,7 +628,11 @@ pub fn parse_worktree_porcelain(output: &str) -> Vec<WorktreeEntry> {
 
 pub async fn add_worktree(work_dir: &Path, branch: &str) -> Result<PathBuf, String> {
     let branch = branch.trim();
-    if branch.is_empty() || branch.contains("..") || branch.contains(' ') {
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || branch.contains("..")
+        || branch.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return Err("无效的分支名称".to_string());
     }
     let slug: String = branch
@@ -658,7 +673,7 @@ pub async fn add_worktree(work_dir: &Path, branch: &str) -> Result<PathBuf, Stri
 pub async fn remove_worktree(work_dir: &Path, target_path: &str) -> Result<(), String> {
     let (ok, _, stderr) = run_git(
         work_dir,
-        &["worktree", "remove", "--force", target_path],
+        &["worktree", "remove", "--force", "--", target_path],
         None,
     )
     .await?;
@@ -702,5 +717,14 @@ mod tests {
         assert!(!diff_header_is_binary(text_diff));
         let bin_diff = "diff --git a/a.png b/a.png\nBinary files a/a.png and b/a.png differ\n";
         assert!(diff_header_is_binary(bin_diff));
+    }
+
+    #[tokio::test]
+    async fn add_worktree_rejects_flag_injection_branch_names() {
+        let dir = Path::new(".");
+        assert!(add_worktree(dir, "--detach").await.is_err());
+        assert!(add_worktree(dir, "-b").await.is_err());
+        assert!(add_worktree(dir, "feat\nline2").await.is_err());
+        assert!(add_worktree(dir, "a..b").await.is_err());
     }
 }

@@ -7,7 +7,7 @@ use iced::{Alignment, Element, Length};
 
 use crate::services::git::{DiffHunk, DiffSectionKind, GitChangeKind, HunkAction};
 use crate::services::window_state::normalize_project_key;
-use crate::state::{App, GitTab, Message};
+use crate::state::{App, GitTab, Message, git_hunk_confirm_key};
 use crate::theme;
 use crate::views::{icon_tooltip, status_pill, tab_chip, truncate_chars, truncate_display_width};
 
@@ -357,6 +357,7 @@ fn view_hunk<'a>(
             );
         }
         DiffSectionKind::Unstaged => {
+            let hunk_armed = app.is_confirm_armed(&git_hunk_confirm_key(&hunk.patch));
             action_row = action_row
                 .push(
                     button(text("暂存块").size(11))
@@ -369,14 +370,17 @@ fn view_hunk<'a>(
                         )),
                 )
                 .push(
-                    button(text("丢弃块").size(11))
-                        .padding([2, 7])
-                        .style(theme::danger_button(mode))
-                        .on_press(Message::GitHunkAction(
-                            section,
-                            hunk.patch.clone(),
-                            HunkAction::Discard,
-                        )),
+                    button(
+                        text(if hunk_armed {
+                            "确认丢弃?"
+                        } else {
+                            "丢弃块"
+                        })
+                        .size(11),
+                    )
+                    .padding([2, 7])
+                    .style(theme::danger_button(mode))
+                    .on_press(Message::ArmGitHunkDiscard(section, hunk.patch.clone())),
                 );
         }
     }
@@ -445,7 +449,12 @@ fn view_worktrees(app: &App) -> Element<'_, Message> {
                 .color(t.text_muted),
         );
     } else {
-        let current_key = normalize_project_key(&app.snapshot.work_dir.to_string_lossy());
+        let current_root = app
+            .git_repo
+            .root
+            .as_deref()
+            .unwrap_or(&app.snapshot.work_dir);
+        let current_key = normalize_project_key(&current_root.to_string_lossy());
         for (wt_idx, wt) in app.worktrees.iter().enumerate() {
             let branch = wt.branch.clone().unwrap_or_else(|| "detached".to_string());
             let is_current = normalize_project_key(&wt.path) == current_key;

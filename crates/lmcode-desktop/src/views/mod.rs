@@ -22,7 +22,7 @@ use iced::{Alignment, Border, Color, Element, Length, Padding, Pixels};
 use lmcode_core::config::PermissionMode;
 
 use crate::services::window_state::normalize_project_key;
-use crate::state::{App, CMD_PALETTE_INPUT_ID, Message, RightPanel};
+use crate::state::{App, CMD_PALETTE_INPUT_ID, CMD_PALETTE_SCROLL_ID, Message, RightPanel};
 use crate::theme::{self, ThemeMode};
 
 const SIDEBAR_WIDTH: f32 = 258.0;
@@ -515,6 +515,7 @@ fn view_command_palette(app: &App) -> Element<'_, Message> {
             rule::horizontal(1).style(theme::subtle_rule(mode)),
             container(
                 scrollable(container(list).padding(6))
+                    .id(iced::widget::Id::new(CMD_PALETTE_SCROLL_ID))
                     .height(Length::Shrink)
                     .style(theme::subtle_scrollable(mode)),
             )

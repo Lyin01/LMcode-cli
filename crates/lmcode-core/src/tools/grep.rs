@@ -406,8 +406,40 @@ fn build_walker(root: &Path) -> ignore::Walk {
 }
 
 fn display_path(path: &Path, root: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    let stripped = path.strip_prefix(root).unwrap_or(path);
+    let chosen = if stripped.as_os_str().is_empty() {
+        path.file_name().map(Path::new).unwrap_or(path)
+    } else {
+        stripped
+    };
+    chosen.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn single_file_path_reports_filename_and_respects_glob() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.rs");
+        std::fs::write(&file, "fn needle() {}\n").unwrap();
+        let tool = GrepTool;
+        let out = tool
+            .execute(
+                &json!({
+                    "pattern": "needle",
+                    "path": "sample.rs",
+                    "glob": "*.rs",
+                    "output_mode": "content"
+                }),
+                dir.path(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            out.starts_with("sample.rs:1:fn needle()"),
+            "unexpected single-file grep output: {out:?}"
+        );
+    }
 }

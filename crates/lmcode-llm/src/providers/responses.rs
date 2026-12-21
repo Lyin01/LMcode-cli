@@ -240,6 +240,7 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
                         id: item["call_id"].as_str().unwrap_or_default().to_string(),
                         name: item["name"].as_str().unwrap_or_default().to_string(),
                         arguments: initial_args,
+                        thought_signature: None,
                         // Parallel calls get distinct output indices; deltas
                         // route by the same key.
                         stream_index: output_index,
@@ -407,17 +408,19 @@ fn build_request_body_with_options(
     if let Some(max_out) = max_output_size.filter(|&v| v > 0) {
         body["max_output_tokens"] = json!(max_out);
     }
-    let mut effort = thinking_effort
-        .and_then(|e| super::gateway_aware_reasoning_effort(e, model, Some(base_url)));
-    if effort.is_none() && super::is_glm5_model(model) {
-        effort = Some("low");
-    }
-    if let Some(effort) = effort {
-        body["reasoning"] = json!({
-            "effort": effort,
-            "summary": "auto",
-        });
-        body["include"] = json!(["reasoning.encrypted_content"]);
+    if !super::is_explicit_non_reasoning_openai_model(model) {
+        let mut effort = thinking_effort
+            .and_then(|e| super::gateway_aware_reasoning_effort(e, model, Some(base_url)));
+        if effort.is_none() && super::is_glm5_model(model) {
+            effort = Some("low");
+        }
+        if let Some(effort) = effort {
+            body["reasoning"] = json!({
+                "effort": effort,
+                "summary": "auto",
+            });
+            body["include"] = json!(["reasoning.encrypted_content"]);
+        }
     }
     if !system_prompt.is_empty() {
         body["instructions"] = json!(system_prompt);
@@ -674,5 +677,19 @@ mod tests {
         assert_eq!(body["include"][0], "reasoning.encrypted_content");
         assert_eq!(body["input"][1]["type"], "reasoning");
         assert_eq!(body["input"][1]["encrypted_content"], "enc_blob_123");
+
+        // Explicit non-reasoning OpenAI models (gpt-4o / gpt-4.1) must NOT receive
+        // `reasoning` or `include` fields, preventing HTTP 400 errors.
+        let gpt4o = build_request_body_with_options(
+            "gpt-4o",
+            "https://api.openai.com/v1",
+            "",
+            &[],
+            &[Message::user("hi")],
+            None,
+            Some("high"),
+        );
+        assert!(gpt4o.get("reasoning").is_none());
+        assert!(gpt4o.get("include").is_none());
     }
 }

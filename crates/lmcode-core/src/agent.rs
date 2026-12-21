@@ -419,7 +419,9 @@ impl Agent {
                 self.pending_injector
                     .collect(crate::injection::AgentKind::Main, len, || rendered)
             {
+                let injected_idx = self.history.len();
                 self.history.push(variant_injection(text, "pending_tasks"));
+                self.pending_injector.record_injected_at(injected_idx);
             }
         }
 
@@ -1071,6 +1073,13 @@ impl Agent {
         {
             self.history.pop();
         }
+        let len = self.history.len();
+        self.computer_use_injector
+            .on_history_truncated(&self.history);
+        if self.preferences_injector.on_history_truncated(len) {
+            self.last_pref_store_version = None;
+        }
+        self.pending_injector.on_history_truncated(len);
     }
 
     async fn run_turn_inner(
@@ -1128,6 +1137,7 @@ impl Agent {
         let _cancel_guard = CancelGuard(cancel_listener);
 
         let mut steps = 0usize;
+        let mut compacted_on_stream_overflow = false;
         'step: loop {
             if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
                 self.steer.clear();
@@ -1156,7 +1166,14 @@ impl Agent {
             // Shape the outgoing history (micro projection + full compaction),
             // then append volatile state at the tail so `self.system_prompt`
             // remains byte-identical across steps for KV-cache reuse.
-            let mut projected = self.prepare_history(ui).await?;
+            let mut projected = match self.prepare_history(ui).await {
+                Ok(projected) => projected,
+                Err(error) => {
+                    self.steer.clear();
+                    self.rollback_active_turn();
+                    return Err(error);
+                }
+            };
             if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
                 self.steer.clear();
                 self.rollback_active_turn();
@@ -1241,6 +1258,7 @@ impl Agent {
                 let mut parts_stream = stream.into_parts();
                 let mut interrupted = false;
                 let mut retry_info: Option<(u64, String)> = None;
+                let mut stream_overflow: Option<LlmError> = None;
                 loop {
                     let (timeout_ms, timeout_label) = if parts.is_empty() {
                         (self.stream_first_token_timeout_ms, "stream first-token")
@@ -1263,6 +1281,11 @@ impl Agent {
                                 parts.push(part);
                             }
                             Some(Err(error)) => {
+                                if is_context_overflow(&error) && !compacted_on_stream_overflow {
+                                    compacted_on_stream_overflow = true;
+                                    stream_overflow = Some(error);
+                                    break;
+                                }
                                 if stream_attempt < self.max_retries
                                     && is_retryable_llm_error(&error)
                                 {
@@ -1298,6 +1321,38 @@ impl Agent {
                     });
                 }
 
+                if let Some(overflow_error) = stream_overflow {
+                    match self.run_full_compaction().await {
+                        Ok(true) => {
+                            self.usage.record_compaction();
+                            ui.notice("compacted conversation after context overflow")
+                                .await;
+                            continue 'step;
+                        }
+                        Ok(false) if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) => {
+                            self.steer.clear();
+                            self.rollback_active_turn();
+                            return Ok(TurnOutcome {
+                                steps: steps - 1,
+                                interrupted: true,
+                                hit_step_limit: false,
+                            });
+                        }
+                        Ok(false) => {
+                            self.session_memory
+                                .record_error(&overflow_error.to_string());
+                            self.steer.clear();
+                            self.rollback_active_turn();
+                            return Err(overflow_error.into());
+                        }
+                        Err(compact_error) => {
+                            self.steer.clear();
+                            self.rollback_active_turn();
+                            return Err(compact_error);
+                        }
+                    }
+                }
+
                 if let Some((delay_ms, reason)) = retry_info {
                     stream_attempt += 1;
                     ui.step_retrying(stream_attempt, self.max_retries, delay_ms, &reason)
@@ -1329,6 +1384,7 @@ impl Agent {
                     continue;
                 }
 
+                compacted_on_stream_overflow = false;
                 break (summary_handle, parts);
             };
 
@@ -2393,6 +2449,7 @@ mod tests {
             name: name.to_string(),
             arguments: Some(arguments.to_string()),
             stream_index: Some(0),
+            thought_signature: None,
         })
     }
 

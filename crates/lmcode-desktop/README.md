@@ -2,6 +2,23 @@
 
 纯原生 Rust GPU 桌面客户端（`iced 0.14` + `wgpu` DX12/Vulkan + `tiny-skia` 自动回退），零 Electron、零 WebView2、零 Node.js 运行时，进程内直连 `lmcode-core` / `lmcode-llm` / `lmcode-mcp` / `lmcode-memory`，并与旧版 Electron / CLI / TUI 共享 `~/.lmcode/` 配置、历史会话与记忆库。
 
+## 0.10.8
+
+完成全工作区 30 项深度 RSI 加固（覆盖 `lmcode-llm` / `lmcode-mcp` / `lmcode-core` / `lmcode-desktop`），重点解决多线程队列、重试回滚、安全沙箱、协议健壮性与 GPU 渲染性能问题：
+
+- **多线程运行时与消息可靠性（`lmcode-desktop`）**：
+  - 为每个 `LiveSession` 引入独立请求队列 `queued_prompts`，压缩/运行中无法 steer 或附带图片的消息不再静默丢失，自动排队并在当前轮次结束后发送。
+  - 修复失败或 0 步中断轮次点击「重新生成」与「编辑重发」误删前一轮健康对话的严重缺陷；新增 `deleted_sessions` 删除墓碑并清理置顶项，杜绝后台迟到事件复活已删会话。
+  - MCP 启停/安装/卸载全面后台异步执行，不再阻塞主指令循环；`ReloadConfig` 热重载保留单会话权限模式覆盖，并将 `[computer_use]` 开关正式接线至 `Agent::set_computer_use_active`。
+- **底层安全边界、LLM 协议与 MCP / LSP 加固（`lmcode-llm` / `lmcode-mcp` / `lmcode-core`）**：
+  - 修复悬空环状符号链接导致的 `canonicalize_for_containment` 无限递归栈溢出（限制深度与环路检测）；修复 MCP `toolPolicy = Allow` 绕过 `ReadOnly`/`WorkspaceWrite` 文件沙箱边界的问题。
+  - `Agent` 补齐 `prepare_history` 失败回滚、流式传输中途上下文溢出自动压缩恢复，以及回滚后上下文注入器（Computer Use / 偏好 / 未完成任务）状态重置。
+  - 修复 OpenAI 并行工具调用省略 `delta.index` 错乱、Responses API 向 `gpt-4o`/`gpt-4.1` 发送 `reasoning` 导致 400、Gemini `functionCall` 丢失 `thoughtSignature` 与重启后调用 ID 冲突；修复 MCP Stdio 取消安全分帧与 Streamable HTTP SSE 响应校验。
+  - 修复多字节 UTF-8 跨 512 字节探测边界误判为二进制、单文件 `Grep` 路径前缀为空、LSP 32 MiB 帧上限 / Windows Job Object 回收 / 按文件解析 `languageId` / 中文与 `[id]` 路径 URI 编解码、Windows 后台任务改用 Git Bash 并排空输出后再置终态，以及 `SessionStore` 跨桶查找与附件 XML 标题剥离。
+- **GPU 性能、服务安全与前端交互打磨**：
+  - 图片附件加载/粘贴时一次性缓存 GPU 纹理句柄 `image::Handle`，消除输入框每帧重复解码上传；本地路径识别增加缓存并收敛裸文件名扩展名，避免代码标识符触发大量同步 `exists()` 调用。
+  - 内嵌终端复用 `WinJobGuard` 原子回收进程树并在退出时清零 PID；余额查询严格校验 `https` 与精确主机名防中转 URL 密钥外泄；Git 面板修复已暂存新文件丢弃、Worktree 分支名防选项注入、统一使用仓库根路径并为「丢弃块」增加二次点击确认；远程伴侣页回传 `session_id` 并补全错误/断连提示；优化多行草稿上下键翻历史与命令/`/` 面板滚动跟随。
+
 ## 0.10.7
 
 新增对话内本地文件/目录/链接一键可点击打开能力，并完成覆盖核心配置、运行时安全、Markdown 渲染与全屏设置的深度 RSI 加固：

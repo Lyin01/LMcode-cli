@@ -130,9 +130,8 @@ impl BackgroundTaskManager {
 
         #[cfg(windows)]
         let mut cmd = {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let mut cmd = tokio::process::Command::new("cmd");
-            cmd.args(["/C", command]).creation_flags(CREATE_NO_WINDOW);
+            let mut cmd = crate::tools::bash::shell_command();
+            cmd.arg(command);
             cmd
         };
         #[cfg(not(windows))]
@@ -184,6 +183,13 @@ impl BackgroundTaskManager {
             .insert(id.clone(), entry);
         let info = self.get(&id).expect("task was just inserted");
 
+        // Start readers before the waiter so the waiter can drain them to EOF
+        // before marking the task terminal (never dropping trailing output).
+        let stdout_handle = stdout
+            .map(|stream| spawn_reader(Arc::clone(self), id.clone(), stream, output_path.clone()));
+        let stderr_handle =
+            stderr.map(|stream| spawn_reader(Arc::clone(self), id.clone(), stream, output_path));
+
         // The waiter flips the status on exit; it must be started regardless
         // of reader setup so the task can never stay "running" forever.
         let manager = Arc::clone(self);
@@ -191,45 +197,44 @@ impl BackgroundTaskManager {
         tokio::spawn(async move {
             let exit = child.wait().await;
             #[cfg(windows)]
-            let mut finished_job = None;
-            {
+            let finished_job = {
                 let mut tasks = manager.tasks.lock().expect("background tasks lock");
-                if let Some(entry) = tasks.get_mut(&wait_id) {
-                    #[cfg(windows)]
-                    {
-                        finished_job = entry.job.take();
-                    }
-                    if entry.status == BackgroundStatus::Running {
-                        match exit {
-                            Ok(status) if status.success() => {
-                                entry.status = BackgroundStatus::Completed;
-                                entry.exit_code = status.code();
-                            }
-                            Ok(status) => {
-                                entry.status = BackgroundStatus::Failed;
-                                entry.exit_code = status.code();
-                            }
-                            Err(_) => {
-                                entry.status = BackgroundStatus::Failed;
-                            }
-                        }
-                        entry.finished_at = Some(now_millis());
-                    }
-                }
-            }
-            // Drop the Win32 Job Object after releasing the mutex so any
-            // leaked grandchildren (e.g. headless Chromium) are terminated
-            // immediately when the background command exits.
+                tasks.get_mut(&wait_id).and_then(|entry| entry.job.take())
+            };
+            // Drop the Win32 Job Object immediately after the main shell exits
+            // so leaked grandchildren (e.g. headless Chromium) release inherited
+            // pipe handles and readers can reach EOF promptly.
             #[cfg(windows)]
             drop(finished_job);
-        });
 
-        if let Some(stdout) = stdout {
-            spawn_reader(Arc::clone(self), id.clone(), stdout, output_path.clone());
-        }
-        if let Some(stderr) = stderr {
-            spawn_reader(Arc::clone(self), id, stderr, output_path);
-        }
+            const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+            if let Some(handle) = stdout_handle {
+                let _ = tokio::time::timeout(DRAIN_TIMEOUT, handle).await;
+            }
+            if let Some(handle) = stderr_handle {
+                let _ = tokio::time::timeout(DRAIN_TIMEOUT, handle).await;
+            }
+
+            let mut tasks = manager.tasks.lock().expect("background tasks lock");
+            if let Some(entry) = tasks.get_mut(&wait_id)
+                && entry.status == BackgroundStatus::Running
+            {
+                match exit {
+                    Ok(status) if status.success() => {
+                        entry.status = BackgroundStatus::Completed;
+                        entry.exit_code = status.code();
+                    }
+                    Ok(status) => {
+                        entry.status = BackgroundStatus::Failed;
+                        entry.exit_code = status.code();
+                    }
+                    Err(_) => {
+                        entry.status = BackgroundStatus::Failed;
+                    }
+                }
+                entry.finished_at = Some(now_millis());
+            }
+        });
 
         Ok(info)
     }
@@ -395,7 +400,8 @@ fn spawn_reader<R>(
     id: String,
     mut stream: R,
     log_path: PathBuf,
-) where
+) -> tokio::task::JoinHandle<()>
+where
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
@@ -426,7 +432,7 @@ fn spawn_reader<R>(
         if let Some(file) = file.as_mut() {
             let _ = file.flush().await;
         }
-    });
+    })
 }
 
 async fn append_chunk(
@@ -545,11 +551,7 @@ mod tests {
 
     /// A command that keeps running for a while on the target platform.
     fn long_command() -> &'static str {
-        if cfg!(windows) {
-            "ping -n 30 127.0.0.1 >nul"
-        } else {
-            "sleep 30"
-        }
+        "sleep 30"
     }
 
     async fn wait_terminal(manager: &BackgroundTaskManager, id: &str) -> BackgroundTaskInfo {

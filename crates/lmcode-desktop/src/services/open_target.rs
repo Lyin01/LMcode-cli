@@ -10,7 +10,7 @@
 //! mixed slashes `/\`, `\/`), Windows device prefixes (`\\?\`, `\\.\`), and
 //! `javascript:`/`data:`/`vbscript:` schemes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 pub const LOCAL_LINK_SCHEME: &str = "lmcode-open://";
@@ -57,6 +57,7 @@ pub fn linkify_local_paths(raw: &str, work_dir: &Path) -> LinkifiedMarkdown {
     let mut mentioned_dirs: Vec<PathBuf> = Vec::new();
     let mut referenced_paths: Vec<ReferencedPath> = Vec::new();
     let mut seen_ref_keys: HashSet<String> = HashSet::new();
+    let mut exists_cache: HashMap<PathBuf, bool> = HashMap::new();
 
     let mut in_fence = false;
     let mut fence_char: u8 = 0;
@@ -89,6 +90,7 @@ pub fn linkify_local_paths(raw: &str, work_dir: &Path) -> LinkifiedMarkdown {
             &mut mentioned_dirs,
             &mut referenced_paths,
             &mut seen_ref_keys,
+            &mut exists_cache,
             &mut out,
         );
     }
@@ -241,6 +243,7 @@ fn linkify_line(
     mentioned_dirs: &mut Vec<PathBuf>,
     referenced_paths: &mut Vec<ReferencedPath>,
     seen_ref_keys: &mut HashSet<String>,
+    exists_cache: &mut HashMap<PathBuf, bool>,
     out: &mut String,
 ) {
     let link_ranges = find_existing_link_ranges(line);
@@ -293,7 +296,7 @@ fn linkify_line(
                     out.push_str(trimmed);
                     out.push(')');
                 } else if let Some(resolved) =
-                    resolve_inline_code_path(content, work_dir, mentioned_dirs)
+                    resolve_inline_code_path(content, work_dir, mentioned_dirs, exists_cache)
                 {
                     record_mentioned_dir(&resolved, mentioned_dirs);
                     record_referenced_path(&resolved, referenced_paths, seen_ref_keys);
@@ -582,11 +585,21 @@ pub fn extract_tool_local_path(
     Some(resolved)
 }
 
+fn path_exists_cached(path: &Path, cache: &mut HashMap<PathBuf, bool>) -> bool {
+    if let Some(&cached) = cache.get(path) {
+        return cached;
+    }
+    let exists = path.exists();
+    cache.insert(path.to_path_buf(), exists);
+    exists
+}
+
 /// Resolve an inline backtick code span into a safe local `PathBuf` when it represents a local path.
 fn resolve_inline_code_path(
     raw: &str,
     work_dir: &Path,
     mentioned_dirs: &[PathBuf],
+    exists_cache: &mut HashMap<PathBuf, bool>,
 ) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -626,7 +639,7 @@ fn resolve_inline_code_path(
         && let Some(home) = dirs::home_dir()
     {
         let joined = clean_join(&home, rest);
-        if joined.exists() {
+        if path_exists_cached(&joined, exists_cache) {
             return Some(joined);
         }
     }
@@ -635,7 +648,7 @@ fn resolve_inline_code_path(
     // so API routes like `/v/1/users` or `/r/rust` are never falsely linkified.
     if (cfg!(windows) || is_windows_drive_path(&work_dir.to_string_lossy()))
         && let Some(win_path) = msys_to_windows_path(candidate_str)
-        && win_path.exists()
+        && path_exists_cached(&win_path, exists_cache)
     {
         return Some(win_path);
     }
@@ -645,7 +658,9 @@ fn resolve_inline_code_path(
     #[cfg(not(windows))]
     if candidate_str.starts_with('/') && !is_unsafe_remote_or_unc(candidate_str) {
         let p = PathBuf::from(candidate_str);
-        if p.exists() || (candidate_str.matches('/').count() >= 2 && !candidate_str.contains(' ')) {
+        if path_exists_cached(&p, exists_cache)
+            || (candidate_str.matches('/').count() >= 2 && !candidate_str.contains(' '))
+        {
             return Some(p);
         }
         return None;
@@ -658,12 +673,16 @@ fn resolve_inline_code_path(
     }
 
     let from_work = clean_join(work_dir, candidate_str);
-    if !is_unsafe_remote_or_unc(&from_work.to_string_lossy()) && from_work.exists() {
+    if !is_unsafe_remote_or_unc(&from_work.to_string_lossy())
+        && path_exists_cached(&from_work, exists_cache)
+    {
         return Some(from_work);
     }
     for dir in mentioned_dirs.iter().rev() {
         let from_mentioned = clean_join(dir, candidate_str);
-        if !is_unsafe_remote_or_unc(&from_mentioned.to_string_lossy()) && from_mentioned.exists() {
+        if !is_unsafe_remote_or_unc(&from_mentioned.to_string_lossy())
+            && path_exists_cached(&from_mentioned, exists_cache)
+        {
             return Some(from_mentioned);
         }
     }
@@ -814,12 +833,138 @@ fn looks_like_relative_path(s: &str) -> bool {
     if let Some((stem, ext)) = s.rsplit_once('.') {
         !stem.is_empty()
             && !ext.is_empty()
-            && ext.len() <= 12
-            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
-            && ext.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+            && is_known_bare_file_extension(&ext.to_ascii_lowercase())
     } else {
         false
     }
+}
+
+/// Restrict bare `name.ext` (without any `/` or `\`) to known file extensions
+/// so code identifiers (`self.store`, `app.messages`, `res.ok`, `v0.10.7`)
+/// never trigger redundant synchronous `Path::exists()` syscalls.
+fn is_known_bare_file_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "py"
+            | "pyi"
+            | "go"
+            | "java"
+            | "kt"
+            | "kts"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "h"
+            | "hh"
+            | "hpp"
+            | "cs"
+            | "rb"
+            | "php"
+            | "swift"
+            | "scala"
+            | "lua"
+            | "zig"
+            | "dart"
+            | "ex"
+            | "exs"
+            | "erl"
+            | "hs"
+            | "ml"
+            | "r"
+            | "jl"
+            | "vue"
+            | "svelte"
+            | "astro"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "xml"
+            | "svg"
+            | "json"
+            | "jsonc"
+            | "jsonl"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+            | "properties"
+            | "md"
+            | "mdx"
+            | "txt"
+            | "rst"
+            | "adoc"
+            | "csv"
+            | "tsv"
+            | "sql"
+            | "graphql"
+            | "gql"
+            | "proto"
+            | "prisma"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "ps1"
+            | "psm1"
+            | "bat"
+            | "cmd"
+            | "nsi"
+            | "nsh"
+            | "lock"
+            | "log"
+            | "diff"
+            | "patch"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "ico"
+            | "pdf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "7z"
+            | "rar"
+            | "wasm"
+            | "exe"
+            | "dll"
+            | "so"
+            | "dylib"
+            | "pem"
+            | "crt"
+            | "key"
+            | "dockerfile"
+            | "makefile"
+            | "cmake"
+            | "gradle"
+            | "tf"
+            | "hcl"
+            | "nix"
+            | "tex"
+            | "bib"
+            | "ipynb"
+    )
 }
 
 fn strip_line_suffix(raw: &str) -> &str {

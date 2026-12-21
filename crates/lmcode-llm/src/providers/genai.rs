@@ -129,9 +129,17 @@ struct StreamState {
 }
 
 fn next_genai_call_id() -> String {
+    static PROCESS_SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static NEXT_CALL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seed = *PROCESS_SEED.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        nanos ^ ((std::process::id() as u64).rotate_left(32))
+    });
     let seq = NEXT_CALL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("call_{seq}")
+    format!("call_{seed:x}_{seq}")
 }
 
 pub(crate) fn build_parts_stream(
@@ -253,38 +261,43 @@ fn handle_sse_data(state: &mut StreamState, data: &str) {
             continue;
         };
         for part in parts {
+            let part_signature = part
+                .get("thoughtSignature")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             if let Some(call) = part.get("functionCall") {
                 let name = call["name"].as_str().unwrap_or_default().to_string();
                 let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-                // Gemini does not issue call ids; synthesize globally unique
-                // monotonic ids so multi-turn tool calls never collide.
-                let id = next_genai_call_id();
+                let id = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(next_genai_call_id);
                 state
                     .pending
                     .push_back(Ok(StreamedMessagePart::ToolCall(ToolCall {
                         id,
                         name,
                         arguments: serde_json::to_string(&args).ok(),
+                        thought_signature: part_signature,
                         stream_index: None,
                     })));
             } else if let Some(text) = part.get("text").and_then(Value::as_str) {
-                if text.is_empty() {
-                    continue;
-                }
                 let is_thought = part
                     .get("thought")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                if text.is_empty() && !(is_thought && part_signature.is_some()) {
+                    continue;
+                }
                 if is_thought {
-                    let signature = part
-                        .get("thoughtSignature")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
                     state
                         .pending
                         .push_back(Ok(StreamedMessagePart::Content(ContentPart::Think {
                             think: text.to_string(),
-                            encrypted: signature,
+                            encrypted: part_signature,
                             redacted: false,
                             provider: Some("genai".to_string()),
                         })));
@@ -468,7 +481,12 @@ fn build_contents(history: &[Message]) -> Vec<Value> {
                         .as_deref()
                         .and_then(|arguments| serde_json::from_str(arguments).ok())
                         .unwrap_or_else(|| json!({}));
-                    parts.push(json!({ "functionCall": { "name": call.name, "args": args } }));
+                    let mut part_obj =
+                        json!({ "functionCall": { "name": call.name, "args": args } });
+                    if let Some(sig) = call.thought_signature.as_deref().filter(|s| !s.is_empty()) {
+                        part_obj["thoughtSignature"] = json!(sig);
+                    }
+                    parts.push(part_obj);
                 }
                 if !parts.is_empty() {
                     push_content(&mut contents, "model", parts);
@@ -742,5 +760,22 @@ mod tests {
             parts[1],
             json!({ "fileData": { "fileUri": "ms://audio-1", "mimeType": "audio/mpeg" } })
         );
+    }
+
+    #[test]
+    fn replays_thought_signature_on_function_calls_and_mints_unique_ids() {
+        let mut tc = ToolCall::new("call_sig_1", "Read", Some("{\"path\":\"a.rs\"}".into()));
+        tc.thought_signature = Some("sig_opaque_abc".to_string());
+        let msg = Message::assistant(vec![], vec![tc]);
+        let contents = build_contents(&[Message::user("go"), msg]);
+        let model_parts = contents[1]["parts"].as_array().unwrap();
+        assert_eq!(model_parts[0]["functionCall"]["name"], "Read");
+        assert_eq!(model_parts[0]["thoughtSignature"], "sig_opaque_abc");
+
+        // Two sequential generated call IDs must be distinct and non-colliding.
+        let id1 = next_genai_call_id();
+        let id2 = next_genai_call_id();
+        assert_ne!(id1, id2);
+        assert!(id1.starts_with("call_"));
     }
 }

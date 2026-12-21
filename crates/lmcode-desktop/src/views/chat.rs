@@ -16,7 +16,7 @@ use crate::runtime::ModelChoice;
 use crate::services::attachments::AttachmentKind;
 use crate::state::{
     App, CHAT_SCROLL_ID, CHAT_SEARCH_INPUT_ID, COMPOSER_ID, ChatEntry, Message, PendingApproval,
-    PendingQuestionState, RightPanel, SLASH_COMMANDS, SettingsTab,
+    PendingQuestionState, RightPanel, SLASH_COMMANDS, SLASH_PALETTE_SCROLL_ID, SettingsTab,
 };
 use crate::theme;
 use crate::views::{
@@ -786,6 +786,7 @@ fn view_entry<'a>(
             text: body,
             attachment_labels,
             image_handles,
+            ..
         } => {
             // Inline edit & resend mode (Claude Desktop pattern)
             if let Some((edit_idx, draft)) = &app.editing_user_msg
@@ -1596,6 +1597,7 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
         wrapper = wrapper.push(
             container(
                 scrollable(pal)
+                    .id(iced::widget::Id::new(SLASH_PALETTE_SCROLL_ID))
                     .height(Length::Fixed(185.0))
                     .style(theme::subtle_scrollable(mode)),
             )
@@ -1612,8 +1614,8 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
         let mut att_row = row![].spacing(8).align_y(Alignment::Center);
         for att in &app.pending_attachments {
             let chip: Element<'_, Message> = match &att.kind {
-                AttachmentKind::Image { preview_bytes, .. } => {
-                    let handle = image::Handle::from_bytes(preview_bytes.clone());
+                AttachmentKind::Image { preview_handle, .. } => {
+                    let handle = preview_handle.clone();
                     container(
                         row![
                             container(
@@ -1690,6 +1692,10 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
     let slash_open = app.slash_palette_open;
     let composer_empty = app.composer.is_empty();
     let browsing_history = app.prompt_history_idx.is_some();
+    let cursor_line = app.composer.cursor().position.line;
+    let line_count = app.composer.line_count().max(1);
+    let cursor_on_first_line = cursor_line == 0;
+    let cursor_on_last_line = cursor_line + 1 >= line_count;
     let send_with_ctrl_enter = app.persisted.send_with_ctrl_enter;
     let scale = app.persisted.font_scale.clamp(0.85, 1.25);
 
@@ -1769,13 +1775,16 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
                     return Some(text_editor::Binding::Custom(Message::SlashMoveSelection(1)));
                 }
             } else if composer_empty || browsing_history {
-                if matches!(
-                    key_press.key.as_ref(),
-                    keyboard::Key::Named(keyboard::key::Named::ArrowUp)
-                ) {
+                if (composer_empty || cursor_on_first_line)
+                    && matches!(
+                        key_press.key.as_ref(),
+                        keyboard::Key::Named(keyboard::key::Named::ArrowUp)
+                    )
+                {
                     return Some(text_editor::Binding::Custom(Message::PromptHistoryPrev));
                 }
                 if browsing_history
+                    && cursor_on_last_line
                     && matches!(
                         key_press.key.as_ref(),
                         keyboard::Key::Named(keyboard::key::Named::ArrowDown)

@@ -5,7 +5,7 @@
 //! `content`, `reasoning_content` / `reasoning` deltas, incremental
 //! `tool_calls`, `finish_reason`, and (when the gateway reports it) `usage`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use futures_util::stream::{self, StreamExt};
@@ -138,7 +138,13 @@ struct StreamState {
     /// Per-index tool calls waiting until both `id` and `name` have arrived
     /// (some gateways split `id` and `function.name` across separate chunks).
     pending_tool_calls: HashMap<u64, PendingToolCall>,
-    emitted_tool_calls: HashSet<u64>,
+    /// Emitted slot index -> emitted tool call ID (used to detect distinct
+    /// parallel calls when OpenAI-compatible gateways omit or reuse `index`).
+    emitted_tool_calls: HashMap<u64, String>,
+    /// Most recently active slot for providers that omit `delta.index` on continuations.
+    last_tool_index: Option<u64>,
+    /// Monotonic counter for synthetic slot indices when wire indices collide or are absent.
+    next_synthetic_index: u64,
     finished: bool,
     summary: Arc<Mutex<StreamSummary>>,
     reasoning_key: Option<String>,
@@ -163,7 +169,9 @@ pub(crate) fn build_parts_stream_with_key(
         parser: SseParser::new(),
         pending: VecDeque::new(),
         pending_tool_calls: HashMap::new(),
-        emitted_tool_calls: HashSet::new(),
+        emitted_tool_calls: HashMap::new(),
+        last_tool_index: None,
+        next_synthetic_index: 1,
         finished: false,
         summary,
         reasoning_key,
@@ -296,7 +304,7 @@ fn flush_pending_tool_calls(state: &mut StreamState) {
         if let Some(pending) = state.pending_tool_calls.remove(&index)
             && (!pending.id.is_empty() || !pending.name.is_empty())
         {
-            state.emitted_tool_calls.insert(index);
+            state.emitted_tool_calls.insert(index, pending.id.clone());
             state
                 .pending
                 .push_back(Ok(StreamedMessagePart::ToolCall(ToolCall {
@@ -307,14 +315,29 @@ fn flush_pending_tool_calls(state: &mut StreamState) {
                     } else {
                         Some(pending.arguments)
                     },
+                    thought_signature: None,
                     stream_index: Some(index),
                 })));
         }
     }
 }
 
+fn alloc_synthetic_tool_index(state: &mut StreamState) -> u64 {
+    while state
+        .emitted_tool_calls
+        .contains_key(&state.next_synthetic_index)
+        || state
+            .pending_tool_calls
+            .contains_key(&state.next_synthetic_index)
+    {
+        state.next_synthetic_index = state.next_synthetic_index.saturating_add(1);
+    }
+    let idx = state.next_synthetic_index;
+    state.next_synthetic_index = state.next_synthetic_index.saturating_add(1);
+    idx
+}
+
 fn handle_tool_call_delta(state: &mut StreamState, delta: ChunkToolCall) {
-    let index = delta.index.unwrap_or(0);
     let name = delta
         .function
         .as_ref()
@@ -327,7 +350,56 @@ fn handle_tool_call_delta(state: &mut StreamState, delta: ChunkToolCall) {
         .filter(|arguments| !arguments.is_empty());
     let id = delta.id.filter(|id| !id.is_empty());
 
-    if state.emitted_tool_calls.contains(&index) {
+    let index = match delta.index {
+        Some(wire_idx) => {
+            if let Some(emitted_id) = state.emitted_tool_calls.get(&wire_idx) {
+                if let Some(ref incoming_id) = id
+                    && !emitted_id.is_empty()
+                    && incoming_id != emitted_id
+                {
+                    alloc_synthetic_tool_index(state)
+                } else {
+                    wire_idx
+                }
+            } else if let Some(pending) = state.pending_tool_calls.get(&wire_idx)
+                && let Some(ref incoming_id) = id
+                && !pending.id.is_empty()
+                && incoming_id != &pending.id
+            {
+                alloc_synthetic_tool_index(state)
+            } else {
+                wire_idx
+            }
+        }
+        None => {
+            if let Some(ref incoming_id) = id {
+                if let Some((&existing, _)) = state
+                    .emitted_tool_calls
+                    .iter()
+                    .find(|(_, eid)| *eid == incoming_id)
+                {
+                    existing
+                } else if let Some((&existing, _)) = state
+                    .pending_tool_calls
+                    .iter()
+                    .find(|(_, p)| p.id == *incoming_id)
+                {
+                    existing
+                } else if !state.emitted_tool_calls.contains_key(&0)
+                    && !state.pending_tool_calls.contains_key(&0)
+                {
+                    0
+                } else {
+                    alloc_synthetic_tool_index(state)
+                }
+            } else {
+                state.last_tool_index.unwrap_or(0)
+            }
+        }
+    };
+    state.last_tool_index = Some(index);
+
+    if state.emitted_tool_calls.contains_key(&index) {
         // Gateways such as LiteLLM/vLLM/OpenRouter sometimes repeat `id` or
         // `name` on argument continuation chunks: always route as a delta once
         // the tool call header has been emitted for this index.
@@ -359,7 +431,7 @@ fn handle_tool_call_delta(state: &mut StreamState, delta: ChunkToolCall) {
 
     if !entry.id.is_empty() && !entry.name.is_empty() {
         let ready = state.pending_tool_calls.remove(&index).unwrap();
-        state.emitted_tool_calls.insert(index);
+        state.emitted_tool_calls.insert(index, ready.id.clone());
         state
             .pending
             .push_back(Ok(StreamedMessagePart::ToolCall(ToolCall {
@@ -370,6 +442,7 @@ fn handle_tool_call_delta(state: &mut StreamState, delta: ChunkToolCall) {
                 } else {
                     Some(ready.arguments)
                 },
+                thought_signature: None,
                 stream_index: Some(index),
             })));
     }
@@ -1151,5 +1224,64 @@ mod tests {
             Some("high"),
         );
         assert!(gpt4o.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn parallel_tool_calls_without_index_receive_independent_slots() {
+        let mut state = StreamState {
+            byte_stream: Box::pin(stream::empty()),
+            utf8: crate::sse::Utf8StreamDecoder::new(),
+            parser: SseParser::new(),
+            pending: VecDeque::new(),
+            pending_tool_calls: HashMap::new(),
+            emitted_tool_calls: HashMap::new(),
+            last_tool_index: None,
+            next_synthetic_index: 1,
+            finished: false,
+            summary: Arc::new(Mutex::new(StreamSummary::default())),
+            reasoning_key: None,
+        };
+        handle_tool_call_delta(
+            &mut state,
+            ChunkToolCall {
+                index: None,
+                id: Some("call_a".to_string()),
+                function: Some(ChunkFunction {
+                    name: Some("Read".to_string()),
+                    arguments: Some("{\"path\":\"a".to_string()),
+                }),
+            },
+        );
+        handle_tool_call_delta(
+            &mut state,
+            ChunkToolCall {
+                index: None,
+                id: None,
+                function: Some(ChunkFunction {
+                    name: None,
+                    arguments: Some(".rs\"}".to_string()),
+                }),
+            },
+        );
+        handle_tool_call_delta(
+            &mut state,
+            ChunkToolCall {
+                index: None,
+                id: Some("call_b".to_string()),
+                function: Some(ChunkFunction {
+                    name: Some("Read".to_string()),
+                    arguments: Some("{\"path\":\"b.rs\"}".to_string()),
+                }),
+            },
+        );
+        flush_pending_tool_calls(&mut state);
+        let parts: Vec<StreamedMessagePart> =
+            state.pending.into_iter().map(Result::unwrap).collect();
+        let (_, calls) = crate::generate::assemble_parts(parts);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_a");
+        assert_eq!(calls[0].arguments.as_deref(), Some("{\"path\":\"a.rs\"}"));
+        assert_eq!(calls[1].id, "call_b");
+        assert_eq!(calls[1].arguments.as_deref(), Some("{\"path\":\"b.rs\"}"));
     }
 }

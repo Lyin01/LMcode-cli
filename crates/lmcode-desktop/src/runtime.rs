@@ -6,7 +6,7 @@
 //! execute tools, and run background tasks **concurrently in parallel** (Claude
 //! Desktop pattern) without ever cancelling each other when switching views.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -366,20 +366,41 @@ struct McpConnectOutcome {
     logs: Vec<(bool, String)>,
 }
 
-/// Internal notifications sent back from detached turn/compact tasks to `RuntimeWorker::run_loop`
+#[derive(Clone, Copy)]
+enum McpOpKind {
+    Enable,
+    Disable,
+    Install,
+    Uninstall,
+}
+
+/// Internal notifications sent back from detached turn/compact/MCP tasks to `RuntimeWorker::run_loop`
 /// so session lists, panel aggregates, and pending MCP/title updates stay coherent across all
-/// concurrent live sessions.
+/// concurrent live sessions without ever blocking the main command loop.
 enum WorkerInternal {
     TurnComplete {
         session_id: String,
         title: String,
         snapshot: SessionSnapshot,
         is_blank_after: bool,
+        failed_prompt: Option<(String, Vec<String>)>,
     },
     CompactComplete {
         session_id: String,
         snapshot: SessionSnapshot,
         history: Vec<HistoryBubble>,
+    },
+    CompactFailed {
+        session_id: String,
+    },
+    McpOpDone {
+        work_dir_key: String,
+        name: String,
+        prefix: String,
+        op: McpOpKind,
+        result: Result<Vec<Arc<dyn Tool>>, String>,
+        statuses: Vec<McpServerStatus>,
+        all_tools: Vec<Arc<dyn Tool>>,
     },
 }
 
@@ -427,6 +448,14 @@ struct LiveSession {
     custom_title_pending: bool,
     is_blank: bool,
     agent_configured: bool,
+    /// True when the user explicitly selected or persisted a per-session permission
+    /// mode, so global `ReloadConfig` preserves it instead of clobbering it.
+    has_session_permission_override: bool,
+    /// Prompts queued while a turn or compaction was running and could not steer.
+    queued_prompts: VecDeque<(String, Vec<String>)>,
+    /// Last user prompt that failed or was interrupted before any step committed,
+    /// allowing `Regenerate` to retry cleanly without undoing the previous turn.
+    last_failed_prompt: Option<(String, Vec<String>)>,
     /// Tombstone set on `DeleteSession` so a cancelled in-flight turn cleans up any recreated
     /// disk directory and suppresses zombie `TurnFinished` events.
     deleted: Arc<AtomicBool>,
@@ -775,7 +804,10 @@ struct RuntimeWorker {
     use_seq: u64,
     /// Shared MCP server pools keyed by canonical `work_dir` key so concurrent
     /// sessions in the same project reuse one MCP manager without clobbering siblings.
-    mcp_pools: HashMap<String, McpManager>,
+    /// Wrapped in `Arc<Mutex<...>>` so enable/disable/install/uninstall run off-loop.
+    mcp_pools: HashMap<String, Arc<Mutex<McpManager>>>,
+    mcp_statuses_cache: HashMap<String, Vec<McpServerStatus>>,
+    mcp_tools_cache: HashMap<String, Vec<Arc<dyn Tool>>>,
     mcp_in_flight: HashSet<String>,
     mcp_tx: mpsc::UnboundedSender<McpConnectOutcome>,
     internal_tx: mpsc::UnboundedSender<WorkerInternal>,
@@ -815,6 +847,8 @@ impl RuntimeWorker {
             active_session_shared: Arc::new(std::sync::RwLock::new(String::new())),
             use_seq: 0,
             mcp_pools: HashMap::new(),
+            mcp_statuses_cache: HashMap::new(),
+            mcp_tools_cache: HashMap::new(),
             mcp_in_flight: HashSet::new(),
             mcp_tx,
             internal_tx,
@@ -1238,20 +1272,16 @@ impl RuntimeWorker {
     }
 
     fn collect_mcp_tools_for(&self, work_dir_key: &str) -> Vec<Arc<dyn Tool>> {
-        let Some(mgr) = self.mcp_pools.get(work_dir_key) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for status in mgr.statuses() {
-            out.extend(mgr.tools_for(&status.name));
-        }
-        out
+        self.mcp_tools_cache
+            .get(work_dir_key)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn mcp_statuses_for(&self, work_dir_key: &str) -> Vec<McpServerStatus> {
-        self.mcp_pools
+        self.mcp_statuses_cache
             .get(work_dir_key)
-            .map(McpManager::statuses)
+            .cloned()
             .unwrap_or_default()
     }
 
@@ -1465,6 +1495,12 @@ impl RuntimeWorker {
         agent.attach_provider_slot(provider_slot);
         agent.apply_permission_config(&self.raw_config);
         agent.apply_loop_control_config(&self.raw_config);
+        agent.set_computer_use_active(
+            self.raw_config
+                .computer_use
+                .as_ref()
+                .is_some_and(|c| c.enabled),
+        );
         agent.set_compaction_limits(max_ctx, max_out);
         agent.set_image_in(image_in);
         agent.set_thinking_level(Some(thinking.clone()));
@@ -1489,6 +1525,7 @@ impl RuntimeWorker {
         base_tools.push(Arc::new(WolfPackTool::new(sub_runner)));
         agent.extend_tools(base_tools);
 
+        let has_session_permission_override = session.state.permission.is_some();
         if let Some(perm) = session.state.permission.as_deref() {
             agent.set_permission_mode(parse_permission_mode(perm));
         }
@@ -1523,6 +1560,9 @@ impl RuntimeWorker {
             custom_title_pending: false,
             is_blank,
             agent_configured: configured,
+            has_session_permission_override,
+            queued_prompts: VecDeque::new(),
+            last_failed_prompt: None,
             deleted: Arc::new(AtomicBool::new(false)),
             cached_meta,
             agent: Arc::new(Mutex::new(agent)),
@@ -1641,8 +1681,15 @@ impl RuntimeWorker {
                 let _ = self.ev_tx.send(RuntimeEvent::Notice(line.clone()));
             }
         }
-        self.mcp_pools
-            .insert(outcome.work_dir_key.clone(), outcome.manager);
+        let statuses = outcome.manager.statuses();
+        self.mcp_statuses_cache
+            .insert(outcome.work_dir_key.clone(), statuses);
+        self.mcp_tools_cache
+            .insert(outcome.work_dir_key.clone(), outcome.tools.clone());
+        self.mcp_pools.insert(
+            outcome.work_dir_key.clone(),
+            Arc::new(Mutex::new(outcome.manager)),
+        );
         if !outcome.tools.is_empty() {
             for slot in self.live_sessions.values_mut() {
                 if slot.work_dir_key != outcome.work_dir_key {
@@ -1660,6 +1707,23 @@ impl RuntimeWorker {
         self.emit_panels_refresh(true).await;
     }
 
+    fn drain_next_queued_prompt(&mut self, session_id: &str) {
+        let next = if let Some(slot) = self.live_sessions.get_mut(session_id)
+            && !slot.deleted.load(Ordering::SeqCst)
+            && !slot.is_turn_running()
+            && let Some((text, images)) = slot.queued_prompts.pop_front()
+        {
+            let was_blank = slot.is_blank;
+            slot.is_blank = false;
+            Some((text, images, was_blank))
+        } else {
+            None
+        };
+        if let Some((text, images, was_blank)) = next {
+            self.spawn_turn_for(session_id, text, images, was_blank);
+        }
+    }
+
     async fn handle_worker_internal(&mut self, msg: WorkerInternal) {
         match msg {
             WorkerInternal::TurnComplete {
@@ -1667,6 +1731,7 @@ impl RuntimeWorker {
                 title,
                 snapshot,
                 is_blank_after,
+                failed_prompt,
             } => {
                 if let Some(slot) = self.live_sessions.get_mut(&session_id)
                     && !slot.deleted.load(Ordering::SeqCst)
@@ -1674,6 +1739,7 @@ impl RuntimeWorker {
                     slot.title = title;
                     slot.is_blank = is_blank_after;
                     slot.custom_title_pending = false;
+                    slot.last_failed_prompt = failed_prompt;
                     slot.flush_pending_mcp_tools_if_idle().await;
                 }
                 if session_id == self.active_session_id {
@@ -1682,6 +1748,7 @@ impl RuntimeWorker {
                 let sessions = self.merge_cached_sessions().await;
                 let _ = self.ev_tx.send(RuntimeEvent::SessionsUpdated(sessions));
                 self.emit_panels_refresh(false).await;
+                self.drain_next_queued_prompt(&session_id);
             }
             WorkerInternal::CompactComplete {
                 session_id,
@@ -1710,12 +1777,92 @@ impl RuntimeWorker {
                     });
                 } else {
                     let _ = self.ev_tx.send(RuntimeEvent::SessionCompacted {
-                        session_id,
+                        session_id: session_id.clone(),
                         snapshot,
                         history,
                     });
                     let _ = self.ev_tx.send(RuntimeEvent::SessionsUpdated(sessions));
                 }
+                self.drain_next_queued_prompt(&session_id);
+            }
+            WorkerInternal::CompactFailed { session_id } => {
+                if let Some(slot) = self.live_sessions.get_mut(&session_id) {
+                    slot.flush_pending_mcp_tools_if_idle().await;
+                }
+                self.drain_next_queued_prompt(&session_id);
+            }
+            WorkerInternal::McpOpDone {
+                work_dir_key,
+                name,
+                prefix,
+                op,
+                result,
+                statuses,
+                all_tools,
+            } => {
+                self.mcp_statuses_cache
+                    .insert(work_dir_key.clone(), statuses);
+                self.mcp_tools_cache.insert(work_dir_key.clone(), all_tools);
+                match (op, result) {
+                    (McpOpKind::Enable, Ok(tools)) | (McpOpKind::Install, Ok(tools)) => {
+                        for slot in self.live_sessions.values_mut() {
+                            if slot.work_dir_key != work_dir_key {
+                                continue;
+                            }
+                            slot.pending_mcp_removals.retain(|p| p != &prefix);
+                            if !slot.is_turn_running()
+                                && let Ok(mut agent) = slot.agent.try_lock()
+                            {
+                                agent.remove_tools_by_prefix(&prefix);
+                                agent.extend_tools(tools.clone());
+                            } else {
+                                slot.pending_mcp_tools
+                                    .retain(|t| !t.name().starts_with(&prefix));
+                                slot.pending_mcp_tools.extend(tools.clone());
+                            }
+                        }
+                        let msg = if matches!(op, McpOpKind::Install) {
+                            format!("已安装并连接 MCP `{name}`")
+                        } else {
+                            format!("MCP 服务 `{name}` 已启动")
+                        };
+                        let _ = self.ev_tx.send(RuntimeEvent::Notice(msg));
+                    }
+                    (McpOpKind::Disable, Ok(_)) | (McpOpKind::Uninstall, Ok(_)) => {
+                        for slot in self.live_sessions.values_mut() {
+                            if slot.work_dir_key != work_dir_key {
+                                continue;
+                            }
+                            slot.pending_mcp_tools
+                                .retain(|t| !t.name().starts_with(&prefix));
+                            if !slot.is_turn_running()
+                                && let Ok(mut agent) = slot.agent.try_lock()
+                            {
+                                agent.remove_tools_by_prefix(&prefix);
+                            } else if !slot.pending_mcp_removals.contains(&prefix) {
+                                slot.pending_mcp_removals.push(prefix.clone());
+                            }
+                        }
+                        let msg = if matches!(op, McpOpKind::Uninstall) {
+                            format!("已卸载 MCP `{name}`")
+                        } else {
+                            format!("MCP 服务 `{name}` 已停止")
+                        };
+                        let _ = self.ev_tx.send(RuntimeEvent::Notice(msg));
+                    }
+                    (op_kind, Err(err)) => {
+                        let verb = match op_kind {
+                            McpOpKind::Enable => "启动",
+                            McpOpKind::Disable => "停止",
+                            McpOpKind::Install => "安装",
+                            McpOpKind::Uninstall => "卸载",
+                        };
+                        let _ = self.ev_tx.send(RuntimeEvent::Error(format!(
+                            "{verb} MCP `{name}` 失败: {err}"
+                        )));
+                    }
+                }
+                self.emit_panels_refresh(true).await;
             }
         }
     }
@@ -1794,7 +1941,8 @@ impl RuntimeWorker {
                 RuntimeCommand::CancelTurn { session_id } => {
                     let target_id = session_id.unwrap_or_else(|| self.active_session_id.clone());
                     let is_focused = target_id == self.active_session_id;
-                    if let Some(slot) = self.live_sessions.get(&target_id) {
+                    if let Some(slot) = self.live_sessions.get_mut(&target_id) {
+                        slot.queued_prompts.clear();
                         slot.cancel_notify.notify_waiters();
                         slot.drain_interactive_slots(&self.ev_tx, &self.remote_tx, is_focused)
                             .await;
@@ -1803,10 +1951,17 @@ impl RuntimeWorker {
                 RuntimeCommand::SteerPrompt { session_id, text } => {
                     let sid = session_id.unwrap_or_else(|| self.active_session_id.clone());
                     if let Some(slot) = self.live_sessions.get_mut(&sid) {
-                        if slot.is_turn_running() && slot.steer_slot.submit(&text) {
-                            let _ = self
-                                .ev_tx
-                                .send(RuntimeEvent::Notice("已将追加指令插入当前轮次".to_string()));
+                        if slot.is_turn_running() {
+                            if slot.steer_slot.submit(&text) {
+                                let _ = self.ev_tx.send(RuntimeEvent::Notice(
+                                    "已将追加指令插入当前轮次".to_string(),
+                                ));
+                            } else {
+                                slot.queued_prompts.push_back((text, Vec::new()));
+                                let _ = self.ev_tx.send(RuntimeEvent::Notice(
+                                    "已加入队列，当前操作完成后自动发送".to_string(),
+                                ));
+                            }
                         } else {
                             let was_blank = slot.is_blank;
                             slot.is_blank = false;
@@ -1821,10 +1976,17 @@ impl RuntimeWorker {
                 } => {
                     let sid = session_id.unwrap_or_else(|| self.active_session_id.clone());
                     if let Some(slot) = self.live_sessions.get_mut(&sid) {
-                        if slot.is_turn_running() && slot.steer_slot.submit(&text) {
-                            let _ = self.ev_tx.send(RuntimeEvent::Notice(
-                                "当前轮次运行中，消息已作为追问插入".to_string(),
-                            ));
+                        if slot.is_turn_running() {
+                            if images.is_empty() && slot.steer_slot.submit(&text) {
+                                let _ = self.ev_tx.send(RuntimeEvent::Notice(
+                                    "当前轮次运行中，消息已作为追问插入".to_string(),
+                                ));
+                            } else {
+                                slot.queued_prompts.push_back((text, images));
+                                let _ = self.ev_tx.send(RuntimeEvent::Notice(
+                                    "已加入队列，当前操作完成后自动发送".to_string(),
+                                ));
+                            }
                             continue;
                         }
                         let was_blank = slot.is_blank;
@@ -1846,28 +2008,9 @@ impl RuntimeWorker {
                     }
                     let regen = if let Some(slot) = self.live_sessions.get_mut(&sid) {
                         let mut agent = slot.agent.lock().await;
-                        let last_prompt = agent
-                            .history()
-                            .iter()
-                            .rev()
-                            .find(|m| m.is_real_user_prompt())
-                            .map(|m| {
-                                let txt = m.text();
-                                let imgs: Vec<String> = m
-                                    .content
-                                    .iter()
-                                    .filter_map(|p| match p {
-                                        ContentPart::ImageUrl { image_url } => {
-                                            Some(image_url.url.clone())
-                                        }
-                                        _ => None,
-                                    })
-                                    .collect();
-                                (txt, imgs)
-                            });
-                        if let Some((prompt_text, prompt_imgs)) = last_prompt {
-                            agent.undo(1);
-                            let _ = agent.save_session();
+                        if let Some((prompt_text, prompt_imgs)) = slot.last_failed_prompt.take() {
+                            // The previous attempt already rolled back in `Agent`; replay it
+                            // directly without undoing an earlier committed turn.
                             let snap = slot.build_snapshot(&agent).await;
                             let history = messages_to_bubbles(agent.history());
                             let was_blank = agent.history().is_empty();
@@ -1882,7 +2025,44 @@ impl RuntimeWorker {
                                 was_blank,
                             ))
                         } else {
-                            None
+                            let last_prompt = agent
+                                .history()
+                                .iter()
+                                .rev()
+                                .find(|m| m.is_real_user_prompt())
+                                .map(|m| {
+                                    let txt = m.text();
+                                    let imgs: Vec<String> = m
+                                        .content
+                                        .iter()
+                                        .filter_map(|p| match p {
+                                            ContentPart::ImageUrl { image_url } => {
+                                                Some(image_url.url.clone())
+                                            }
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    (txt, imgs)
+                                });
+                            if let Some((prompt_text, prompt_imgs)) = last_prompt {
+                                agent.undo(1);
+                                let _ = agent.save_session();
+                                let snap = slot.build_snapshot(&agent).await;
+                                let history = messages_to_bubbles(agent.history());
+                                let was_blank = agent.history().is_empty();
+                                slot.is_blank = false;
+                                Some((
+                                    prompt_text,
+                                    prompt_imgs,
+                                    snap,
+                                    history,
+                                    slot.skills.clone(),
+                                    slot.work_dir_key.clone(),
+                                    was_blank,
+                                ))
+                            } else {
+                                None
+                            }
                         }
                     } else {
                         None
@@ -1936,9 +2116,12 @@ impl RuntimeWorker {
                         continue;
                     }
                     let edited = if let Some(slot) = self.live_sessions.get_mut(&sid) {
+                        slot.last_failed_prompt = None;
                         let mut agent = slot.agent.lock().await;
-                        agent.undo(undo_count.max(1));
-                        let _ = agent.save_session();
+                        if undo_count > 0 {
+                            agent.undo(undo_count);
+                            let _ = agent.save_session();
+                        }
                         let snap = slot.build_snapshot(&agent).await;
                         let history = messages_to_bubbles(agent.history());
                         let was_blank = agent.history().is_empty();
@@ -1978,15 +2161,22 @@ impl RuntimeWorker {
                 RuntimeCommand::RemotePrompt { text } => {
                     let sid = self.active_session_id.clone();
                     if let Some(slot) = self.live_sessions.get_mut(&sid) {
-                        if slot.is_turn_running() && slot.steer_slot.submit(&text) {
+                        if slot.is_turn_running() {
                             let _ = self.ev_tx.send(RuntimeEvent::UserMessage {
                                 session_id: sid.clone(),
                                 text: text.clone(),
                                 images: Vec::new(),
                             });
-                            let _ = self
-                                .ev_tx
-                                .send(RuntimeEvent::Notice("远程追问已插入当前轮次".to_string()));
+                            if slot.steer_slot.submit(&text) {
+                                let _ = self.ev_tx.send(RuntimeEvent::Notice(
+                                    "远程追问已插入当前轮次".to_string(),
+                                ));
+                            } else {
+                                slot.queued_prompts.push_back((text, Vec::new()));
+                                let _ = self.ev_tx.send(RuntimeEvent::Notice(
+                                    "远程消息已加入队列，当前操作完成后自动发送".to_string(),
+                                ));
+                            }
                             continue;
                         }
                         let _ = self.ev_tx.send(RuntimeEvent::UserMessage {
@@ -2333,7 +2523,8 @@ impl RuntimeWorker {
                         continue;
                     }
                     let sid = self.active_session_id.clone();
-                    if let Some(slot) = self.live_sessions.get(&sid) {
+                    if let Some(slot) = self.live_sessions.get_mut(&sid) {
+                        slot.has_session_permission_override = true;
                         let mut agent = slot.agent.lock().await;
                         agent.set_permission_mode(mode);
                         if !slot.is_blank {
@@ -2447,6 +2638,7 @@ impl RuntimeWorker {
                     }
                     let sid = self.active_session_id.clone();
                     let undo_res = if let Some(slot) = self.live_sessions.get_mut(&sid) {
+                        slot.last_failed_prompt = None;
                         let mut agent = slot.agent.lock().await;
                         let before = agent.history().len();
                         agent.undo(count);
@@ -2535,8 +2727,20 @@ impl RuntimeWorker {
                             default_alias.clone()
                         };
                         if let Ok(mut agent) = slot.agent.try_lock() {
+                            let preserved_perm = slot
+                                .has_session_permission_override
+                                .then(|| agent.permission_mode());
                             agent.apply_permission_config(&self.raw_config);
+                            if let Some(perm) = preserved_perm {
+                                agent.set_permission_mode(perm);
+                            }
                             agent.apply_loop_control_config(&self.raw_config);
+                            agent.set_computer_use_active(
+                                self.raw_config
+                                    .computer_use
+                                    .as_ref()
+                                    .is_some_and(|c| c.enabled),
+                            );
                             if let Some((skills, prompt)) = refreshed_prompts.get(sid) {
                                 slot.skills = skills.clone();
                                 agent.set_system_prompt(prompt.clone());
@@ -2656,58 +2860,43 @@ impl RuntimeWorker {
                             normalize_project_key(&self.default_work_dir.to_string_lossy())
                         });
                     let prefix = format!("mcp__{}__", lmcode_mcp::sanitize_name_part(&name));
-                    if let Some(mgr) = self.mcp_pools.get_mut(&active_key) {
-                        if enable {
-                            match mgr.enable(&name).await {
-                                Ok(tools) => {
-                                    for slot in self.live_sessions.values_mut() {
-                                        if slot.work_dir_key != active_key {
-                                            continue;
-                                        }
-                                        slot.pending_mcp_removals.retain(|p| p != &prefix);
-                                        if !slot.is_turn_running()
-                                            && let Ok(mut agent) = slot.agent.try_lock()
-                                        {
-                                            agent.remove_tools_by_prefix(&prefix);
-                                            agent.extend_tools(tools.clone());
-                                        } else {
-                                            slot.pending_mcp_tools
-                                                .retain(|t| !t.name().starts_with(&prefix));
-                                            slot.pending_mcp_tools.extend(tools.clone());
-                                        }
-                                    }
-                                    let _ = self.ev_tx.send(RuntimeEvent::Notice(format!(
-                                        "MCP 服务 `{name}` 已启动"
-                                    )));
-                                }
-                                Err(err) => {
-                                    let _ = self.ev_tx.send(RuntimeEvent::Error(format!(
-                                        "启动 MCP `{name}` 失败: {err}"
-                                    )));
-                                }
+                    if let Some(mgr_arc) = self.mcp_pools.get(&active_key).cloned() {
+                        let internal_tx = self.internal_tx.clone();
+                        tokio::spawn(async move {
+                            let mut mgr = mgr_arc.lock().await;
+                            let (op, result) = if enable {
+                                (
+                                    McpOpKind::Enable,
+                                    mgr.enable(&name).await.map_err(|e| e.to_string()),
+                                )
+                            } else {
+                                let res = mgr
+                                    .disable(&name)
+                                    .await
+                                    .map(|()| Vec::new())
+                                    .map_err(|e| e.to_string());
+                                (McpOpKind::Disable, res)
+                            };
+                            let statuses = mgr.statuses();
+                            let mut all_tools = Vec::new();
+                            for st in &statuses {
+                                all_tools.extend(mgr.tools_for(&st.name));
                             }
-                        } else {
-                            let _ = mgr.disable(&name).await;
-                            for slot in self.live_sessions.values_mut() {
-                                if slot.work_dir_key != active_key {
-                                    continue;
-                                }
-                                slot.pending_mcp_tools
-                                    .retain(|t| !t.name().starts_with(&prefix));
-                                if !slot.is_turn_running()
-                                    && let Ok(mut agent) = slot.agent.try_lock()
-                                {
-                                    agent.remove_tools_by_prefix(&prefix);
-                                } else if !slot.pending_mcp_removals.contains(&prefix) {
-                                    slot.pending_mcp_removals.push(prefix.clone());
-                                }
-                            }
-                            let _ = self
-                                .ev_tx
-                                .send(RuntimeEvent::Notice(format!("MCP 服务 `{name}` 已停止")));
-                        }
+                            let _ = internal_tx.send(WorkerInternal::McpOpDone {
+                                work_dir_key: active_key,
+                                name,
+                                prefix,
+                                op,
+                                result,
+                                statuses,
+                                all_tools,
+                            });
+                        });
+                    } else {
+                        let _ = self.ev_tx.send(RuntimeEvent::Notice(
+                            "MCP 正在初始化，请稍候重试".to_string(),
+                        ));
                     }
-                    self.emit_panels_refresh(true).await;
                 }
                 RuntimeCommand::McpInstall { name, config_json } => {
                     let active_key = self
@@ -2717,42 +2906,34 @@ impl RuntimeWorker {
                             normalize_project_key(&self.default_work_dir.to_string_lossy())
                         });
                     let prefix = format!("mcp__{}__", lmcode_mcp::sanitize_name_part(&name));
-                    if let Some(mgr) = self.mcp_pools.get_mut(&active_key) {
-                        match mgr.install(&name, &config_json).await {
-                            Ok(()) => {
-                                let tools = mgr.tools_for(&name);
-                                for slot in self.live_sessions.values_mut() {
-                                    if slot.work_dir_key != active_key {
-                                        continue;
-                                    }
-                                    slot.pending_mcp_removals.retain(|p| p != &prefix);
-                                    if !slot.is_turn_running()
-                                        && let Ok(mut agent) = slot.agent.try_lock()
-                                    {
-                                        agent.remove_tools_by_prefix(&prefix);
-                                        agent.extend_tools(tools.clone());
-                                    } else {
-                                        slot.pending_mcp_tools
-                                            .retain(|t| !t.name().starts_with(&prefix));
-                                        slot.pending_mcp_tools.extend(tools.clone());
-                                    }
-                                }
-                                let _ = self.ev_tx.send(RuntimeEvent::Notice(format!(
-                                    "已安装并连接 MCP `{name}`"
-                                )));
+                    if let Some(mgr_arc) = self.mcp_pools.get(&active_key).cloned() {
+                        let internal_tx = self.internal_tx.clone();
+                        tokio::spawn(async move {
+                            let mut mgr = mgr_arc.lock().await;
+                            let result = match mgr.install(&name, &config_json).await {
+                                Ok(()) => Ok(mgr.tools_for(&name)),
+                                Err(err) => Err(err.to_string()),
+                            };
+                            let statuses = mgr.statuses();
+                            let mut all_tools = Vec::new();
+                            for st in &statuses {
+                                all_tools.extend(mgr.tools_for(&st.name));
                             }
-                            Err(err) => {
-                                let _ = self.ev_tx.send(RuntimeEvent::Error(format!(
-                                    "安装 MCP `{name}` 失败: {err}"
-                                )));
-                            }
-                        }
+                            let _ = internal_tx.send(WorkerInternal::McpOpDone {
+                                work_dir_key: active_key,
+                                name,
+                                prefix,
+                                op: McpOpKind::Install,
+                                result,
+                                statuses,
+                                all_tools,
+                            });
+                        });
                     } else {
                         let _ = self.ev_tx.send(RuntimeEvent::Notice(
                             "MCP 正在初始化，请稍候重试".to_string(),
                         ));
                     }
-                    self.emit_panels_refresh(true).await;
                 }
                 RuntimeCommand::McpUninstall { name } => {
                     let active_key = self
@@ -2762,35 +2943,35 @@ impl RuntimeWorker {
                             normalize_project_key(&self.default_work_dir.to_string_lossy())
                         });
                     let prefix = format!("mcp__{}__", lmcode_mcp::sanitize_name_part(&name));
-                    if let Some(mgr) = self.mcp_pools.get_mut(&active_key) {
-                        match mgr.uninstall(&name).await {
-                            Ok(_) => {
-                                for slot in self.live_sessions.values_mut() {
-                                    if slot.work_dir_key != active_key {
-                                        continue;
-                                    }
-                                    slot.pending_mcp_tools
-                                        .retain(|t| !t.name().starts_with(&prefix));
-                                    if !slot.is_turn_running()
-                                        && let Ok(mut agent) = slot.agent.try_lock()
-                                    {
-                                        agent.remove_tools_by_prefix(&prefix);
-                                    } else if !slot.pending_mcp_removals.contains(&prefix) {
-                                        slot.pending_mcp_removals.push(prefix.clone());
-                                    }
-                                }
-                                let _ = self
-                                    .ev_tx
-                                    .send(RuntimeEvent::Notice(format!("已卸载 MCP `{name}`")));
+                    if let Some(mgr_arc) = self.mcp_pools.get(&active_key).cloned() {
+                        let internal_tx = self.internal_tx.clone();
+                        tokio::spawn(async move {
+                            let mut mgr = mgr_arc.lock().await;
+                            let result = mgr
+                                .uninstall(&name)
+                                .await
+                                .map(|_| Vec::new())
+                                .map_err(|e| e.to_string());
+                            let statuses = mgr.statuses();
+                            let mut all_tools = Vec::new();
+                            for st in &statuses {
+                                all_tools.extend(mgr.tools_for(&st.name));
                             }
-                            Err(err) => {
-                                let _ = self.ev_tx.send(RuntimeEvent::Error(format!(
-                                    "卸载 MCP `{name}` 失败: {err}"
-                                )));
-                            }
-                        }
+                            let _ = internal_tx.send(WorkerInternal::McpOpDone {
+                                work_dir_key: active_key,
+                                name,
+                                prefix,
+                                op: McpOpKind::Uninstall,
+                                result,
+                                statuses,
+                                all_tools,
+                            });
+                        });
+                    } else {
+                        let _ = self.ev_tx.send(RuntimeEvent::Notice(
+                            "MCP 正在初始化，请稍候重试".to_string(),
+                        ));
                     }
-                    self.emit_panels_refresh(true).await;
                 }
                 RuntimeCommand::ActivateSkill { name, args } => {
                     if self.reject_if_active_running("触发 Skill") {
@@ -3007,13 +3188,16 @@ impl RuntimeWorker {
                 Err(err) => {
                     drop(agent);
                     drop(_guard);
-                    let _ = ev_tx.send(RuntimeEvent::TurnFinished {
-                        session_id: sid,
-                        steps: 0,
-                        interrupted: false,
-                        snapshot: snap,
-                    });
-                    let _ = ev_tx.send(RuntimeEvent::Error(format!("压缩失败: {err}")));
+                    if !was_deleted {
+                        let _ = ev_tx.send(RuntimeEvent::TurnFinished {
+                            session_id: sid.clone(),
+                            steps: 0,
+                            interrupted: false,
+                            snapshot: snap,
+                        });
+                        let _ = ev_tx.send(RuntimeEvent::Error(format!("压缩失败: {err}")));
+                        let _ = internal_tx.send(WorkerInternal::CompactFailed { session_id: sid });
+                    }
                 }
             }
         });
@@ -3168,7 +3352,7 @@ impl RuntimeWorker {
                 let _ = remote_tx.send(serde_json::json!({"type": "turn_done"}).to_string());
             }
 
-            match outcome {
+            let failed_prompt = match outcome {
                 Ok(done) => {
                     let _ = ev_tx.send(RuntimeEvent::TurnFinished {
                         session_id: sid.clone(),
@@ -3176,6 +3360,11 @@ impl RuntimeWorker {
                         interrupted: done.interrupted,
                         snapshot: snapshot.clone(),
                     });
+                    if done.interrupted && done.steps == 0 {
+                        Some((text, images))
+                    } else {
+                        None
+                    }
                 }
                 Err(err) => {
                     let err_text = format!("执行失败: {err}");
@@ -3194,14 +3383,16 @@ impl RuntimeWorker {
                         interrupted: true,
                         snapshot: snapshot.clone(),
                     });
+                    Some((text, images))
                 }
-            }
+            };
 
             let _ = internal_tx.send(WorkerInternal::TurnComplete {
                 session_id: sid,
                 title,
                 snapshot,
                 is_blank_after: !has_history,
+                failed_prompt,
             });
         });
     }

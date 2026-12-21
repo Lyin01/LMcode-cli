@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, oneshot};
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_LSP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const SEVERITY_LABELS: [&str; 4] = ["Error", "Warning", "Information", "Hint"];
 
 /// One diagnostic (severity + message + position).
@@ -37,6 +38,8 @@ pub struct LspLocation {
 pub struct LspClient {
     stdin: Arc<Mutex<ChildStdin>>,
     child: Option<Child>,
+    #[cfg(windows)]
+    _job_guard: Option<crate::win_job::WinJobGuard>,
     next_id: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     diagnostics: Arc<Mutex<HashMap<String, Vec<LspDiagnostic>>>>,
@@ -88,6 +91,8 @@ impl LspClient {
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| format!("failed to start `{program}`: {error}"))?;
+        #[cfg(windows)]
+        let job_guard = child.id().and_then(crate::win_job::WinJobGuard::assign);
         let stdin = Arc::new(Mutex::new(
             child.stdin.take().ok_or("LSP server has no stdin")?,
         ));
@@ -104,6 +109,8 @@ impl LspClient {
         let mut client = Self {
             stdin,
             child: Some(child),
+            #[cfg(windows)]
+            _job_guard: job_guard,
             next_id: AtomicU64::new(0),
             pending,
             diagnostics,
@@ -148,12 +155,15 @@ impl LspClient {
         let version = self.open_documents.entry(uri.clone()).or_insert(0);
         let result = if *version == 0 {
             *version = 1;
+            let doc_language_id = super::registry::language_for_path(&path.to_string_lossy())
+                .map(|lang| lang.language_id)
+                .unwrap_or(self.language_id.as_str());
             self.notify(
                 "textDocument/didOpen",
                 json!({
                     "textDocument": {
                         "uri": uri,
-                        "languageId": self.language_id,
+                        "languageId": doc_language_id,
                         "version": 1,
                         "text": content
                     }
@@ -253,6 +263,10 @@ impl LspClient {
                 .is_err()
         {
             let _ = child.kill().await;
+        }
+        #[cfg(windows)]
+        {
+            self._job_guard = None;
         }
     }
 
@@ -354,6 +368,10 @@ fn spawn_reader(
                 fail_pending(&pending).await;
                 return;
             };
+            if length > MAX_LSP_MESSAGE_BYTES {
+                fail_pending(&pending).await;
+                return;
+            }
             let mut buffer = vec![0u8; length];
             if reader.read_exact(&mut buffer).await.is_err() {
                 fail_pending(&pending).await;
@@ -504,33 +522,57 @@ pub fn path_to_uri(path: &Path) -> String {
     } else {
         format!("/{normalized}")
     };
-    let encoded: String = normalized
-        .chars()
-        .map(|ch| match ch {
-            ' ' => "%20".to_string(),
-            '#' => "%23".to_string(),
-            '?' => "%3F".to_string(),
-            other => other.to_string(),
-        })
-        .collect();
+    let bytes = normalized.as_bytes();
+    let has_drive_colon =
+        bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':';
+    let mut encoded = String::with_capacity(bytes.len() + 16);
+    for (idx, &byte) in bytes.iter().enumerate() {
+        let is_unreserved = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/')
+            || (has_drive_colon && idx == 2);
+        if is_unreserved {
+            encoded.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut encoded, "%{byte:02X}");
+        }
+    }
     format!("file://{encoded}")
 }
 
-/// Best-effort URI → path conversion.
+/// Best-effort URI → path conversion with full UTF-8 percent-decoding.
 pub fn uri_to_path(uri: &str) -> String {
     let stripped = uri.strip_prefix("file://").unwrap_or(uri);
-    let mut path = stripped
-        .replace("%3A", ":")
-        .replace("%3a", ":")
-        .replace("%20", " ")
-        .replace("%23", "#")
-        .replace("%3F", "?")
-        .replace("%3f", "?");
+    let bytes = stripped.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let mut path = String::from_utf8_lossy(&decoded).into_owned();
     // Windows drive form: /C:/x or /c:/x → C:/x or c:/x
     if path.len() >= 3 && path.starts_with('/') && path.as_bytes()[2] == b':' {
         path.remove(0);
     }
     path
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -552,6 +594,12 @@ mod tests {
             canonical_uri_key("file:///C:/x/y.rs"),
             canonical_uri_key("file:///c%3A/x/y.rs")
         );
+        // CJK directories and Next.js `[id]` bracket paths round-trip cleanly.
+        let cjk = Path::new("E:/06-项目代码/app/[id]/page.tsx");
+        let uri = path_to_uri(cjk);
+        assert!(uri.starts_with("file:///E:/06-%E9%A1%B9"));
+        assert!(uri.contains("%5Bid%5D"));
+        assert_eq!(uri_to_path(&uri), "E:/06-项目代码/app/[id]/page.tsx");
     }
 
     #[test]

@@ -30,7 +30,7 @@ pub mod subagent;
 pub mod tools;
 pub mod usage;
 #[cfg(windows)]
-pub(crate) mod win_job;
+pub mod win_job;
 
 pub use agent::{Agent, TurnOutcome, TurnUi};
 pub use error::CoreError;

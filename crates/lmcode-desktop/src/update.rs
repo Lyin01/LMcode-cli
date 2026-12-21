@@ -41,10 +41,11 @@ use crate::services::updater::{self, UpdateStatus};
 use crate::services::usage;
 use crate::services::window_state::{DesktopState, normalize_project_key};
 use crate::state::{
-    App, BackgroundSessionBuffer, CHAT_SEARCH_INPUT_ID, CMD_PALETTE_INPUT_ID, ChatEntry,
-    ExtensionsTab, GitTab, INLINE_TITLE_INPUT_ID, Message, PaletteAction, PendingApproval,
-    PendingQuestionState, PurgeTab, RightPanel, SLASH_COMMANDS, SessionActivity, SettingsTab,
-    ShortcutAction, SidebarTab, TasksTab,
+    App, BackgroundSessionBuffer, CHAT_SEARCH_INPUT_ID, CMD_PALETTE_INPUT_ID,
+    CMD_PALETTE_SCROLL_ID, ChatEntry, ExtensionsTab, GitTab, INLINE_TITLE_INPUT_ID, Message,
+    PaletteAction, PendingApproval, PendingQuestionState, PurgeTab, RightPanel, SLASH_COMMANDS,
+    SLASH_PALETTE_SCROLL_ID, SessionActivity, SettingsTab, ShortcutAction, SidebarTab, TasksTab,
+    git_hunk_confirm_key,
 };
 
 pub fn boot_with_args(
@@ -248,6 +249,7 @@ pub fn boot_with_args(
         pending_approval: None,
         pending_question: None,
         bg_sessions: HashMap::new(),
+        deleted_sessions: HashSet::new(),
         slash_palette_open: false,
         slash_selected_idx: 0,
         prompt_history: Vec::new(),
@@ -664,6 +666,7 @@ fn apply_transcript_event(
                 },
                 attachment_labels: labels,
                 image_handles: Vec::new(),
+                rolled_back: false,
             });
             true
         }
@@ -833,6 +836,15 @@ fn apply_transcript_event(
                 messages.last(),
                 Some(ChatEntry::Notice { is_error: true, .. })
             );
+            if *interrupted
+                && *steps == 0
+                && let Some(ChatEntry::User { rolled_back, .. }) = messages
+                    .iter_mut()
+                    .rev()
+                    .find(|e| matches!(e, ChatEntry::User { .. }))
+            {
+                *rolled_back = true;
+            }
             if *interrupted && !(*steps == 0 && ended_with_error) {
                 messages.push(ChatEntry::Notice {
                     text: format!("本轮回复已中断（已执行 {steps} 步）"),
@@ -848,6 +860,13 @@ fn apply_transcript_event(
             for entry in &mut messages[start_idx..] {
                 entry.finalize_thinking();
                 entry.refresh_markdown_links(&snapshot.work_dir);
+            }
+            if let Some(ChatEntry::User { rolled_back, .. }) = messages
+                .iter_mut()
+                .rev()
+                .find(|e| matches!(e, ChatEntry::User { .. }))
+            {
+                *rolled_back = true;
             }
             messages.push(ChatEntry::Notice {
                 text: message.clone(),
@@ -1029,7 +1048,10 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
 
                         let restored_bg = app.bg_sessions.remove(&snapshot.session_id);
                         app.snapshot = snapshot;
-                        app.sessions = sessions;
+                        app.sessions = sessions
+                            .into_iter()
+                            .filter(|s| !app.deleted_sessions.contains(&s.id))
+                            .collect();
                         app.available_models = available_models;
                         app.skills = skills;
                         app.mcp_servers = mcp_servers;
@@ -1096,7 +1118,10 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                         should_scroll = true;
                     }
                     RuntimeEvent::SessionsUpdated(sessions) => {
-                        app.sessions = sessions;
+                        app.sessions = sessions
+                            .into_iter()
+                            .filter(|s| !app.deleted_sessions.contains(&s.id))
+                            .collect();
                     }
                     RuntimeEvent::AvailableModelsUpdated(models) => {
                         app.available_models = models;
@@ -1106,6 +1131,9 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                         snapshot,
                         history,
                     } => {
+                        if app.deleted_sessions.contains(&session_id) {
+                            continue;
+                        }
                         if let Some(bg) = app.bg_sessions.get_mut(&session_id) {
                             let wd = snapshot.work_dir.clone();
                             bg.snapshot = snapshot;
@@ -1132,6 +1160,9 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                         session_id,
                         snapshot,
                     } => {
+                        if app.deleted_sessions.contains(&session_id) {
+                            continue;
+                        }
                         if session_id == app.snapshot.session_id
                             || app.snapshot.session_id.is_empty()
                         {
@@ -1167,6 +1198,9 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                             }
                             _ => "",
                         };
+                        if app.deleted_sessions.contains(ev_sid) {
+                            continue;
+                        }
                         let is_focused =
                             ev_sid == app.snapshot.session_id || app.snapshot.session_id.is_empty();
                         if is_focused {
@@ -1274,6 +1308,9 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                         }
                     }
                     RuntimeEvent::ApprovalResolved { session_id, allow } => {
+                        if app.deleted_sessions.contains(&session_id) {
+                            continue;
+                        }
                         if session_id == app.snapshot.session_id {
                             if app.pending_approval.take().is_some() {
                                 app.set_toast(
@@ -1665,6 +1702,15 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             if count > 0 {
                 let next = (app.cmd_palette_selected as isize + delta).rem_euclid(count as isize);
                 app.cmd_palette_selected = next as usize;
+                let ratio = if count <= 1 {
+                    0.0
+                } else {
+                    (app.cmd_palette_selected as f32) / ((count - 1) as f32)
+                };
+                return iced::widget::operation::snap_to(
+                    iced::widget::Id::new(CMD_PALETTE_SCROLL_ID),
+                    iced::widget::scrollable::RelativeOffset { x: 0.0, y: ratio },
+                );
             }
             Task::none()
         }
@@ -1706,6 +1752,9 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 app.chat_search_open = false;
                 app.chat_search_query.clear();
                 return App::focus_composer();
+            }
+            if app.messages.is_empty() {
+                return Task::none();
             }
             app.chat_search_open = true;
             iced::widget::operation::focus(iced::widget::Id::new(CHAT_SEARCH_INPUT_ID))
@@ -1807,7 +1856,14 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         }
         Message::DeleteSession(work_dir, session_id) => {
             app.pending_delete_session = None;
+            app.deleted_sessions.insert(session_id.clone());
             app.bg_sessions.remove(&session_id);
+            app.sessions.retain(|s| s.id != session_id);
+            let before_pins = app.persisted.pinned_sessions.len();
+            app.persisted.pinned_sessions.retain(|id| id != &session_id);
+            if app.persisted.pinned_sessions.len() != before_pins {
+                app.persisted.save();
+            }
             let _ = app.runtime.cmd_tx.send(RuntimeCommand::DeleteSession {
                 work_dir,
                 session_id,
@@ -1922,7 +1978,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 app.prompt_history_idx = None;
                 let txt = app.composer.text();
                 let should_open = txt.starts_with('/') && !txt.contains('\n') && txt.len() < 24;
-                if should_open != app.slash_palette_open {
+                if should_open || should_open != app.slash_palette_open {
                     app.slash_selected_idx = 0;
                 }
                 app.slash_palette_open = should_open;
@@ -2007,6 +2063,15 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 let next =
                     (app.slash_selected_idx as isize + delta).rem_euclid(matches.len() as isize);
                 app.slash_selected_idx = next as usize;
+                let ratio = if matches.len() <= 1 {
+                    0.0
+                } else {
+                    (app.slash_selected_idx as f32) / ((matches.len() - 1) as f32)
+                };
+                return iced::widget::operation::snap_to(
+                    iced::widget::Id::new(SLASH_PALETTE_SCROLL_ID),
+                    iced::widget::scrollable::RelativeOffset { x: 0.0, y: ratio },
+                );
             }
             Task::none()
         }
@@ -2085,9 +2150,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             let image_handles: Vec<image::Handle> = attachments
                 .iter()
                 .filter_map(|a| match &a.kind {
-                    AttachmentKind::Image { preview_bytes, .. } => {
-                        Some(image::Handle::from_bytes(preview_bytes.clone()))
-                    }
+                    AttachmentKind::Image { preview_handle, .. } => Some(preview_handle.clone()),
                     _ => None,
                 })
                 .collect();
@@ -2105,6 +2168,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 },
                 attachment_labels: labels,
                 image_handles,
+                rolled_back: false,
             });
 
             let target_sid = if app.snapshot.session_id.is_empty() {
@@ -2181,18 +2245,27 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             if trimmed.is_empty() {
                 return Task::none();
             }
-            // Count how many user turns exist from `idx` to the end of the transcript.
+            // Count how many committed (non-rolled-back) user turns exist from `idx`
+            // to the end of the transcript so editing a failed/rolled-back message
+            // passes `undo_count = 0` and never deletes the previous healthy turn.
             let undo_count = app
                 .messages
                 .get(idx..)
                 .map(|slice| {
                     slice
                         .iter()
-                        .filter(|e| matches!(e, ChatEntry::User { .. }))
+                        .filter(|e| {
+                            matches!(
+                                e,
+                                ChatEntry::User {
+                                    rolled_back: false,
+                                    ..
+                                }
+                            )
+                        })
                         .count()
                 })
-                .unwrap_or(1)
-                .max(1);
+                .unwrap_or(0);
             let sid = if app.snapshot.session_id.is_empty() {
                 None
             } else {
@@ -2470,6 +2543,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                         text: cmd.clone(),
                         attachment_labels: Vec::new(),
                         image_handles: Vec::new(),
+                        rolled_back: false,
                     });
                     let sid = if app.snapshot.session_id.is_empty() {
                         None
@@ -2695,6 +2769,16 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 Message::GitActionDone,
             )
         }
+        Message::ArmGitHunkDiscard(section, patch) => {
+            if app.arm_or_confirm(git_hunk_confirm_key(&patch)) {
+                update(
+                    app,
+                    Message::GitHunkAction(section, patch, git::HunkAction::Discard),
+                )
+            } else {
+                Task::none()
+            }
+        }
         Message::ArmGitDiscardFile(path, untracked) => {
             if app.arm_or_confirm(format!("git-discard:{path}")) {
                 update(app, Message::GitDiscardFile(path, untracked))
@@ -2753,7 +2837,11 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             Task::none()
         }
         Message::RefreshWorktrees => {
-            let wd = app.snapshot.work_dir.clone();
+            let wd = app
+                .git_repo
+                .root
+                .clone()
+                .unwrap_or_else(|| app.snapshot.work_dir.clone());
             Task::perform(
                 async move { git::list_worktrees(&wd).await },
                 Message::WorktreesLoaded,
@@ -2777,7 +2865,11 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 return Task::none();
             }
             app.new_worktree_branch.clear();
-            let wd = app.snapshot.work_dir.clone();
+            let wd = app
+                .git_repo
+                .root
+                .clone()
+                .unwrap_or_else(|| app.snapshot.work_dir.clone());
             Task::perform(
                 async move {
                     let path = git::add_worktree(&wd, &branch).await?;
@@ -2812,7 +2904,11 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             }
         }
         Message::RemoveWorktree(target) => {
-            let wd = app.snapshot.work_dir.clone();
+            let wd = app
+                .git_repo
+                .root
+                .clone()
+                .unwrap_or_else(|| app.snapshot.work_dir.clone());
             Task::perform(
                 async move {
                     git::remove_worktree(&wd, &target).await?;
@@ -2877,13 +2973,15 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             if !app.terminal_running {
                 let _ = update(app, Message::TerminalStart);
             }
+            let Some(term) = app.terminal.clone() else {
+                return Task::none();
+            };
             app.terminal_output.push_str(&format!("> {line}\n"));
-            if let Some(term) = app.terminal.clone() {
-                let payload = format!("{line}\r\n");
-                tokio::spawn(async move {
-                    let _ = term.lock().await.write(&payload).await;
-                });
-            }
+            let eol = if cfg!(windows) { "\r\n" } else { "\n" };
+            let payload = format!("{line}{eol}");
+            tokio::spawn(async move {
+                let _ = term.lock().await.write(&payload).await;
+            });
             App::scroll_terminal_to_bottom()
         }
         Message::TerminalClear => {
@@ -4799,6 +4897,7 @@ mod tests {
             pending_approval: None,
             pending_question: None,
             bg_sessions: HashMap::new(),
+            deleted_sessions: HashSet::new(),
             slash_palette_open: false,
             slash_selected_idx: 0,
             prompt_history: Vec::new(),
@@ -5123,7 +5222,7 @@ mod tests {
                 kind: AttachmentKind::Image {
                     mime: "image/png".to_string(),
                     data_url: "data:image/png;base64,AA==".to_string(),
-                    preview_bytes: vec![0],
+                    preview_handle: image::Handle::from_bytes(vec![0]),
                 },
             })
             .collect();
@@ -5619,6 +5718,7 @@ mod tests {
             text: "做个页面".to_string(),
             attachment_labels: vec![],
             image_handles: vec![],
+            rolled_back: false,
         });
         app.messages.push(ChatEntry::Assistant {
             raw_text: html_reply.to_string(),
@@ -5968,5 +6068,98 @@ mod tests {
             })),
         );
         assert!(app.git_diff.is_none());
+    }
+
+    #[test]
+    fn rsi_wave_deleted_tombstone_rolled_back_edit_resend_welcome_search_and_hunk_arming() {
+        let (mut app, mut cmd_rx) = test_app();
+
+        // 1. OpenChatSearch is ignored on Welcome screen (empty messages).
+        let _ = update(&mut app, Message::OpenChatSearch);
+        assert!(!app.chat_search_open);
+
+        // 2. DeleteSession tombstones the id, removes pinned entry, and blocks zombie resurrection!
+        app.persisted.pinned_sessions.push("bg-del".to_string());
+        ensure_bg_session(&mut app, "bg-del").turn_running = true;
+        let _ = update(
+            &mut app,
+            Message::DeleteSession(PathBuf::from("."), "bg-del".to_string()),
+        );
+        assert!(!app.bg_sessions.contains_key("bg-del"));
+        assert!(
+            !app.persisted
+                .pinned_sessions
+                .contains(&"bg-del".to_string())
+        );
+        let _ = cmd_rx.try_recv(); // drain DeleteSession cmd
+        let _ = update(
+            &mut app,
+            Message::RuntimeBatch(vec![RuntimeEvent::TextDelta {
+                session_id: "bg-del".to_string(),
+                delta: "late zombie token".to_string(),
+            }]),
+        );
+        assert!(
+            !app.bg_sessions.contains_key("bg-del"),
+            "late events for a deleted session must never resurrect it in bg_sessions"
+        );
+
+        // 3. TurnError marks the failed user bubble `rolled_back = true`, so EditResend on it
+        //    sends `undo_count = 0` and preserves the earlier healthy turn!
+        app.messages.push(ChatEntry::User {
+            text: "first good prompt".to_string(),
+            attachment_labels: vec![],
+            image_handles: vec![],
+            rolled_back: false,
+        });
+        app.messages.push(ChatEntry::User {
+            text: "second failed prompt".to_string(),
+            attachment_labels: vec![],
+            image_handles: vec![],
+            rolled_back: false,
+        });
+        let _ = update(
+            &mut app,
+            Message::RuntimeBatch(vec![RuntimeEvent::TurnError {
+                session_id: "sess-1".to_string(),
+                message: "API 400".to_string(),
+            }]),
+        );
+        let _ = update(&mut app, Message::StartEditUserMsg(1));
+        let _ = update(
+            &mut app,
+            Message::EditUserDraftChanged("fixed prompt".to_string()),
+        );
+        let _ = update(&mut app, Message::ConfirmEditResend);
+        match cmd_rx.try_recv().expect("EditResend sent") {
+            RuntimeCommand::EditResend {
+                undo_count, text, ..
+            } => {
+                assert_eq!(
+                    undo_count, 0,
+                    "editing a rolled-back bubble must not undo prior turn"
+                );
+                assert_eq!(text, "fixed prompt");
+            }
+            other => panic!("expected EditResend, got {other:?}"),
+        }
+
+        // 4. Typing inside an open slash palette resets slash_selected_idx to 0.
+        app.slash_palette_open = true;
+        app.slash_selected_idx = 5;
+        let _ = update(
+            &mut app,
+            Message::ComposerAction(text_editor::Action::Edit(text_editor::Edit::Insert('/'))),
+        );
+        assert!(app.slash_palette_open);
+        assert_eq!(app.slash_selected_idx, 0);
+
+        // 5. ArmGitHunkDiscard requires 2 clicks before firing GitHunkAction.
+        let patch = "@@ -1,1 +1,1 @@\n-old\n+new\n".to_string();
+        let _ = update(
+            &mut app,
+            Message::ArmGitHunkDiscard(git::DiffSectionKind::Unstaged, patch.clone()),
+        );
+        assert!(app.is_confirm_armed(&git_hunk_confirm_key(&patch)));
     }
 }

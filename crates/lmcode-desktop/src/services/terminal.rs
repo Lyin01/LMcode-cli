@@ -65,7 +65,9 @@ impl Utf8CarryDecoder {
 
 pub struct ProjectTerminal {
     stdin: Arc<Mutex<tokio::process::ChildStdin>>,
-    pid: Option<u32>,
+    pid: Arc<std::sync::Mutex<Option<u32>>>,
+    #[cfg(windows)]
+    job: Option<lmcode_core::win_job::WinJobGuard>,
     _waiter: tokio::task::JoinHandle<()>,
 }
 
@@ -81,7 +83,10 @@ impl ProjectTerminal {
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("启动项目终端失败: {err}"))?;
-        let pid = child.id();
+        let raw_pid = child.id();
+        #[cfg(windows)]
+        let job = raw_pid.and_then(lmcode_core::win_job::WinJobGuard::assign);
+        let pid = Arc::new(std::sync::Mutex::new(raw_pid));
         let stdin = child
             .stdin
             .take()
@@ -130,8 +135,14 @@ impl ProjectTerminal {
             })
         });
 
+        let pid_for_waiter = Arc::clone(&pid);
         let waiter = tokio::spawn(async move {
             let code = child.wait().await.ok().and_then(|s| s.code());
+            // Clear PID immediately once the shell exits so stop()/Drop can never
+            // target an OS-recycled PID later.
+            if let Ok(mut guard) = pid_for_waiter.lock() {
+                *guard = None;
+            }
             // Drain both stdout and stderr tasks before signaling Exited so final lines never drop.
             if let Some(h) = out_handle {
                 let _ = h.await;
@@ -145,6 +156,8 @@ impl ProjectTerminal {
         Ok(Self {
             stdin: Arc::new(Mutex::new(stdin)),
             pid,
+            #[cfg(windows)]
+            job,
             _waiter: waiter,
         })
     }
@@ -162,7 +175,14 @@ impl ProjectTerminal {
     }
 
     pub fn stop(&mut self) {
-        kill_tree(self.pid.take());
+        let pid = self.pid.lock().ok().and_then(|mut g| g.take());
+        #[cfg(windows)]
+        let had_job = self.job.take().is_some();
+        #[cfg(not(windows))]
+        let had_job = false;
+        if !had_job {
+            kill_tree(pid);
+        }
     }
 }
 

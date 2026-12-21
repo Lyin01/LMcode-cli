@@ -121,6 +121,7 @@ mod tests {
             name: name.to_string(),
             arguments: None,
             stream_index: Some(index),
+            thought_signature: None,
         })
     }
 

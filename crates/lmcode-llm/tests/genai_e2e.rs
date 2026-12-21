@@ -117,7 +117,11 @@ async fn streams_thought_text_tool_call_and_usage() {
         ]
     );
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].id, "call_1");
+    assert!(
+        calls[0].id.starts_with("call_") && calls[0].id.len() > "call_".len(),
+        "expected unique call_ id, got {:?}",
+        calls[0].id
+    );
     assert_eq!(calls[0].name, "Read");
     assert_eq!(calls[0].arguments.as_deref(), Some(r#"{"path":"a.txt"}"#));
 

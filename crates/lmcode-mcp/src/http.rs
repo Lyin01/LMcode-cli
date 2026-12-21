@@ -385,7 +385,7 @@ async fn parse_sse_response(
                     let payload = data_lines.join("\n");
                     data_lines.clear();
                     if let Ok(value) = serde_json::from_str::<Value>(payload.trim())
-                        && value.get("id").and_then(Value::as_u64) == Some(id)
+                        && is_matching_rpc_response(&value, id)
                     {
                         return extract_result(value, server_name);
                     }
@@ -399,7 +399,7 @@ async fn parse_sse_response(
                 // trailing blank line before EOF or next message.
                 if data_lines.len() == 1
                     && let Ok(value) = serde_json::from_str::<Value>(data.trim())
-                    && value.get("id").and_then(Value::as_u64) == Some(id)
+                    && is_matching_rpc_response(&value, id)
                 {
                     return extract_result(value, server_name);
                 }
@@ -421,12 +421,18 @@ async fn parse_sse_response(
     if !data_lines.is_empty() {
         let payload = data_lines.join("\n");
         if let Ok(value) = serde_json::from_str::<Value>(payload.trim())
-            && value.get("id").and_then(Value::as_u64) == Some(id)
+            && is_matching_rpc_response(&value, id)
         {
             return extract_result(value, server_name);
         }
     }
     Err(McpError::Disconnected(server_name.to_string()))
+}
+
+fn is_matching_rpc_response(value: &Value, id: u64) -> bool {
+    value.get("id").and_then(Value::as_u64) == Some(id)
+        && value.get("method").is_none()
+        && (value.get("result").is_some() || value.get("error").is_some())
 }
 
 #[cfg(test)]
@@ -492,5 +498,37 @@ mod tests {
         };
         let client = HttpMcpClient::new("clamped", &huge).unwrap();
         assert_eq!(client.timeout.as_millis(), MAX_TIMEOUT_MS as u128);
+    }
+
+    #[test]
+    fn sse_rpc_matcher_ignores_server_initiated_requests_with_same_id() {
+        let server_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "sampling/createMessage",
+            "params": {}
+        });
+        assert!(
+            !is_matching_rpc_response(&server_req, 1),
+            "server-initiated request sharing id=1 must not match client response"
+        );
+        let notif = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {}
+        });
+        assert!(!is_matching_rpc_response(&notif, 1));
+        let ok_resp = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "tools": [] }
+        });
+        assert!(is_matching_rpc_response(&ok_resp, 1));
+        let err_resp = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": { "code": -32601, "message": "not found" }
+        });
+        assert!(is_matching_rpc_response(&err_resp, 1));
     }
 }

@@ -252,12 +252,21 @@ impl McpManager {
         if let Some(existing) = self.servers.iter().position(|entry| entry.name == name) {
             self.servers.remove(existing);
         }
-        match connect_entry(&mut entry).await {
-            Ok(()) => {
+        match tokio::time::timeout(STARTUP_CONNECT_TIMEOUT, connect_entry(&mut entry)).await {
+            Ok(Ok(())) => {
                 self.servers.push(entry);
                 Ok(())
             }
-            Err(error) => {
+            Ok(Err(error)) => {
+                entry.error = Some(error.to_string());
+                self.servers.push(entry);
+                Err(error)
+            }
+            Err(_) => {
+                let error = McpError::Timeout {
+                    server: name.to_string(),
+                    ms: STARTUP_CONNECT_TIMEOUT.as_millis() as u64,
+                };
                 entry.error = Some(error.to_string());
                 self.servers.push(entry);
                 Err(error)

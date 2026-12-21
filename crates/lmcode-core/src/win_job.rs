@@ -72,7 +72,7 @@ unsafe extern "system" {
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Dropping this guard closes the job
 /// handle and causes the Windows kernel to terminate all processes assigned to
 /// the job and all of their descendants.
-pub(crate) struct WinJobGuard {
+pub struct WinJobGuard {
     handle: isize,
 }
 
@@ -82,7 +82,7 @@ impl WinJobGuard {
     /// Returns `None` if the process has already exited or the OS rejects job
     /// assignment (for example inside a restricted nested job environment),
     /// allowing callers to fall back gracefully to `taskkill /T /F`.
-    pub(crate) fn assign(pid: u32) -> Option<Self> {
+    pub fn assign(pid: u32) -> Option<Self> {
         if pid == 0 {
             return None;
         }
