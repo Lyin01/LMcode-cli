@@ -259,7 +259,7 @@ fn check_auth(
         .and_then(|v| v.strip_prefix("Bearer "));
     let provided = header_token.or(query_token).unwrap_or_default();
     let expected = ctx.token.read().map(|g| g.clone()).unwrap_or_default();
-    if constant_time_eq(provided, &expected) {
+    if !expected.is_empty() && constant_time_eq(provided, &expected) {
         if let Ok(mut limiter) = ctx.auth_limiter.lock() {
             limiter.record_success();
         }
@@ -285,6 +285,8 @@ struct MessageBody {
 #[derive(Deserialize)]
 struct ApproveBody {
     allow: bool,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 async fn remote_page() -> Html<&'static str> {
@@ -367,8 +369,15 @@ async fn api_approve(
     if let Err(code) = check_auth(&ctx, &headers, q.token.as_deref()) {
         return code;
     }
+    let sid = body.session_id.or_else(|| {
+        ctx.status
+            .read()
+            .ok()
+            .map(|s| s.session_id.clone())
+            .filter(|s| !s.is_empty())
+    });
     let _ = ctx.commands.send(RuntimeCommand::RespondApproval {
-        session_id: None,
+        session_id: sid,
         allow: body.allow,
     });
     StatusCode::OK

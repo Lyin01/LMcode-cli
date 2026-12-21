@@ -523,6 +523,11 @@ fn parse_xlsx_shared_strings(xml: &str) -> Vec<String> {
                     in_t = true;
                 }
             }
+            Ok(Event::Empty(e)) => {
+                if e.local_name().as_ref() == "si" {
+                    strings.push(String::new());
+                }
+            }
             Ok(Event::Text(e)) if in_t => {
                 current.push_str(e.as_ref());
             }
@@ -694,5 +699,15 @@ mod tests {
         let sheet = r#"<worksheet><sheetData><row><c t="s"><v>0</v></c><c t="s"><v>1</v></c></row><row><c t="s"><v>0</v></c><c><v>42</v></c></row></sheetData></worksheet>"#;
         let table = parse_xlsx_sheet(sheet, &parse_xlsx_shared_strings(shared));
         assert_eq!(table.trim(), "项目 & 名称\t预算\n项目 & 名称\t42");
+    }
+
+    #[test]
+    fn xlsx_empty_shared_string_element_preserves_subsequent_indices() {
+        let shared = r#"<sst><si><t>A</t></si><si/><si><t>C</t></si></sst>"#;
+        let strings = parse_xlsx_shared_strings(shared);
+        assert_eq!(strings, vec!["A", "", "C"]);
+        let sheet = r#"<worksheet><sheetData><row><c t="s"><v>0</v></c><c t="s"><v>1</v></c><c t="s"><v>2</v></c></row></sheetData></worksheet>"#;
+        let table = parse_xlsx_sheet(sheet, &strings);
+        assert_eq!(table.trim(), "A\t\tC");
     }
 }

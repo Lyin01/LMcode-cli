@@ -400,6 +400,11 @@ impl Agent {
         self.computer_use_active = active;
     }
 
+    /// Hot-reload the assembled system prompt (e.g. after editing `~/.lmcode/AGENTS.md` or skills).
+    pub fn set_system_prompt(&mut self, system_prompt: impl Into<String>) {
+        self.system_prompt = system_prompt.into();
+    }
+
     /// Preferences, pending tasks, the todo nudge, and the computer-use contract.
     ///
     /// Called before each model request. A missing memo store or a lookup error
@@ -590,9 +595,11 @@ impl Agent {
         if let Some(sandbox) = config.default_file_sandbox {
             guard.sandbox = sandbox;
         }
-        if let Some(permission) = &config.permission {
-            guard.rules = permission.rules.clone();
-        }
+        guard.rules = config
+            .permission
+            .as_ref()
+            .map(|permission| permission.rules.clone())
+            .unwrap_or_default();
     }
 
     /// `manual`, `yolo`, or `auto`. Yolo does not bypass the file sandbox.
@@ -626,18 +633,23 @@ impl Agent {
     /// Apply `[loop_control]` tuning overrides from `config.toml`.
     pub fn apply_loop_control_config(&mut self, config: &RawConfig) {
         let Some(lc) = config.loop_control.clone() else {
+            self.max_steps = DEFAULT_MAX_STEPS;
+            self.max_retries = DEFAULT_MAX_RETRY_ATTEMPTS;
+            self.stream_first_token_timeout_ms = None;
+            self.stream_idle_timeout_ms = None;
+            self.loop_control = None;
             return;
         };
-        if let Some(max_steps) = lc.max_steps_per_turn
-            && max_steps > 0
-        {
-            self.max_steps = (max_steps as usize).min(500);
-        }
-        if let Some(max_retries) = lc.max_retries_per_step
-            && max_retries > 0
-        {
-            self.max_retries = (max_retries as u32).clamp(1, 10);
-        }
+        self.max_steps = lc
+            .max_steps_per_turn
+            .filter(|&v| v > 0)
+            .map(|v| (v as usize).min(500))
+            .unwrap_or(DEFAULT_MAX_STEPS);
+        self.max_retries = lc
+            .max_retries_per_step
+            .filter(|&v| v > 0)
+            .map(|v| (v as u32).clamp(1, 10))
+            .unwrap_or(DEFAULT_MAX_RETRY_ATTEMPTS);
         self.stream_first_token_timeout_ms = lc.stream_first_token_timeout_ms.filter(|ms| *ms > 0);
         self.stream_idle_timeout_ms = lc.stream_idle_timeout_ms.filter(|ms| *ms > 0);
         self.pipeline.apply_loop_control(&lc);
@@ -4040,5 +4052,52 @@ mod tests {
         assert_eq!(ui.retries.len(), 1);
         assert_eq!(ui.retries[0].0, 2);
         assert_eq!(ui.retries[0].1, 2);
+    }
+
+    #[test]
+    fn apply_permission_and_loop_control_configs_reset_when_cleared() {
+        let provider = Arc::new(MockProvider {
+            turns: Mutex::new(VecDeque::new()),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(provider, Vec::new(), "initial prompt", PathBuf::from("."));
+
+        let populated = crate::config::RawConfig {
+            default_permission_mode: Some(crate::config::PermissionMode::Auto),
+            permission: Some(crate::config::PermissionConfig {
+                rules: vec![crate::config::StoredPermissionRule {
+                    decision: crate::config::RuleDecision::Deny,
+                    scope: crate::config::RuleScope::User,
+                    pattern: "Bash(rm *)".to_string(),
+                    reason: None,
+                }],
+            }),
+            loop_control: Some(crate::config::LoopControlConfig {
+                max_steps_per_turn: Some(12),
+                max_retries_per_step: Some(9),
+                stream_first_token_timeout_ms: Some(5_000),
+                stream_idle_timeout_ms: Some(8_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        agent.apply_permission_config(&populated);
+        agent.apply_loop_control_config(&populated);
+        assert_eq!(agent.permission.read().unwrap().rules.len(), 1);
+        assert_eq!(agent.max_steps, 12);
+        assert_eq!(agent.max_retries, 9);
+
+        let cleared = crate::config::RawConfig::default();
+        agent.apply_permission_config(&cleared);
+        agent.apply_loop_control_config(&cleared);
+        assert!(
+            agent.permission.read().unwrap().rules.is_empty(),
+            "removing [permission] must clear stale rules"
+        );
+        assert_eq!(agent.max_steps, DEFAULT_MAX_STEPS);
+        assert_eq!(agent.max_retries, DEFAULT_MAX_RETRY_ATTEMPTS);
+
+        agent.set_system_prompt("updated prompt");
+        assert_eq!(agent.system_prompt, "updated prompt");
     }
 }

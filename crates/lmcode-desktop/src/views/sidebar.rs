@@ -92,16 +92,27 @@ pub fn view(app: &App) -> Element<'_, Message> {
     ]
     .spacing(6);
 
-    // 3. Soft borderless search pill (with Ctrl+K quick-palette trigger)
-    let search_box = container(
-        row![
-            icons::icon(icons::SEARCH, 13.0, t.text_muted),
-            text_input("搜索会话或项目...", &app.sidebar_search)
-                .on_input(Message::SidebarSearchChanged)
-                .padding([6, 2])
-                .size(12.5)
-                .style(theme::borderless_input_style(mode))
-                .width(Length::Fill),
+    // 3. Soft borderless search pill (with clear button & Ctrl+K quick-palette trigger)
+    let mut search_row = row![
+        icons::icon(icons::SEARCH, 13.0, t.text_muted),
+        text_input("搜索会话或项目...", &app.sidebar_search)
+            .on_input(Message::SidebarSearchChanged)
+            .padding([6, 2])
+            .size(12.5)
+            .style(theme::borderless_input_style(mode))
+            .width(Length::Fill),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    if !app.sidebar_search.is_empty() {
+        search_row = search_row.push(
+            button(icons::icon(icons::CLOSE_X, 12.0, t.text_muted))
+                .padding([2, 4])
+                .style(theme::ghost_button(mode, false))
+                .on_press(Message::SidebarSearchChanged(String::new())),
+        );
+    } else {
+        search_row = search_row.push(
             button(
                 text(if cfg!(target_os = "macos") {
                     "⌘K"
@@ -115,13 +126,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .padding([2, 5])
             .style(theme::ghost_button(mode, false))
             .on_press(Message::OpenCommandPalette),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding([2, 10])
-    .style(theme::search_pill_box(mode));
+        );
+    }
+    let search_box = container(search_row)
+        .width(Length::Fill)
+        .padding([2, 10])
+        .style(theme::search_pill_box(mode));
 
     // 4. Session list header + segmented [最近 | 项目] toggle
     let segmented = container(
@@ -172,8 +182,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let mut sessions_col = column![].spacing(2).width(Length::Fill);
 
     if filtered.is_empty() {
+        let empty_msg = if app.sessions.is_empty() {
+            "暂无历史会话"
+        } else {
+            "暂无匹配会话"
+        };
         sessions_col = sessions_col.push(
-            container(text("暂无匹配会话").size(12).color(t.text_muted))
+            container(text(empty_msg).size(12).color(t.text_muted))
                 .padding([24, 8])
                 .center_x(Length::Fill),
         );
@@ -446,12 +461,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .align_y(Alignment::Center);
 
             if item.activity.is_active() {
-                item_row = item_row.push(
+                item_row = item_row.push(icon_tooltip(
                     button(icons::icon(icons::SQUARE_STOP, 10.0, t.error))
                         .padding([4, 5])
                         .style(theme::ghost_button(mode, false))
                         .on_press(Message::CancelSessionTurn(item.session_id)),
-                );
+                    "停止该并行任务",
+                    mode,
+                ));
             }
             active_col = active_col.push(item_row);
         }
@@ -532,7 +549,7 @@ fn session_row<'a>(app: &'a App, s: &'a SessionState, pinned: bool) -> Element<'
                 .width(Length::Fill),
             button(text("保存").size(11))
                 .padding([4, 7])
-                .style(theme::primary_button(mode))
+                .style(theme::terracotta_button(mode))
                 .on_press(Message::ConfirmRenameSession),
             button(icons::icon(icons::CLOSE_X, 12.0, t.text_muted))
                 .padding([4, 5])

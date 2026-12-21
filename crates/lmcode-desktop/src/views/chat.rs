@@ -508,7 +508,12 @@ fn view_tool_group<'a>(app: &'a App, start: usize, end: usize) -> Element<'a, Me
         }
     }
     let summary_title = format!("执行了 {total} 个工具步骤");
-    let names_hint = truncate_chars(&preview_names.join(" · "), 48);
+    let hint_cap = if center_pane_width(app) < 600.0 {
+        22
+    } else {
+        44
+    };
+    let names_hint = truncate_display_width(&preview_names.join(" · "), hint_cap);
 
     let header = button(
         row![
@@ -628,9 +633,19 @@ fn view_single_tool_row<'a>(
     } else {
         icons::CHEVRON_RIGHT
     };
-    let preview_arg = human_tool_summary(name, arguments);
+    let arg_cap = if center_pane_width(app) < 600.0 {
+        24
+    } else {
+        48
+    };
+    let preview_arg = truncate_display_width(&human_tool_summary(name, arguments), arg_cap);
+    let tool_local_path = crate::services::open_target::extract_tool_local_path(
+        name,
+        arguments,
+        &app.snapshot.work_dir,
+    );
 
-    let header = button(
+    let toggle_btn = button(
         row![
             icons::icon(chev, 11.5, t.text_muted),
             status_pill(badge_label.to_string(), bg, fg, fg),
@@ -652,6 +667,35 @@ fn view_single_tool_row<'a>(
     .padding([5, 8])
     .style(theme::ghost_button(mode, false))
     .on_press(Message::ToggleToolBlock(idx));
+
+    let header: Element<'a, Message> = if let Some(path) = tool_local_path {
+        let open_tip = format!("打开文件：{}", path.display());
+        row![
+            toggle_btn,
+            icon_tooltip(
+                button(icons::icon(icons::EXTERNAL_LINK, 12.0, t.link))
+                    .padding([5, 6])
+                    .style(theme::ghost_button(mode, false))
+                    .on_press(Message::OpenLocalPath(path.clone())),
+                open_tip,
+                mode,
+            ),
+            icon_tooltip(
+                button(icons::icon(icons::FOLDER_OPEN, 12.0, t.text_muted))
+                    .padding([5, 6])
+                    .style(theme::ghost_button(mode, false))
+                    .on_press(Message::RevealInExplorer(path)),
+                "在资源管理器中定位",
+                mode,
+            ),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+    } else {
+        toggle_btn.into()
+    };
 
     let mut card = column![header].spacing(6).width(Length::Fill);
 
@@ -766,7 +810,7 @@ fn view_entry<'a>(
                                 .on_press(Message::CancelEditResend),
                             button(text("保存并重发").size(12))
                                 .padding([5, 14])
-                                .style(theme::primary_button(mode))
+                                .style(theme::terracotta_button(mode))
                                 .on_press(Message::ConfirmEditResend),
                         ]
                         .spacing(8),
@@ -898,6 +942,7 @@ fn view_entry<'a>(
         ChatEntry::Assistant {
             raw_text,
             markdown: md_content,
+            referenced_paths,
             thinking,
             thinking_expanded,
             thinking_started_at,
@@ -1119,6 +1164,71 @@ fn view_entry<'a>(
                 // Assistant message action bar (only when not actively streaming this very message)
                 let still_streaming_this = app.turn_running && idx + 1 == app.messages.len();
                 if !still_streaming_this {
+                    // Quick-open & Reveal-in-Explorer chips for local files/folders mentioned in prose
+                    if !referenced_paths.is_empty() {
+                        let mut file_chips = row![].spacing(6).align_y(Alignment::Center);
+                        for rp in referenced_paths {
+                            let p = &rp.path;
+                            let is_dir = rp.is_dir;
+                            let name = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| {
+                                    if is_dir {
+                                        format!("{s}/")
+                                    } else {
+                                        s.to_string()
+                                    }
+                                })
+                                .unwrap_or_else(|| short_dir_name(&p.to_string_lossy()));
+                            let label = truncate_display_width(&name, 26);
+                            let icon_bytes = if is_dir {
+                                icons::FOLDER
+                            } else {
+                                icons::FILE_TEXT
+                            };
+                            let chip_group = container(
+                                row![
+                                    icon_tooltip(
+                                        button(
+                                            row![
+                                                icons::icon(icon_bytes, 12.0, t.link),
+                                                text(label).size(11.5).color(t.text_primary),
+                                            ]
+                                            .spacing(5)
+                                            .align_y(Alignment::Center),
+                                        )
+                                        .padding([4, 8])
+                                        .style(theme::ghost_button(mode, false))
+                                        .on_press(Message::OpenLocalPath(p.clone())),
+                                        format!("单击打开：{}", p.display()),
+                                        mode,
+                                    ),
+                                    icon_tooltip(
+                                        button(icons::icon(icons::FOLDER_OPEN, 12.0, t.text_muted))
+                                            .padding([4, 6])
+                                            .style(theme::ghost_button(mode, false))
+                                            .on_press(Message::RevealInExplorer(p.clone())),
+                                        "在资源管理器中定位",
+                                        mode,
+                                    ),
+                                ]
+                                .spacing(0)
+                                .align_y(Alignment::Center),
+                            )
+                            .style(theme::quiet_card(mode, 8.0));
+                            file_chips = file_chips.push(chip_group);
+                        }
+                        col = col.push(
+                            scrollable(file_chips)
+                                .direction(scrollable::Direction::Horizontal(
+                                    scrollable::Scrollbar::new().width(4).scroller_width(4),
+                                ))
+                                .style(theme::subtle_scrollable(mode)),
+                        );
+                    }
+
                     let copy_key = format!("asst-{idx}");
                     let copied = app.is_copied(&copy_key);
                     let mut actions = row![
@@ -1390,7 +1500,7 @@ fn view_question_card<'a>(app: &'a App, state: &'a PendingQuestionState) -> Elem
         row![
             button(text("提交回答").size(13))
                 .padding([7, 16])
-                .style(theme::primary_button(mode))
+                .style(theme::terracotta_button(mode))
                 .on_press(Message::SubmitQuestion),
             button(text("跳过").size(12.5))
                 .padding([7, 12])
@@ -1633,16 +1743,14 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
                     }
                 }
             }
-            // Smart Ctrl+Shift+V (image paste) & Ctrl+V (image if clipboard holds image, else text).
+            // Smart Ctrl+V (image if clipboard holds image, else text).
+            // Ctrl+Shift+V is handled once globally in `keys_sub` to avoid double-pasting.
             if key_press.modifiers.command()
-                && matches!(key_press.key.as_ref(), keyboard::Key::Character("v"))
+                && !key_press.modifiers.shift()
+                && !key_press.modifiers.alt()
+                && matches!(key_press.key.as_ref(), keyboard::Key::Character("v" | "V"))
             {
-                if key_press.modifiers.shift() {
-                    return Some(text_editor::Binding::Custom(Message::PasteClipboardImage));
-                }
-                if !key_press.modifiers.alt() {
-                    return Some(text_editor::Binding::Custom(Message::ComposerSmartPaste));
-                }
+                return Some(text_editor::Binding::Custom(Message::ComposerSmartPaste));
             }
             // Slash palette Up/Down navigation
             if slash_open {
@@ -1689,7 +1797,7 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
 
     // Integrated bottom controls bar
     let center_w = center_pane_width(app);
-    let compact_composer = center_w < 720.0;
+    let compact_composer = center_w < if show_project_picker { 840.0 } else { 720.0 };
 
     // Friendly model selector
     let mut models: Vec<ModelChoice> = app
@@ -1930,10 +2038,16 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
     }
 
     if compact_composer {
-        let top_controls = left_controls.push(model_picker).push(thinking_widget);
-        let bottom_controls = row![perm_picker, plan_chip, space::horizontal(), right_actions]
-            .spacing(4)
-            .align_y(Alignment::Center);
+        let top_controls = left_controls.push(model_picker);
+        let bottom_controls = row![
+            thinking_widget,
+            perm_picker,
+            plan_chip,
+            space::horizontal(),
+            right_actions
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
         card_col = card_col.push(top_controls).push(bottom_controls);
     } else {
         let bottom_bar = left_controls
@@ -1973,9 +2087,11 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
             "Enter 发送 · Shift+Enter 换行 · Ctrl+K 速切"
         };
 
-        let mut footer = row![
-            text(shortcut_hint).size(11).color(t.text_muted),
-            space::horizontal(),
+        let mut footer = row![].spacing(8).align_y(Alignment::Center);
+        if center_w >= 640.0 {
+            footer = footer.push(text(shortcut_hint).size(11).color(t.text_muted));
+        }
+        footer = footer.push(space::horizontal()).push(
             text(format!(
                 "ctx {} / {} ({pct}%) · total {} · {} 步",
                 format_tokens(app.snapshot.context_tokens),
@@ -1986,9 +2102,7 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
             .size(11)
             .font(theme::mono_font())
             .color(ctx_color),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        );
 
         if pct >= 70 && !app.turn_running {
             footer = footer.push(

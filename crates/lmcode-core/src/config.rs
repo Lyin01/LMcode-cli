@@ -397,6 +397,7 @@ pub fn write_secret_file_atomic(path: &Path, text: &str) -> Result<(), CoreError
 /// Write `config` back to `path`, including settings-panel sections and any
 /// top-level keys this schema does not model.
 pub fn save_config(path: &Path, config: &RawConfig) -> Result<(), CoreError> {
+    validate_permission_rules(config).map_err(CoreError::Config)?;
     let text = render_config(config).map_err(CoreError::Config)?;
     write_secret_file_atomic(path, &text)
 }
@@ -1181,5 +1182,31 @@ video_in = false
         assert!(saved.contains("custom_headers"), "{saved}");
         assert!(saved.contains("reasoning_effort = \"high\""), "{saved}");
         assert!(saved.contains("image_in = false"), "{saved}");
+    }
+
+    #[test]
+    fn save_config_rejects_invalid_permission_rule_pattern() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let cfg = RawConfig {
+            permission: Some(PermissionConfig {
+                rules: vec![StoredPermissionRule {
+                    decision: RuleDecision::Deny,
+                    scope: RuleScope::User,
+                    pattern: "Bash(rm -rf *".to_string(),
+                    reason: None,
+                }],
+            }),
+            ..RawConfig::default()
+        };
+        let err = save_config(&path, &cfg).unwrap_err();
+        assert!(
+            err.to_string().contains("missing closing paren"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !path.exists(),
+            "save_config must not write invalid config to disk"
+        );
     }
 }

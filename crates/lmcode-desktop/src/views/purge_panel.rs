@@ -26,30 +26,30 @@ pub fn view(app: &App) -> Element<'_, Message> {
             row![
                 status_pill(badge_txt.to_string(), bg, fg, fg),
                 text(format!(
-                    "规则 {} 条 · 备份 {} 份",
+                    "{} 规则 · {} 备份",
                     app.purge_status.rules.len(),
                     app.purge_status.backup_count
                 ))
-                .size(12)
+                .size(11.5)
                 .color(t.text_muted),
                 space::horizontal(),
-                button(text("打开 AGENTS.md").size(11.5))
-                    .padding([4, 8])
+                button(text("AGENTS.md").size(11.5))
+                    .padding([4, 7])
                     .style(theme::ghost_button(mode, false))
                     .on_press(Message::OpenLocalPath(
                         app.purge_status.agents_md_path.clone(),
                     )),
-                button(text("打开目录").size(11.5))
-                    .padding([4, 8])
+                button(text("目录").size(11.5))
+                    .padding([4, 7])
                     .style(theme::ghost_button(mode, false))
                     .on_press(Message::PurgeRevealDir),
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(Alignment::Center),
             row![
                 button(text("应用清洗到 AGENTS.md").size(12.5))
                     .padding([6, 12])
-                    .style(theme::primary_button(mode))
+                    .style(theme::terracotta_button(mode))
                     .on_press(Message::PurgeApply),
                 button(text("还原覆盖段").size(12.5))
                     .padding([6, 12])
@@ -148,7 +148,7 @@ fn view_override(app: &App) -> Element<'_, Message> {
         row![
             button(text("保存正文").size(12.5))
                 .padding([6, 14])
-                .style(theme::primary_button(mode))
+                .style(theme::terracotta_button(mode))
                 .on_press(Message::PurgeSavePrompt),
             button(text("清空").size(12.5))
                 .padding([6, 12])
@@ -201,7 +201,7 @@ fn view_presets(app: &App) -> Element<'_, Message> {
                         row![
                             button(text("替换覆盖段").size(11.5))
                                 .padding([4, 10])
-                                .style(theme::primary_button(mode))
+                                .style(theme::terracotta_button(mode))
                                 .on_press(Message::PurgeUsePreset(
                                     preset.id.clone(),
                                     PresetApplyMode::Replace,
@@ -258,7 +258,7 @@ fn view_rules(app: &App) -> Element<'_, Message> {
                 .style(theme::input_style(mode)),
             button(text("保存规则").size(12))
                 .padding([5, 12])
-                .style(theme::primary_button(mode))
+                .style(theme::terracotta_button(mode))
                 .on_press(Message::PurgeSaveRule),
         ]
         .spacing(6),
@@ -330,7 +330,7 @@ fn view_skills(app: &App) -> Element<'_, Message> {
     let actions = row![
         button(text("同步内置技能包").size(12))
             .padding([6, 12])
-            .style(theme::primary_button(mode))
+            .style(theme::terracotta_button(mode))
             .on_press(Message::PurgeSyncSkills),
         button(text("导入本地技能目录...").size(12))
             .padding([6, 12])

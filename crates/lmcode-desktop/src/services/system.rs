@@ -135,29 +135,111 @@ fn load_tray_icon() -> Result<Icon, String> {
 
 pub fn open_external_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
         return Err("仅允许打开 http:// 或 https:// 链接".to_string());
     }
     open::that(trimmed).map_err(|err| format!("无法打开链接: {err}"))
 }
 
-pub fn open_local_path(path: &Path) -> Result<(), String> {
-    open::that(path).map_err(|err| format!("无法打开路径 {}: {err}", path.display()))
+fn is_dangerous_executable(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.as_str(),
+                    "exe"
+                        | "bat"
+                        | "cmd"
+                        | "com"
+                        | "msi"
+                        | "msp"
+                        | "ps1"
+                        | "vbs"
+                        | "vbe"
+                        | "js"
+                        | "jse"
+                        | "wsf"
+                        | "wsh"
+                        | "hta"
+                        | "lnk"
+                        | "scr"
+                        | "pif"
+                        | "reg"
+                        | "cpl"
+                )
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Safely open a local file or directory. Executable/script files on Windows are
+/// revealed in Explorer instead of directly executed, returning `Ok(Some(notice))`.
+pub fn open_local_path(path: &Path) -> Result<Option<String>, String> {
+    if crate::services::open_target::is_unsafe_remote_or_unc(&path.to_string_lossy()) {
+        return Err("已拦截不安全的远程/UNC 路径".to_string());
+    }
+    #[cfg(windows)]
+    let normalized = std::path::PathBuf::from(path.to_string_lossy().replace('/', "\\"));
+    #[cfg(not(windows))]
+    let normalized = path.to_path_buf();
+
+    if !normalized.exists() {
+        return Err(format!("路径不存在: {}", normalized.display()));
+    }
+    if normalized.is_file() && is_dangerous_executable(&normalized) {
+        reveal_in_file_manager(&normalized)?;
+        return Ok(Some(format!(
+            "出于安全考虑，已在资源管理器中定位可执行文件：{}",
+            normalized
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("文件")
+        )));
+    }
+    open::that(&normalized)
+        .map(|()| None)
+        .map_err(|err| format!("无法打开路径 {}: {err}", normalized.display()))
 }
 
 pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    if crate::services::open_target::is_unsafe_remote_or_unc(&path.to_string_lossy()) {
+        return Err("已拦截不安全的远程/UNC 路径".to_string());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // Normalize forward slashes to Windows backslashes for `explorer.exe`.
-        let normalized = path.to_string_lossy().replace('/', "\\");
-        if path.is_dir() {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let target = if abs.exists() {
+            abs
+        } else if let Some(parent) = abs.parent().filter(|p| p.exists()) {
+            parent.to_path_buf()
+        } else {
+            return Err(format!("路径不存在: {}", abs.display()));
+        };
+        let mut normalized = target.to_string_lossy().replace('/', "\\");
+        while normalized.len() > 3 && normalized.ends_with('\\') {
+            normalized.pop();
+        }
+        if target.is_dir() {
             std::process::Command::new("explorer.exe")
                 .arg(&normalized)
                 .spawn()
                 .map_err(|err| format!("打开资源管理器失败: {err}"))?;
         } else {
-            // Use `raw_arg` so `/select,"path with spaces"` isn't wrapped as `"/select,path"`.
             let escaped = normalized.replace('"', "");
             std::process::Command::new("explorer.exe")
                 .raw_arg(format!("/select,\"{escaped}\""))
@@ -168,6 +250,9 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
+        if !path.exists() {
+            return Err(format!("路径不存在: {}", path.display()));
+        }
         std::process::Command::new("open")
             .args(["-R", &path.to_string_lossy()])
             .spawn()
@@ -176,7 +261,14 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let parent = path.parent().unwrap_or(path);
+        if !path.exists() {
+            return Err(format!("路径不存在: {}", path.display()));
+        }
+        let parent = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
         open::that(parent).map_err(|err| format!("打开目录失败: {err}"))
     }
 }
@@ -195,21 +287,18 @@ pub fn open_in_vscode(path: &Path) -> Result<(), String> {
                 candidates.push(Path::new(&dir).join("Microsoft VS Code\\Code.exe"));
             }
         }
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                candidates.push(dir.join("Code.exe"));
+                candidates.push(dir.join("code.cmd"));
+            }
+        }
         if let Some(exe) = candidates.into_iter().find(|p| p.is_file()) {
             std::process::Command::new(exe)
                 .arg(path)
+                .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map_err(|err| format!("启动 VS Code 失败: {err}"))?;
-            return Ok(());
-        }
-        // Fallback to `code.cmd` on PATH (custom install locations / portable VS Code).
-        if std::process::Command::new("cmd")
-            .args(["/C", "code"])
-            .arg(path)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .is_ok()
-        {
             return Ok(());
         }
         Err("未检测到 VS Code 安装路径".to_string())

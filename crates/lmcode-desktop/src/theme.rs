@@ -58,8 +58,6 @@ pub struct LmTokens {
     pub text_secondary: Color,
     pub text_muted: Color,
     pub accent: Color,
-    pub accent_hover: Color,
-    pub accent_fg: Color,
     pub accent_soft: Color,
     pub link: Color,
     pub success: Color,
@@ -92,8 +90,6 @@ pub const DARK_TOKENS: LmTokens = LmTokens {
     text_secondary: rgb(0xc8, 0xc4, 0xbb),
     text_muted: rgb(0x8e, 0x8a, 0x82),
     accent: rgb(0xe8, 0xe5, 0xdc),
-    accent_hover: rgb(0xf7, 0xf5, 0xee),
-    accent_fg: rgb(0x1b, 0x1a, 0x18),
     accent_soft: rgba(0xf0, 0xec, 0xe4, 0.085),
     link: rgb(0xa8, 0xc4, 0xe7),
     success: rgb(0x6f, 0xbf, 0x8b),
@@ -124,8 +120,6 @@ pub const LIGHT_TOKENS: LmTokens = LmTokens {
     text_secondary: rgb(0x4c, 0x47, 0x40),
     text_muted: rgb(0x75, 0x6f, 0x66),
     accent: rgb(0x2f, 0x2c, 0x27),
-    accent_hover: rgb(0x1c, 0x1a, 0x17),
-    accent_fg: rgb(0xff, 0xff, 0xff),
     accent_soft: rgba(0x28, 0x24, 0x1e, 0.065),
     link: rgb(0x2f, 0x5d, 0x90),
     success: rgb(0x2b, 0x78, 0x4e),
@@ -206,6 +200,19 @@ pub fn subtle_rule(mode: ThemeMode) -> impl Fn(&Theme) -> rule::Style {
     move |_| rule::Style {
         color: t.border_subtle,
         radius: Radius::new(0.0),
+        fill_mode: rule::FillMode::Full,
+        snap: true,
+    }
+}
+
+pub fn quote_bar_rule(mode: ThemeMode) -> impl Fn(&Theme) -> rule::Style {
+    let t = tokens(mode);
+    move |_| rule::Style {
+        color: Color {
+            a: 0.65,
+            ..t.claude_accent
+        },
+        radius: Radius::new(2.0),
         fill_mode: rule::FillMode::Full,
         snap: true,
     }
@@ -633,31 +640,6 @@ pub fn badge_style(bg: Color, fg: Color, border: Color) -> impl Fn(&Theme) -> co
 
 // ── Button styles ───────────────────────────────────────────────────────────
 
-pub fn primary_button(mode: ThemeMode) -> impl Fn(&Theme, button::Status) -> button::Style {
-    let t = tokens(mode);
-    move |_, status| {
-        let bg = match status {
-            button::Status::Hovered | button::Status::Pressed => t.accent_hover,
-            button::Status::Disabled => t.bg_active,
-            button::Status::Active => t.accent,
-        };
-        let fg = match status {
-            button::Status::Disabled => t.text_muted,
-            _ => t.accent_fg,
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: fg,
-            border: Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
-                radius: Radius::new(8.0),
-            },
-            ..Default::default()
-        }
-    }
-}
-
 pub fn send_circle_button(
     mode: ThemeMode,
     ready: bool,
@@ -747,6 +729,7 @@ pub fn subtle_chip_button(mode: ThemeMode) -> impl Fn(&Theme, button::Status) ->
         let bg = match status {
             button::Status::Hovered => t.bg_active,
             button::Status::Pressed => t.bg_elevated,
+            button::Status::Disabled => t.bg_code,
             _ => {
                 if mode == ThemeMode::Dark {
                     rgba(0xf0, 0xec, 0xe4, 0.06)
@@ -757,6 +740,7 @@ pub fn subtle_chip_button(mode: ThemeMode) -> impl Fn(&Theme, button::Status) ->
         };
         let fg = match status {
             button::Status::Hovered | button::Status::Pressed => t.text_primary,
+            button::Status::Disabled => t.text_muted,
             _ => t.text_secondary,
         };
         button::Style {
@@ -936,11 +920,15 @@ pub fn secondary_button(mode: ThemeMode) -> impl Fn(&Theme, button::Status) -> b
             button::Status::Pressed => t.bg_active,
             _ => Color::TRANSPARENT,
         };
+        let (fg, border_color) = match status {
+            button::Status::Disabled => (t.text_muted, t.border_subtle),
+            _ => (t.text_primary, t.border),
+        };
         button::Style {
             background: Some(Background::Color(bg)),
-            text_color: t.text_primary,
+            text_color: fg,
             border: Border {
-                color: t.border,
+                color: border_color,
                 width: 1.0,
                 radius: Radius::new(8.0),
             },
@@ -955,6 +943,18 @@ pub fn ghost_button(
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     let t = tokens(mode);
     move |_, status| {
+        if matches!(status, button::Status::Disabled) {
+            return button::Style {
+                background: Some(Background::Color(Color::TRANSPARENT)),
+                text_color: t.text_muted,
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: Radius::new(7.0),
+                },
+                ..Default::default()
+            };
+        }
         let bg = if active {
             t.bg_active
         } else {

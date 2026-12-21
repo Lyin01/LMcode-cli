@@ -2,6 +2,21 @@
 
 纯原生 Rust GPU 桌面客户端（`iced 0.14` + `wgpu` DX12/Vulkan + `tiny-skia` 自动回退），零 Electron、零 WebView2、零 Node.js 运行时，进程内直连 `lmcode-core` / `lmcode-llm` / `lmcode-mcp` / `lmcode-memory`，并与旧版 Electron / CLI / TUI 共享 `~/.lmcode/` 配置、历史会话与记忆库。
 
+## 0.10.7
+
+新增对话内本地文件/目录/链接一键可点击打开能力，并完成覆盖核心配置、运行时安全、Markdown 渲染与全屏设置的深度 RSI 加固：
+
+- **对话路径与工具文件一键可点击打开（含安全防护）**：
+  - 自动将助手回复中的行内反引号路径（如 `` `E:/06-项目代码/pelican-bike-ride/` ``、`` `index.html` ``、`src/main.rs:42`）、裸 Windows 绝对路径、裸 `http(s)://` URL 与含空格相对路径转为可点击链接，并在消息底部与 `Read`/`Write`/`Edit` 工具行提供一键「打开」与「在资源管理器中定位」快捷按钮。
+  - 严格拦截 UNC / SMB 混合斜杠（`/\`、`\/`）、设备前缀（`\\?\`、`\\.\`）与 `javascript:` / `data:` 危险协议；Windows 上对 `.exe` / `.bat` / `.ps1` / `.cmd` 等可执行脚本默认改为在资源管理器中定位展示而不直接执行，防止误点触发。
+- **核心配置与运行时深度修复（`lmcode-core` & `lmcode-desktop`）**：
+  - `save_config` 与设置界面前置校验 `[[permission.rules]]` 语法，防止非法规则写坏 `config.toml`；修复删除最后一条权限规则或清空 `[loop_control]` 后运行时未重置的问题。
+  - 修复 `ReloadConfig` 热重载：正确校验供应商停用状态、停用/移除供应商后立即清除内存密钥、热更新 `AGENTS.md` 系统提示词与 `SkillTool`；补齐后台 `CronTick` 空闲会话清理、非焦点会话 `Regenerate`/`EditResend` 串焦修复与 `compact` 异常时 `turn_running` 复位。
+  - 修复 Windows 内嵌终端 UTF-8 乱码与原始初始化命令回显、XLSX 空 `<si/>` 共享字符串索引偏移、远程服务 `check_auth` 空令牌防 fail-open 与多会话审批定向路由、VS Code 启动去除 `cmd /C` 注入风险，以及非阻塞附件读取与冷启动发送保护。
+- **Claude Desktop 级 Markdown、快捷键与全屏设置打磨**：
+  - Markdown 渲染全面升级：加粗各级标题、代码块空行保高不折叠、暖陶红竖线引用块、卡片式表格与浅色主题兼容图片链接；移除 `Ctrl+Shift+V` 双重粘贴并修复欧系 AltGr / 非 QWERTY 键盘布局快捷键冲突；新增 `RawConfig` 页面 `Ctrl+S` 保存、未保存标记与内联 TOML 错误条。
+  - 窄窗响应式与交互细节：彻底修复窄窗/抽屉打开时输入框发送键挤压与侧边栏开关无效问题；为删除供应商/模型、Git 丢弃与移除 Worktree 增加 4 秒二次点击防误操作确认；补全全屏设置通用页内嵌快捷键速查、搜索自动切页、编辑自动滚动到底部、按钮禁用态视觉反馈、余额/更新查询加载态及 Git Diff 横向不换行滚动。
+
 ## 0.10.6
 
 全面向 Claude Desktop 视觉与交互品质靠齐，并重构为真·全屏设置中心：

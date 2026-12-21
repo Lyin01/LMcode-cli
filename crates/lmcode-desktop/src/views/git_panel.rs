@@ -9,7 +9,7 @@ use crate::services::git::{DiffHunk, DiffSectionKind, GitChangeKind, HunkAction}
 use crate::services::window_state::normalize_project_key;
 use crate::state::{App, GitTab, Message};
 use crate::theme;
-use crate::views::{status_pill, tab_chip, truncate_chars};
+use crate::views::{icon_tooltip, status_pill, tab_chip, truncate_chars, truncate_display_width};
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let mode = app.theme_mode;
@@ -84,7 +84,7 @@ fn view_changes(app: &App) -> Element<'_, Message> {
 
     let header = row![
         status_pill(
-            branch_label.to_string(),
+            truncate_display_width(branch_label, 18),
             t.accent_soft,
             t.text_primary,
             t.border_strong,
@@ -117,7 +117,7 @@ fn view_changes(app: &App) -> Element<'_, Message> {
             .width(Length::Fill),
         button(text("提交").size(12.5))
             .padding([6, 14])
-            .style(theme::primary_button(mode))
+            .style(theme::terracotta_button(mode))
             .on_press(Message::GitCommit),
     ]
     .spacing(6)
@@ -176,27 +176,44 @@ fn view_changes(app: &App) -> Element<'_, Message> {
             .align_y(Alignment::Center);
 
             if change.unstaged || is_untracked {
-                file_row = file_row.push(
+                file_row = file_row.push(icon_tooltip(
                     button(text("+").size(12).color(t.success))
                         .padding([2, 7])
                         .style(theme::ghost_button(mode, false))
                         .on_press(Message::GitStageFile(change.path.clone(), true)),
-                );
+                    "暂存此文件",
+                    mode,
+                ));
             }
             if change.staged {
-                file_row = file_row.push(
+                file_row = file_row.push(icon_tooltip(
                     button(text("−").size(12).color(t.warning))
                         .padding([2, 7])
                         .style(theme::ghost_button(mode, false))
                         .on_press(Message::GitStageFile(change.path.clone(), false)),
-                );
+                    "取消暂存此文件",
+                    mode,
+                ));
             }
-            file_row = file_row.push(
+            let discard_armed = app.is_confirm_armed(&format!("git-discard:{}", change.path));
+            let discard_btn = if discard_armed {
+                button(text("确认?").size(11).color(t.error))
+                    .padding([2, 6])
+                    .style(theme::danger_button(mode))
+                    .on_press(Message::ArmGitDiscardFile(
+                        change.path.clone(),
+                        is_untracked,
+                    ))
+            } else {
                 button(text("丢弃").size(11).color(t.error))
                     .padding([2, 6])
                     .style(theme::ghost_button(mode, false))
-                    .on_press(Message::GitDiscardFile(change.path.clone(), is_untracked)),
-            );
+                    .on_press(Message::ArmGitDiscardFile(
+                        change.path.clone(),
+                        is_untracked,
+                    ))
+            };
+            file_row = file_row.push(discard_btn);
 
             files_col = files_col.push(file_row);
         }
@@ -215,7 +232,7 @@ fn view_changes(app: &App) -> Element<'_, Message> {
     let diff_area: Element<'_, Message> = if let Some(diff) = &app.git_diff {
         let mut diff_col = column![
             row![
-                text(diff.path.as_str())
+                text(truncate_display_width(&diff.path, 34))
                     .size(12.5)
                     .font(theme::mono_font())
                     .color(t.text_primary),
@@ -251,10 +268,17 @@ fn view_changes(app: &App) -> Element<'_, Message> {
         } else if diff.is_untracked {
             diff_col = diff_col.push(
                 container(
-                    text(diff.raw_preview.as_str())
-                        .size(11.5)
-                        .font(theme::mono_font())
-                        .color(t.text_secondary),
+                    scrollable(
+                        text(diff.raw_preview.as_str())
+                            .size(11.5)
+                            .font(theme::mono_font())
+                            .wrapping(text::Wrapping::None)
+                            .color(t.text_secondary),
+                    )
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::new().width(4).scroller_width(4),
+                    ))
+                    .style(theme::subtle_scrollable(mode)),
                 )
                 .width(Length::Fill)
                 .padding(8)
@@ -357,7 +381,7 @@ fn view_hunk<'a>(
         }
     }
 
-    let mut lines_col = column![].spacing(1).width(Length::Fill);
+    let mut lines_col = column![].spacing(1);
     for line in &hunk.lines {
         let color = if line.starts_with('+') && !line.starts_with("+++") {
             t.success
@@ -372,11 +396,18 @@ fn view_hunk<'a>(
             text(line.as_str())
                 .size(11.5)
                 .font(theme::mono_font())
+                .wrapping(text::Wrapping::None)
                 .color(color),
         );
     }
 
-    container(column![action_row, lines_col].spacing(6))
+    let lines_scroll = scrollable(lines_col)
+        .direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new().width(4).scroller_width(4),
+        ))
+        .style(theme::subtle_scrollable(mode));
+
+    container(column![action_row, lines_scroll].spacing(6))
         .width(Length::Fill)
         .padding(8)
         .style(theme::code_box(mode))
@@ -400,7 +431,7 @@ fn view_worktrees(app: &App) -> Element<'_, Message> {
         .width(Length::Fill),
         button(text("创建 Worktree").size(12))
             .padding([6, 12])
-            .style(theme::primary_button(mode))
+            .style(theme::terracotta_button(mode))
             .on_press(Message::AddWorktree),
     ]
     .spacing(6)
@@ -437,11 +468,12 @@ fn view_worktrees(app: &App) -> Element<'_, Message> {
             .spacing(6);
 
             if !is_current && !is_main_repo {
+                let wt_armed = app.is_confirm_armed(&format!("rm-wt:{}", wt.path));
                 actions = actions.push(
-                    button(text("移除").size(11.5))
+                    button(text(if wt_armed { "确认移除?" } else { "移除" }).size(11.5))
                         .padding([4, 9])
                         .style(theme::danger_button(mode))
-                        .on_press(Message::RemoveWorktree(wt.path.clone())),
+                        .on_press(Message::ArmRemoveWorktree(wt.path.clone())),
                 );
             }
 

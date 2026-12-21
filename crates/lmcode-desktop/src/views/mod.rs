@@ -574,7 +574,7 @@ fn view_command_palette(app: &App) -> Element<'_, Message> {
 
 pub fn icon_tooltip<'a>(
     content: impl Into<Element<'a, Message>>,
-    label: &'a str,
+    label: impl text::IntoFragment<'a>,
     mode: ThemeMode,
 ) -> Element<'a, Message> {
     tooltip(
@@ -631,6 +631,81 @@ pub struct ChatMarkdownViewer<'a> {
 impl<'a> markdown::Viewer<'a, Message> for ChatMarkdownViewer<'a> {
     fn on_link_click(url: markdown::Uri) -> Message {
         Message::OpenUrl(url.to_string())
+    }
+
+    fn heading(
+        &self,
+        settings: markdown::Settings,
+        level: &'a markdown::HeadingLevel,
+        text_content: &'a markdown::Text,
+        index: usize,
+    ) -> Element<'a, Message> {
+        let size = match level {
+            markdown::HeadingLevel::H1 => settings.h1_size,
+            markdown::HeadingLevel::H2 => settings.h2_size,
+            markdown::HeadingLevel::H3 => settings.h3_size,
+            markdown::HeadingLevel::H4 => settings.h4_size,
+            markdown::HeadingLevel::H5 => settings.h5_size,
+            markdown::HeadingLevel::H6 => settings.h6_size,
+        };
+        let bold_font = iced::Font {
+            weight: iced::font::Weight::Bold,
+            ..settings.style.font
+        };
+        container(
+            rich_text(text_content.spans(settings.style))
+                .on_link_click(Self::on_link_click)
+                .font(bold_font)
+                .size(size),
+        )
+        .padding(Padding {
+            top: if index > 0 {
+                settings.text_size.0 / 2.0
+            } else {
+                0.0
+            },
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
+        .into()
+    }
+
+    fn image(
+        &self,
+        settings: markdown::Settings,
+        url: &'a markdown::Uri,
+        title: &'a str,
+        alt: &markdown::Text,
+    ) -> Element<'a, Message> {
+        let t = theme::tokens(self.mode);
+        let alt_spans = alt.spans(settings.style);
+        let label: Element<'a, Message> = if !title.trim().is_empty() {
+            text(title).size(12.5).color(t.link).into()
+        } else if !alt_spans.is_empty() {
+            rich_text(alt_spans)
+                .size(12.5)
+                .on_link_click(Self::on_link_click)
+                .into()
+        } else {
+            text(truncate_display_width(url, 48))
+                .size(12.5)
+                .color(t.link)
+                .into()
+        };
+        button(
+            row![
+                icons::icon(icons::IMAGE, 13.5, t.link),
+                label,
+                icons::icon(icons::EXTERNAL_LINK, 11.5, t.text_muted),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 10])
+        .style(theme::subtle_chip_button(self.mode))
+        .on_press(Message::OpenUrl(url.to_string()))
+        .into()
     }
 
     fn code_block(
@@ -695,11 +770,19 @@ impl<'a> markdown::Viewer<'a, Message> for ChatMarkdownViewer<'a> {
         .style(theme::code_block_header(self.mode));
 
         let code_lines = column(lines.iter().map(|line| {
-            rich_text(line.spans(settings.style))
-                .on_link_click(Self::on_link_click)
-                .font(settings.style.code_block_font)
-                .size(settings.code_size)
-                .into()
+            let spans = line.spans(settings.style);
+            if spans.is_empty() {
+                text(" ")
+                    .font(settings.style.code_block_font)
+                    .size(settings.code_size)
+                    .into()
+            } else {
+                rich_text(spans)
+                    .on_link_click(Self::on_link_click)
+                    .font(settings.style.code_block_font)
+                    .size(settings.code_size)
+                    .into()
+            }
         }))
         .spacing(2);
 
@@ -712,6 +795,38 @@ impl<'a> markdown::Viewer<'a, Message> for ChatMarkdownViewer<'a> {
         container(column![header, body].width(Length::Fill))
             .width(Length::Fill)
             .style(theme::code_block_card(self.mode))
+            .into()
+    }
+
+    fn quote(
+        &self,
+        settings: markdown::Settings,
+        contents: &'a [markdown::Item],
+    ) -> Element<'a, Message> {
+        container(
+            row![
+                rule::vertical(3).style(theme::quote_bar_rule(self.mode)),
+                container(markdown::items(self, settings, contents)).width(Length::Fill),
+            ]
+            .height(Length::Shrink)
+            .spacing(10),
+        )
+        .width(Length::Fill)
+        .padding([8, 12])
+        .style(theme::quiet_card(self.mode, 8.0))
+        .into()
+    }
+
+    fn table(
+        &self,
+        settings: markdown::Settings,
+        columns: &'a [markdown::Column],
+        rows: &'a [markdown::Row],
+    ) -> Element<'a, Message> {
+        container(markdown::table(self, settings, columns, rows))
+            .width(Length::Fill)
+            .padding([6, 8])
+            .style(theme::quiet_card(self.mode, 10.0))
             .into()
     }
 

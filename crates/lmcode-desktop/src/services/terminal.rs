@@ -176,14 +176,15 @@ fn build_shell_command(cwd: &Path) -> tokio::process::Command {
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        // Switch codepage to UTF-8 (65001) and force PowerShell Console streams to UTF-8
-        // so Chinese paths, git output, and compiler diagnostics never garble on GBK locales.
-        let mut cmd = tokio::process::Command::new("cmd.exe");
+        // Invoke powershell.exe directly (avoiding cmd.exe quoting corruption) and force
+        // UTF-8 Console & pipe encodings so Chinese paths/output never garble on GBK locales.
+        let mut cmd = tokio::process::Command::new("powershell.exe");
         cmd.args([
-            "/d",
-            "/s",
-            "/c",
-            "chcp 65001>nul & powershell.exe -NoLogo -NoProfile -NoExit -Command \"[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding\"",
+            "-NoLogo",
+            "-NoProfile",
+            "-NoExit",
+            "-Command",
+            "[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding",
         ])
         .current_dir(cwd)
         .creation_flags(CREATE_NO_WINDOW);

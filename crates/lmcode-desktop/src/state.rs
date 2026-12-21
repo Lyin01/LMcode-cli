@@ -1,7 +1,7 @@
 //! Complete Elm application state and message catalog for LMcode Native Desktop.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -30,6 +30,7 @@ use crate::services::attachments::{
 use crate::services::git::{
     DiffSectionKind, GitFileDiff, GitRepoSnapshot, HunkAction, WorktreeEntry,
 };
+use crate::services::open_target::ReferencedPath;
 use crate::services::purge::{PresetApplyMode, PurgePreset, PurgeSkill, PurgeStatus};
 use crate::services::remote::{RemoteInfo, RemoteService};
 use crate::services::system::{NativeOsHandles, SystemAction};
@@ -45,6 +46,7 @@ pub const COMPOSER_ID: &str = "lmcode-composer";
 pub const CMD_PALETTE_INPUT_ID: &str = "lmcode-cmd-palette-input";
 pub const CHAT_SEARCH_INPUT_ID: &str = "lmcode-chat-search-input";
 pub const INLINE_TITLE_INPUT_ID: &str = "lmcode-inline-title-input";
+pub const SETTINGS_SCROLL_ID: &str = "lmcode-settings-scroll";
 
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/plan", "切换 Plan 只读规划模式"),
@@ -146,6 +148,21 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
+    pub const ALL: [SettingsTab; 12] = [
+        Self::General,
+        Self::Providers,
+        Self::Models,
+        Self::Safety,
+        Self::ComputerUse,
+        Self::LoopControl,
+        Self::Extensions,
+        Self::Memory,
+        Self::Remote,
+        Self::Purge,
+        Self::RawConfig,
+        Self::Updates,
+    ];
+
     pub fn title(self) -> &'static str {
         match self {
             Self::General => "通用与外观",
@@ -351,6 +368,7 @@ pub enum ChatEntry {
     Assistant {
         raw_text: String,
         markdown: Box<markdown::Content>,
+        referenced_paths: Vec<ReferencedPath>,
         thinking: String,
         thinking_expanded: bool,
         thinking_user_toggled: bool,
@@ -372,7 +390,7 @@ pub enum ChatEntry {
 }
 
 impl ChatEntry {
-    pub fn from_history(bubble: HistoryBubble) -> Self {
+    pub fn from_history(bubble: HistoryBubble, work_dir: &Path) -> Self {
         match bubble.role.as_str() {
             "user" => {
                 let (attachment_labels, clean_text) = extract_attachment_blocks(&bubble.text);
@@ -398,15 +416,37 @@ impl ChatEntry {
                 text: bubble.text,
                 is_error: false,
             },
-            _ => Self::Assistant {
-                markdown: Box::new(markdown::Content::parse(&bubble.text)),
-                raw_text: bubble.text,
-                thinking: bubble.thinking,
-                thinking_expanded: false,
-                thinking_user_toggled: false,
-                thinking_started_at: None,
-                thinking_duration_ms: None,
-            },
+            _ => {
+                let linked =
+                    crate::services::open_target::linkify_local_paths(&bubble.text, work_dir);
+                Self::Assistant {
+                    markdown: Box::new(markdown::Content::parse(&linked.markdown)),
+                    referenced_paths: linked.referenced_paths,
+                    raw_text: bubble.text,
+                    thinking: bubble.thinking,
+                    thinking_expanded: false,
+                    thinking_user_toggled: false,
+                    thinking_started_at: None,
+                    thinking_duration_ms: None,
+                }
+            }
+        }
+    }
+
+    /// Re-parse completed Assistant prose with clickable local file/folder links
+    /// and precompute existing referenced local paths off the render hot path.
+    pub fn refresh_markdown_links(&mut self, work_dir: &Path) {
+        if let Self::Assistant {
+            raw_text,
+            markdown,
+            referenced_paths,
+            ..
+        } = self
+            && !raw_text.is_empty()
+        {
+            let linked = crate::services::open_target::linkify_local_paths(raw_text, work_dir);
+            **markdown = markdown::Content::parse(&linked.markdown);
+            *referenced_paths = linked.referenced_paths;
         }
     }
 
@@ -515,7 +555,6 @@ pub enum Message {
     OpenLocalPath(PathBuf),
     RevealInExplorer(PathBuf),
     OpenInVscode(PathBuf),
-    CopyText(String),
     CopyWithKey(String, String),
 
     // ── Command Palette (Ctrl+K) & In-Chat Search (Ctrl+F) ──────
@@ -604,6 +643,7 @@ pub enum Message {
     GitStageFile(String, bool),
     GitStageAll(bool),
     GitHunkAction(DiffSectionKind, String, HunkAction),
+    ArmGitDiscardFile(String, bool),
     GitDiscardFile(String, bool),
     GitCommitMsgChanged(String),
     GitCommit,
@@ -615,6 +655,7 @@ pub enum Message {
     AddWorktree,
     WorktreeAdded(Result<(PathBuf, String), String>),
     HandoffToWorktree(PathBuf, String),
+    ArmRemoveWorktree(String),
     RemoveWorktree(String),
     WorktreeRemoved(Result<String, String>),
 
@@ -725,6 +766,7 @@ pub enum Message {
     ResetProviderForm,
     EditProvider(String),
     SaveProvider,
+    ArmRemoveProvider(String),
     RemoveProvider(String),
     ModelAliasChanged(String),
     ModelDisplayNameChanged(String),
@@ -740,6 +782,7 @@ pub enum Message {
     ResetModelForm,
     EditModel(String),
     SaveModel,
+    ArmRemoveModel(String),
     RemoveModel(String),
     SetDefaultModelConfig(String),
     SetDefaultPermissionConfig(PermissionMode),
@@ -789,6 +832,7 @@ pub enum ShortcutAction {
     FindInChat,
     CancelOrClose,
     PasteClipboard,
+    SaveRawConfig,
 }
 
 pub struct App {
@@ -839,6 +883,7 @@ pub struct App {
     pub renaming_session: Option<(PathBuf, String, String)>,
     pub inline_title_editing: Option<String>,
     pub pending_delete_session: Option<(String, Instant)>,
+    pub pending_confirm: Option<(String, Instant)>,
 
     // Command Palette (Ctrl+K) & In-Chat Search (Ctrl+F)
     pub cmd_palette_open: bool,
@@ -918,6 +963,8 @@ pub struct App {
     pub raw_config: RawConfig,
     pub config_load_error: Option<String>,
     pub raw_config_editor: text_editor::Content,
+    pub raw_config_saved_text: String,
+    pub raw_config_save_error: Option<String>,
     pub provider_id_input: String,
     pub provider_type_input: String,
     pub provider_base_url_input: String,
@@ -951,6 +998,7 @@ pub struct App {
     pub loop_first_token_ms_input: String,
     pub loop_idle_ms_input: String,
     pub loop_post_write_reviews_input: String,
+    pub provider_usage_loading: bool,
     pub provider_usage: ProviderUsageSnapshot,
     pub update_status: UpdateStatus,
 }
@@ -968,6 +1016,30 @@ impl App {
             iced::widget::Id::new(TERMINAL_SCROLL_ID),
             scrollable::RelativeOffset::END,
         )
+    }
+
+    pub fn scroll_settings_to_bottom() -> iced::Task<Message> {
+        iced::widget::operation::snap_to(
+            iced::widget::Id::new(SETTINGS_SCROLL_ID),
+            scrollable::RelativeOffset::END,
+        )
+    }
+
+    pub fn is_confirm_armed(&self, key: &str) -> bool {
+        self.pending_confirm
+            .as_ref()
+            .is_some_and(|(k, at)| k == key && at.elapsed() < std::time::Duration::from_secs(4))
+    }
+
+    pub fn arm_or_confirm(&mut self, key: impl Into<String>) -> bool {
+        let key = key.into();
+        if self.is_confirm_armed(&key) {
+            self.pending_confirm = None;
+            true
+        } else {
+            self.pending_confirm = Some((key, Instant::now()));
+            false
+        }
     }
 
     pub fn focus_composer() -> iced::Task<Message> {

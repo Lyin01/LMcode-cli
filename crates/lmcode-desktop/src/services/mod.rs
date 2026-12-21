@@ -1,6 +1,7 @@
 pub mod attachments;
 pub mod git;
 pub mod legacy_sessions;
+pub mod open_target;
 pub mod purge;
 pub mod remote;
 pub mod system;

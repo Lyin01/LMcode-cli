@@ -29,6 +29,7 @@ use crate::services::attachments::{
 };
 use crate::services::git;
 use crate::services::legacy_sessions::{list_legacy_sessions, merge_all_sessions};
+use crate::services::open_target::{LinkTarget, resolve_markdown_link};
 use crate::services::purge::PurgeService;
 use crate::services::remote::RemoteService;
 use crate::services::system::{
@@ -260,6 +261,7 @@ pub fn boot_with_args(
         renaming_session: None,
         inline_title_editing: None,
         pending_delete_session: None,
+        pending_confirm: None,
         cmd_palette_open: false,
         cmd_palette_query: String::new(),
         cmd_palette_selected: 0,
@@ -319,6 +321,8 @@ pub fn boot_with_args(
         raw_config,
         config_load_error,
         raw_config_editor: text_editor::Content::with_text(&raw_text),
+        raw_config_saved_text: raw_text,
+        raw_config_save_error: None,
         provider_id_input: String::new(),
         provider_type_input: "openai".to_string(),
         provider_base_url_input: String::new(),
@@ -336,7 +340,7 @@ pub fn boot_with_args(
         model_max_output_input: String::new(),
         model_reasoning_key_input: String::new(),
         model_cap_thinking: false,
-        model_cap_image_in: false,
+        model_cap_image_in: true,
         model_cap_video_in: false,
         model_search_query: String::new(),
         perm_rule_decision: RuleDecision::Deny,
@@ -352,6 +356,7 @@ pub fn boot_with_args(
         loop_first_token_ms_input,
         loop_idle_ms_input,
         loop_post_write_reviews_input,
+        provider_usage_loading: false,
         provider_usage: usage::ProviderUsageSnapshot::default(),
         update_status: UpdateStatus::Idle,
     };
@@ -396,47 +401,65 @@ pub fn subscription(app: &App) -> Subscription<Message> {
             ..
         } => {
             use iced::keyboard::key::{Code, Named, Physical};
-            if modifiers.command() {
-                let code = match physical_key {
-                    Physical::Code(c) => Some(c),
-                    _ => None,
+            if modifiers.command() && !modifiers.alt() {
+                let shift = modifiers.shift();
+                // Only fall back to physical scan codes when the logical key is unidentified
+                // or non-ASCII (e.g. Chinese IME delivering `，` / `、` / `·`), so alternative
+                // Latin layouts (Dvorak / Colemak) never get hijacked by QWERTY scan codes.
+                let use_phys = matches!(key.as_ref(), iced::keyboard::Key::Unidentified)
+                    || matches!(key.as_ref(), iced::keyboard::Key::Character(s) if !s.is_ascii());
+                let code = if use_phys {
+                    match physical_key {
+                        Physical::Code(c) => Some(c),
+                        _ => None,
+                    }
+                } else {
+                    None
                 };
-                match (key.as_ref(), code) {
-                    (iced::keyboard::Key::Character("b" | "B"), _) | (_, Some(Code::KeyB)) => {
+                match (key.as_ref(), code, shift) {
+                    (iced::keyboard::Key::Character("b" | "B"), _, false)
+                    | (_, Some(Code::KeyB), false) => {
                         Some(Message::KeyboardShortcut(ShortcutAction::ToggleSidebar))
                     }
-                    (iced::keyboard::Key::Character("k" | "K"), _) | (_, Some(Code::KeyK)) => {
+                    (iced::keyboard::Key::Character("k" | "K"), _, false)
+                    | (_, Some(Code::KeyK), false) => {
                         Some(Message::KeyboardShortcut(ShortcutAction::CommandPalette))
                     }
-                    (iced::keyboard::Key::Character("f" | "F"), _) | (_, Some(Code::KeyF)) => {
+                    (iced::keyboard::Key::Character("f" | "F"), _, false)
+                    | (_, Some(Code::KeyF), false) => {
                         Some(Message::KeyboardShortcut(ShortcutAction::FindInChat))
                     }
-                    (iced::keyboard::Key::Character("n" | "N"), _) | (_, Some(Code::KeyN))
-                        if modifiers.shift() =>
-                    {
+                    (iced::keyboard::Key::Character("n" | "N"), _, true)
+                    | (_, Some(Code::KeyN), true) => {
                         Some(Message::KeyboardShortcut(ShortcutAction::NewWindow))
                     }
-                    (iced::keyboard::Key::Character("n" | "N"), _) | (_, Some(Code::KeyN)) => {
+                    (iced::keyboard::Key::Character("n" | "N"), _, false)
+                    | (_, Some(Code::KeyN), false) => {
                         Some(Message::KeyboardShortcut(ShortcutAction::NewSession))
                     }
-                    (iced::keyboard::Key::Character("," | "，"), _) | (_, Some(Code::Comma)) => {
+                    (iced::keyboard::Key::Character("," | "，"), _, false)
+                    | (_, Some(Code::Comma), false) => {
                         Some(Message::KeyboardShortcut(ShortcutAction::OpenSettings))
                     }
-                    (iced::keyboard::Key::Character("g" | "G"), _) | (_, Some(Code::KeyG))
-                        if modifiers.shift() =>
-                    {
+                    (iced::keyboard::Key::Character("g" | "G"), _, true)
+                    | (_, Some(Code::KeyG), true) => {
                         Some(Message::KeyboardShortcut(ShortcutAction::ToggleGit))
                     }
-                    (iced::keyboard::Key::Character("`"), _) | (_, Some(Code::Backquote)) => {
+                    (iced::keyboard::Key::Character("`"), _, false)
+                    | (_, Some(Code::Backquote), false) => {
                         Some(Message::KeyboardShortcut(ShortcutAction::ToggleTerminal))
                     }
-                    (iced::keyboard::Key::Character("/" | "、"), _) | (_, Some(Code::Slash)) => {
+                    (iced::keyboard::Key::Character("/" | "、"), _, false)
+                    | (_, Some(Code::Slash), false) => {
                         Some(Message::KeyboardShortcut(ShortcutAction::OpenShortcuts))
                     }
-                    (iced::keyboard::Key::Character("v" | "V"), _) | (_, Some(Code::KeyV))
-                        if modifiers.shift() =>
-                    {
+                    (iced::keyboard::Key::Character("v" | "V"), _, true)
+                    | (_, Some(Code::KeyV), true) => {
                         Some(Message::KeyboardShortcut(ShortcutAction::PasteClipboard))
+                    }
+                    (iced::keyboard::Key::Character("s" | "S"), _, false)
+                    | (_, Some(Code::KeyS), false) => {
+                        Some(Message::KeyboardShortcut(ShortcutAction::SaveRawConfig))
                     }
                     _ => None,
                 }
@@ -667,6 +690,7 @@ fn apply_transcript_event(
                 _ => {
                     messages.push(ChatEntry::Assistant {
                         markdown: Box::new(markdown::Content::parse(delta)),
+                        referenced_paths: Vec::new(),
                         raw_text: delta.clone(),
                         thinking: String::new(),
                         thinking_expanded: false,
@@ -702,6 +726,7 @@ fn apply_transcript_event(
                 messages.push(ChatEntry::Assistant {
                     raw_text: String::new(),
                     markdown: Box::new(markdown::Content::new()),
+                    referenced_paths: Vec::new(),
                     thinking: delta.clone(),
                     thinking_expanded: false,
                     thinking_user_toggled: false,
@@ -744,6 +769,7 @@ fn apply_transcript_event(
         } => {
             if let Some(last) = messages.last_mut() {
                 last.finalize_thinking();
+                last.refresh_markdown_links(&snapshot.work_dir);
             }
             messages.push(ChatEntry::ToolCall {
                 id: id.clone(),
@@ -790,15 +816,19 @@ fn apply_transcript_event(
             snapshot: new_snap,
             ..
         } => {
-            for entry in messages.iter_mut() {
+            *snapshot = new_snap.clone();
+            let start_idx = (*step_start_len)
+                .unwrap_or_else(|| messages.len().saturating_sub(2))
+                .min(messages.len());
+            for entry in &mut messages[start_idx..] {
                 entry.finalize_thinking();
+                entry.refresh_markdown_links(&snapshot.work_dir);
             }
             *turn_running = false;
             *step_start_len = None;
             *pending_approval = None;
             *pending_question = None;
             *retry_banner = None;
-            *snapshot = new_snap.clone();
             let ended_with_error = matches!(
                 messages.last(),
                 Some(ChatEntry::Notice { is_error: true, .. })
@@ -812,8 +842,12 @@ fn apply_transcript_event(
             true
         }
         RuntimeEvent::TurnError { message, .. } => {
-            for entry in messages.iter_mut() {
+            let start_idx = (*step_start_len)
+                .unwrap_or_else(|| messages.len().saturating_sub(2))
+                .min(messages.len());
+            for entry in &mut messages[start_idx..] {
                 entry.finalize_thinking();
+                entry.refresh_markdown_links(&snapshot.work_dir);
             }
             messages.push(ChatEntry::Notice {
                 text: message.clone(),
@@ -926,6 +960,13 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             {
                 app.pending_delete_session = None;
             }
+            if app
+                .pending_confirm
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(4))
+            {
+                app.pending_confirm = None;
+            }
 
             let mut tasks = Vec::new();
             // Drain runtime events directly (zero lock contention).
@@ -991,9 +1032,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                         app.sessions = sessions;
                         app.available_models = available_models;
                         app.skills = skills;
-                        if !mcp_servers.is_empty() {
-                            app.mcp_servers = mcp_servers;
-                        }
+                        app.mcp_servers = mcp_servers;
 
                         let preserve_attachments = if already_live && let Some(bg) = restored_bg {
                             // Seamlessly restore the live streaming buffer, attachments & composer draft!
@@ -1018,8 +1057,11 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                             app.composer = text_editor::Content::with_text(&bg.composer_draft);
                             true
                         } else {
-                            app.messages =
-                                history.into_iter().map(ChatEntry::from_history).collect();
+                            let wd = app.snapshot.work_dir.clone();
+                            app.messages = history
+                                .into_iter()
+                                .map(|b| ChatEntry::from_history(b, &wd))
+                                .collect();
                             app.turn_running = turn_running;
                             app.step_start_len = None;
                             app.pending_approval = None;
@@ -1065,9 +1107,12 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                         history,
                     } => {
                         if let Some(bg) = app.bg_sessions.get_mut(&session_id) {
+                            let wd = snapshot.work_dir.clone();
                             bg.snapshot = snapshot;
-                            bg.messages =
-                                history.into_iter().map(ChatEntry::from_history).collect();
+                            bg.messages = history
+                                .into_iter()
+                                .map(|b| ChatEntry::from_history(b, &wd))
+                                .collect();
                             bg.turn_running = false;
                             bg.step_start_len = None;
                         }
@@ -1370,7 +1415,13 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
 
         Message::KeyboardShortcut(action) => match action {
             ShortcutAction::ToggleSidebar => update(app, Message::ToggleSidebar),
-            ShortcutAction::NewSession => update(app, Message::NewSession),
+            ShortcutAction::NewSession => {
+                if app.active_panel == Some(RightPanel::Settings) {
+                    Task::none()
+                } else {
+                    update(app, Message::NewSession)
+                }
+            }
             ShortcutAction::NewWindow => update(app, Message::OpenNewWindow),
             ShortcutAction::OpenSettings => update(app, Message::TogglePanel(RightPanel::Settings)),
             ShortcutAction::ToggleGit => update(app, Message::TogglePanel(RightPanel::GitReview)),
@@ -1381,8 +1432,29 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 update(app, Message::TogglePanel(RightPanel::Shortcuts))
             }
             ShortcutAction::CommandPalette => update(app, Message::OpenCommandPalette),
-            ShortcutAction::FindInChat => update(app, Message::OpenChatSearch),
-            ShortcutAction::PasteClipboard => update(app, Message::PasteClipboardImage),
+            ShortcutAction::FindInChat => {
+                if app.active_panel == Some(RightPanel::Settings) {
+                    Task::none()
+                } else {
+                    update(app, Message::OpenChatSearch)
+                }
+            }
+            ShortcutAction::PasteClipboard => {
+                if app.active_panel == Some(RightPanel::Settings) {
+                    Task::none()
+                } else {
+                    update(app, Message::PasteClipboardImage)
+                }
+            }
+            ShortcutAction::SaveRawConfig => {
+                if app.active_panel == Some(RightPanel::Settings)
+                    && app.settings_tab == SettingsTab::RawConfig
+                {
+                    update(app, Message::SaveRawConfig)
+                } else {
+                    Task::none()
+                }
+            }
             ShortcutAction::CancelOrClose => {
                 if app.cmd_palette_open {
                     app.cmd_palette_open = false;
@@ -1410,8 +1482,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     app.goal_bar_open = false;
                     Task::none()
                 } else if app.active_panel.is_some() {
-                    app.active_panel = None;
-                    Task::none()
+                    update(app, Message::ClosePanel)
                 } else if app.turn_running {
                     update(app, Message::CancelTurn)
                 } else {
@@ -1429,6 +1500,13 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         }
         Message::ToggleSidebar => {
             app.sidebar_open = !app.sidebar_open;
+            if app.sidebar_open
+                && app.active_panel.is_some()
+                && app.active_panel != Some(RightPanel::Settings)
+                && app.persisted.window_width < 1040.0
+            {
+                app.active_panel = None;
+            }
             app.persisted.sidebar_open = app.sidebar_open;
             app.persisted.save();
             Task::none()
@@ -1451,8 +1529,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         Message::TogglePanel(panel) => {
             app.topbar_menu_open = false;
             if app.active_panel == Some(panel) {
-                app.active_panel = None;
-                return Task::none();
+                return update(app, Message::ClosePanel);
             }
             app.active_panel = Some(panel);
             let _ = app.runtime.cmd_tx.send(RuntimeCommand::RefreshAllPanels);
@@ -1498,6 +1575,9 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         }
         Message::ClosePanel => {
             app.active_panel = None;
+            app.settings_search.clear();
+            app.raw_config_save_error = None;
+            app.pending_confirm = None;
             Task::none()
         }
         Message::ToggleTopbarMenu => {
@@ -1514,14 +1594,28 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             Task::none()
         }
         Message::OpenUrl(url) => {
-            if let Err(err) = open_external_url(&url) {
-                app.set_toast(err, true);
+            match resolve_markdown_link(&url, &app.snapshot.work_dir) {
+                LinkTarget::ExternalUrl(u) => {
+                    if let Err(err) = open_external_url(&u) {
+                        app.set_toast(err, true);
+                    }
+                }
+                LinkTarget::LocalPath(p) => match open_local_path(&p) {
+                    Ok(Some(notice)) => app.set_toast(notice, false),
+                    Ok(None) => {}
+                    Err(err) => app.set_toast(err, true),
+                },
+                LinkTarget::Unsupported(err) => {
+                    app.set_toast(err, true);
+                }
             }
             Task::none()
         }
         Message::OpenLocalPath(path) => {
-            if let Err(err) = open_local_path(&path) {
-                app.set_toast(err, true);
+            match open_local_path(&path) {
+                Ok(Some(notice)) => app.set_toast(notice, false),
+                Ok(None) => {}
+                Err(err) => app.set_toast(err, true),
             }
             Task::none()
         }
@@ -1536,13 +1630,6 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             app.topbar_menu_open = false;
             if let Err(err) = open_in_vscode(&path) {
                 app.set_toast(err, true);
-            }
-            Task::none()
-        }
-        Message::CopyText(text) => {
-            match copy_to_clipboard(&text) {
-                Ok(()) => app.set_toast("已复制到剪贴板", false),
-                Err(err) => app.set_toast(err, true),
             }
             Task::none()
         }
@@ -1964,6 +2051,10 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 app.slash_palette_open = false;
                 return update(app, Message::RunSlashCommand(trimmed));
             }
+            if app.snapshot.session_id.is_empty() {
+                app.set_toast("会话初始化中，请稍候…", false);
+                return Task::none();
+            }
 
             if app.turn_running
                 && app
@@ -2130,11 +2221,19 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     let Some(handles) = files else {
                         return Ok(Vec::new());
                     };
-                    let mut out = Vec::new();
-                    for h in handles {
-                        out.push(load_attachment_from_path(h.path())?);
-                    }
-                    Ok(out)
+                    let paths: Vec<PathBuf> = handles
+                        .into_iter()
+                        .map(|h| h.path().to_path_buf())
+                        .collect();
+                    tokio::task::spawn_blocking(move || {
+                        let mut out = Vec::with_capacity(paths.len());
+                        for p in paths {
+                            out.push(load_attachment_from_path(&p)?);
+                        }
+                        Ok(out)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("读取附件失败: {e}")))
                 },
                 Message::AttachmentsLoaded,
             )
@@ -2157,15 +2256,15 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 app.pending_attachments.push(item);
             }
             if dropped_images > 0 {
-                app.toast = Some((
+                app.set_toast(
                     format!("最多附加 {MAX_IMAGE_ATTACHMENTS} 张图片，已跳过 {dropped_images} 张"),
                     true,
-                ));
+                );
             }
             Task::none()
         }
         Message::AttachmentsLoaded(Err(err)) => {
-            app.toast = Some((err, true));
+            app.set_toast(err, true);
             Task::none()
         }
         Message::PasteClipboardImage => {
@@ -2175,7 +2274,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 .filter(|a| matches!(a.kind, AttachmentKind::Image { .. }))
                 .count();
             if img_count >= MAX_IMAGE_ATTACHMENTS {
-                app.toast = Some((format!("最多附加 {MAX_IMAGE_ATTACHMENTS} 张图片"), true));
+                app.set_toast(format!("最多附加 {MAX_IMAGE_ATTACHMENTS} 张图片"), true);
                 return Task::none();
             }
             Task::perform(
@@ -2196,18 +2295,17 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                         .filter(|a| matches!(a.kind, AttachmentKind::Image { .. }))
                         .count();
                     if img_count >= MAX_IMAGE_ATTACHMENTS {
-                        app.toast =
-                            Some((format!("最多附加 {MAX_IMAGE_ATTACHMENTS} 张图片"), true));
+                        app.set_toast(format!("最多附加 {MAX_IMAGE_ATTACHMENTS} 张图片"), true);
                     } else {
-                        app.toast = Some((format!("已粘贴剪贴板图片 {}", att.name), false));
+                        app.set_toast(format!("已粘贴剪贴板图片 {}", att.name), false);
                         app.pending_attachments.push(att);
                     }
                 }
                 Ok(None) => {
-                    app.toast = Some(("剪贴板中没有图片".to_string(), false));
+                    app.set_toast("剪贴板中没有图片", false);
                 }
                 Err(err) => {
-                    app.toast = Some((err, true));
+                    app.set_toast(err, true);
                 }
             }
             Task::none()
@@ -2363,6 +2461,10 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 "/export" => update(app, Message::ExportSessionDialog),
                 "/help" | "/shortcuts" => update(app, Message::TogglePanel(RightPanel::Shortcuts)),
                 _ => {
+                    if app.snapshot.session_id.is_empty() {
+                        app.set_toast("会话初始化中，请稍候…", false);
+                        return Task::none();
+                    }
                     // Forward unknown slash commands as normal prompt (e.g. skill trigger).
                     app.messages.push(ChatEntry::User {
                         text: cmd.clone(),
@@ -2489,18 +2591,26 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             {
                 return Task::none();
             }
+            let mut refresh_selected: Option<(String, bool)> = None;
             if let Some((sel_path, _)) = &app.selected_git_file {
                 if let Some(found) = snap.changes.iter().find(|c| &c.path == sel_path) {
-                    app.selected_git_file = Some((
+                    let next = (
                         found.path.clone(),
                         found.kind == git::GitChangeKind::Untracked,
-                    ));
+                    );
+                    app.selected_git_file = Some(next.clone());
+                    if app.active_panel == Some(RightPanel::GitReview) {
+                        refresh_selected = Some(next);
+                    }
                 } else {
                     app.selected_git_file = None;
                     app.git_diff = None;
                 }
             }
             app.git_repo = snap;
+            if let Some((path, untracked)) = refresh_selected {
+                return update(app, Message::SelectGitFile(path, untracked));
+            }
             Task::none()
         }
         Message::SelectGitFile(path, untracked) => {
@@ -2516,11 +2626,17 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             )
         }
         Message::GitDiffLoaded(Ok(diff)) => {
-            app.git_diff = Some(diff);
+            if app
+                .selected_git_file
+                .as_ref()
+                .is_some_and(|(p, _)| p == &diff.path)
+            {
+                app.git_diff = Some(diff);
+            }
             Task::none()
         }
         Message::GitDiffLoaded(Err(err)) => {
-            app.toast = Some((err, true));
+            app.set_toast(err, true);
             Task::none()
         }
         Message::GitStageFile(path, staged) => {
@@ -2579,6 +2695,13 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 Message::GitActionDone,
             )
         }
+        Message::ArmGitDiscardFile(path, untracked) => {
+            if app.arm_or_confirm(format!("git-discard:{path}")) {
+                update(app, Message::GitDiscardFile(path, untracked))
+            } else {
+                Task::none()
+            }
+        }
         Message::GitDiscardFile(path, untracked) => {
             let wd = app
                 .git_repo
@@ -2600,7 +2723,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         Message::GitCommit => {
             let msg = app.commit_message.trim().to_string();
             if msg.is_empty() {
-                app.toast = Some(("请先填写 Commit Message".to_string(), true));
+                app.set_toast("请先填写 Commit Message", true);
                 return Task::none();
             }
             let wd = app
@@ -2618,19 +2741,15 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             update(app, Message::GitActionDone(Ok(note)))
         }
         Message::GitCommitDone(Err(err)) => {
-            app.toast = Some((err, true));
+            app.set_toast(err, true);
             Task::none()
         }
         Message::GitActionDone(Ok(note)) => {
-            app.toast = Some((note, false));
-            let mut tasks = vec![update(app, Message::RefreshGit)];
-            if let Some((path, untracked)) = app.selected_git_file.clone() {
-                tasks.push(update(app, Message::SelectGitFile(path, untracked)));
-            }
-            Task::batch(tasks)
+            app.set_toast(note, false);
+            update(app, Message::RefreshGit)
         }
         Message::GitActionDone(Err(err)) => {
-            app.toast = Some((err, true));
+            app.set_toast(err, true);
             Task::none()
         }
         Message::RefreshWorktrees => {
@@ -2668,14 +2787,14 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             )
         }
         Message::WorktreeAdded(Ok((path, branch))) => {
-            app.toast = Some((
+            app.set_toast(
                 format!("已创建 Worktree {branch} ({})", path.display()),
                 false,
-            ));
+            );
             update(app, Message::RefreshWorktrees)
         }
         Message::WorktreeAdded(Err(err)) => {
-            app.toast = Some((err, true));
+            app.set_toast(err, true);
             Task::none()
         }
         Message::HandoffToWorktree(path, branch) => {
@@ -2684,6 +2803,13 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 branch,
             });
             Task::none()
+        }
+        Message::ArmRemoveWorktree(target) => {
+            if app.arm_or_confirm(format!("rm-wt:{target}")) {
+                update(app, Message::RemoveWorktree(target))
+            } else {
+                Task::none()
+            }
         }
         Message::RemoveWorktree(target) => {
             let wd = app.snapshot.work_dir.clone();
@@ -2696,14 +2822,14 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             )
         }
         Message::WorktreeRemoved(Ok(note)) => {
-            app.toast = Some((note, false));
+            app.set_toast(note, false);
             Task::batch([
                 update(app, Message::RefreshWorktrees),
                 update(app, Message::RefreshGit),
             ])
         }
         Message::WorktreeRemoved(Err(err)) => {
-            app.toast = Some((err, true));
+            app.set_toast(err, true);
             Task::none()
         }
 
@@ -2724,7 +2850,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     ));
                 }
                 Err(err) => {
-                    app.toast = Some((err, true));
+                    app.set_toast(err, true);
                 }
             }
             App::scroll_terminal_to_bottom()
@@ -2796,7 +2922,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         Message::McpInstall => {
             let name = app.mcp_new_name.trim().to_string();
             if name.is_empty() {
-                app.toast = Some(("请输入 MCP 服务名称".to_string(), true));
+                app.set_toast("请输入 MCP 服务名称", true);
                 return Task::none();
             }
             let url = app.mcp_new_url.trim().to_string();
@@ -2811,7 +2937,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     .collect();
                 serde_json::json!({ "command": command, "args": args })
             } else {
-                app.toast = Some(("请填写 stdio 命令或 HTTP URL".to_string(), true));
+                app.set_toast("请填写 stdio 命令或 HTTP URL", true);
                 return Task::none();
             };
             app.mcp_new_name.clear();
@@ -2878,7 +3004,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             let cron = app.cron_expr_input.trim().to_string();
             let prompt = app.cron_prompt_input.trim().to_string();
             if cron.is_empty() || prompt.is_empty() {
-                app.toast = Some(("请填写 Cron 表达式和任务指令".to_string(), true));
+                app.set_toast("请填写 Cron 表达式和任务指令", true);
                 return Task::none();
             }
             app.cron_prompt_input.clear();
@@ -2976,13 +3102,11 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 let filename = format!("lmcode-artifact-{}.{ext}", art.id);
                 let path = std::env::temp_dir().join(filename);
                 match std::fs::write(&path, &art.content) {
-                    Ok(()) => {
-                        if let Err(err) = open_local_path(&path) {
-                            app.set_toast(err, true);
-                        } else {
-                            app.set_toast("已在系统浏览器打开交互预览", false);
-                        }
-                    }
+                    Ok(()) => match open_local_path(&path) {
+                        Ok(Some(notice)) => app.set_toast(notice, false),
+                        Ok(None) => app.set_toast("已在系统浏览器打开交互预览", false),
+                        Err(err) => app.set_toast(err, true),
+                    },
                     Err(err) => app.set_toast(format!("写入临时预览文件失败: {err}"), true),
                 }
             }
@@ -3062,7 +3186,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             let svc = PurgeService::new();
             match svc.save_prompt(&app.purge_prompt_editor.text()) {
                 Ok(()) => {
-                    app.toast = Some(("已保存覆盖段正文".to_string(), false));
+                    app.set_toast("已保存覆盖段正文", false);
                     update(
                         app,
                         Message::RefreshPurge {
@@ -3071,7 +3195,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     )
                 }
                 Err(err) => {
-                    app.toast = Some((err, true));
+                    app.set_toast(err, true);
                     Task::none()
                 }
             }
@@ -3080,7 +3204,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             let svc = PurgeService::new();
             match svc.clear_prompt() {
                 Ok(()) => {
-                    app.toast = Some(("已清空覆盖段正文".to_string(), false));
+                    app.set_toast("已清空覆盖段正文", false);
                     update(
                         app,
                         Message::RefreshPurge {
@@ -3089,7 +3213,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     )
                 }
                 Err(err) => {
-                    app.toast = Some((err, true));
+                    app.set_toast(err, true);
                     Task::none()
                 }
             }
@@ -3097,12 +3221,12 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         Message::PurgeApply => {
             let svc = PurgeService::new();
             if let Err(err) = svc.save_prompt(&app.purge_prompt_editor.text()) {
-                app.toast = Some((err, true));
+                app.set_toast(err, true);
                 return Task::none();
             }
             match svc.apply() {
                 Ok(note) => {
-                    app.toast = Some((note, false));
+                    app.set_toast(note, false);
                     let _ = app.runtime.cmd_tx.send(RuntimeCommand::ReloadConfig);
                     update(
                         app,
@@ -3112,7 +3236,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     )
                 }
                 Err(err) => {
-                    app.toast = Some((err, true));
+                    app.set_toast(err, true);
                     Task::none()
                 }
             }
@@ -3121,7 +3245,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             let svc = PurgeService::new();
             match svc.revert() {
                 Ok(note) => {
-                    app.toast = Some((note, false));
+                    app.set_toast(note, false);
                     let _ = app.runtime.cmd_tx.send(RuntimeCommand::ReloadConfig);
                     update(
                         app,
@@ -3131,7 +3255,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     )
                 }
                 Err(err) => {
-                    app.toast = Some((err, true));
+                    app.set_toast(err, true);
                     Task::none()
                 }
             }
@@ -3140,7 +3264,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             let svc = PurgeService::new();
             match svc.use_preset(&id, mode) {
                 Ok(note) => {
-                    app.toast = Some((note, false));
+                    app.set_toast(note, false);
                     update(
                         app,
                         Message::RefreshPurge {
@@ -3150,7 +3274,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     )
                 }
                 Err(err) => {
-                    app.toast = Some((err, true));
+                    app.set_toast(err, true);
                     Task::none()
                 }
             }
@@ -3171,7 +3295,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 Ok(()) => {
                     app.purge_new_rule_id.clear();
                     app.purge_new_rule_body.clear();
-                    app.toast = Some((format!("已保存规则 {id}"), false));
+                    app.set_toast(format!("已保存规则 {id}"), false);
                     update(
                         app,
                         Message::RefreshPurge {
@@ -3180,7 +3304,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     )
                 }
                 Err(err) => {
-                    app.toast = Some((err, true));
+                    app.set_toast(err, true);
                     Task::none()
                 }
             }
@@ -3188,7 +3312,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         Message::PurgeToggleRule(id, enabled) => {
             let svc = PurgeService::new();
             if let Err(err) = svc.set_rule_enabled(&id, enabled) {
-                app.toast = Some((err, true));
+                app.set_toast(err, true);
             }
             update(
                 app,
@@ -3200,7 +3324,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         Message::PurgeDeleteRule(id) => {
             let svc = PurgeService::new();
             if let Err(err) = svc.delete_rule(&id) {
-                app.toast = Some((err, true));
+                app.set_toast(err, true);
             }
             update(
                 app,
@@ -3213,8 +3337,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             let svc = PurgeService::new();
             match svc.sync_bundled_skills() {
                 Ok(n) => {
-                    app.toast =
-                        Some((format!("已同步 {n} 个内置技能包到 ~/.agents/skills"), false));
+                    app.set_toast(format!("已同步 {n} 个内置技能包到 ~/.agents/skills"), false);
                     let _ = app.runtime.cmd_tx.send(RuntimeCommand::ReloadConfig);
                     update(
                         app,
@@ -3224,7 +3347,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     )
                 }
                 Err(err) => {
-                    app.toast = Some((err, true));
+                    app.set_toast(err, true);
                     Task::none()
                 }
             }
@@ -3243,7 +3366,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             let svc = PurgeService::new();
             match svc.import_skill_dir(&dir) {
                 Ok(name) => {
-                    app.toast = Some((format!("已导入技能 {name}"), false));
+                    app.set_toast(format!("已导入技能 {name}"), false);
                     let _ = app.runtime.cmd_tx.send(RuntimeCommand::ReloadConfig);
                     update(
                         app,
@@ -3253,7 +3376,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     )
                 }
                 Err(err) => {
-                    app.toast = Some((err, true));
+                    app.set_toast(err, true);
                     Task::none()
                 }
             }
@@ -3263,11 +3386,11 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             let svc = PurgeService::new();
             match svc.delete_skill(&id) {
                 Ok(()) => {
-                    app.toast = Some((format!("已删除技能 {id}"), false));
+                    app.set_toast(format!("已删除技能 {id}"), false);
                     let _ = app.runtime.cmd_tx.send(RuntimeCommand::ReloadConfig);
                 }
                 Err(err) => {
-                    app.toast = Some((err, true));
+                    app.set_toast(err, true);
                 }
             }
             update(
@@ -3286,7 +3409,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 svc.purge_root()
             };
             if let Err(err) = reveal_in_file_manager(&target) {
-                app.toast = Some((err, true));
+                app.set_toast(err, true);
             }
             Task::none()
         }
@@ -3307,10 +3430,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 match raw_port.parse::<u16>() {
                     Ok(p) => p,
                     Err(_) => {
-                        app.toast = Some((
-                            "端口无效，请输入 0（自动）或 1~65535 的数字".to_string(),
-                            true,
-                        ));
+                        app.set_toast("端口无效，请输入 0（自动）或 1~65535 的数字", true);
                         return Task::none();
                     }
                 }
@@ -3333,12 +3453,12 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             app.remote_qr = qr_code::Data::new(&info.pairing_url).ok();
             app.remote_info = Some(info);
             app.remote_service = Some(svc);
-            app.toast = Some(("局域网远程服务已启动".to_string(), false));
+            app.set_toast("局域网远程服务已启动", false);
             Task::none()
         }
         Message::RemoteStarted(Err(err)) => {
             app.remote_starting = false;
-            app.toast = Some((err, true));
+            app.set_toast(err, true);
             Task::none()
         }
         Message::RemoteStop => {
@@ -3349,7 +3469,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             }
             app.remote_info = None;
             app.remote_qr = None;
-            app.toast = Some(("局域网远程服务已停止".to_string(), false));
+            app.set_toast("局域网远程服务已停止", false);
             Task::none()
         }
         Message::RemoteRegenerateToken => {
@@ -3364,7 +3484,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         Message::RemoteTokenRegenerated(info) => {
             app.remote_qr = qr_code::Data::new(&info.pairing_url).ok();
             app.remote_info = Some(info);
-            app.toast = Some(("配对 Token 已刷新".to_string(), false));
+            app.set_toast("配对 Token 已刷新", false);
             Task::none()
         }
 
@@ -3405,6 +3525,16 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         }
         Message::SettingsSearchChanged(val) => {
             app.settings_search = val;
+            let q = app.settings_search.trim().to_ascii_lowercase();
+            if !q.is_empty()
+                && !app.settings_tab.matches_query(&q)
+                && let Some(first) = SettingsTab::ALL
+                    .iter()
+                    .copied()
+                    .find(|tab| tab.matches_query(&q))
+            {
+                return update(app, Message::SetSettingsTab(first));
+            }
             Task::none()
         }
         Message::SetThemeMode(mode) => {
@@ -3486,8 +3616,10 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
         Message::OpenConfigDir => {
             let dir = lmcode_home();
             let _ = std::fs::create_dir_all(&dir);
-            if let Err(err) = open_local_path(&dir) {
-                app.set_toast(err, true);
+            match open_local_path(&dir) {
+                Ok(Some(notice)) => app.set_toast(notice, false),
+                Ok(None) => {}
+                Err(err) => app.set_toast(err, true),
             }
             Task::none()
         }
@@ -3516,6 +3648,8 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 }
             }
             app.raw_config_editor = text_editor::Content::with_text(&raw_text);
+            app.raw_config_saved_text = raw_text;
+            app.raw_config_save_error = None;
             Task::none()
         }
         Message::ProviderIdChanged(v) => {
@@ -3560,6 +3694,18 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             }
             if let Some(p) = app.raw_config.providers.get_mut(&id) {
                 p.enabled = Some(enabled);
+                if !enabled
+                    && let Some(def_model) = app.raw_config.default_model.clone()
+                    && app
+                        .raw_config
+                        .models
+                        .get(&def_model)
+                        .is_some_and(|m| m.provider == id)
+                {
+                    app.raw_config.default_model = build_model_choices(&app.raw_config)
+                        .first()
+                        .map(|c| c.alias.clone());
+                }
                 return persist_and_reload_config(
                     app,
                     &format!("供应商 `{id}` 已{}", if enabled { "启用" } else { "停用" }),
@@ -3583,6 +3729,10 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             provider_type,
             base_url,
         } => {
+            if app.raw_config.providers.contains_key(&id) {
+                app.set_toast(format!("已加载现有供应商 `{id}`，可直接修改"), false);
+                return update(app, Message::EditProvider(id));
+            }
             app.provider_id_input = id;
             app.provider_type_input = provider_type;
             app.provider_base_url_input = base_url;
@@ -3621,6 +3771,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 app.provider_vertex_project_input = p.project.clone().unwrap_or_default();
                 app.provider_vertex_location_input = p.location.clone().unwrap_or_default();
                 app.provider_vertex_creds_input = p.credentials.clone().unwrap_or_default();
+                return App::scroll_settings_to_bottom();
             }
             Task::none()
         }
@@ -3674,6 +3825,13 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             app.raw_config.providers.insert(id.clone(), entry);
             app.provider_api_key_input.clear();
             persist_and_reload_config(app, &format!("已保存供应商 `{id}`"))
+        }
+        Message::ArmRemoveProvider(id) => {
+            if app.arm_or_confirm(format!("rm-provider:{id}")) {
+                update(app, Message::RemoveProvider(id))
+            } else {
+                Task::none()
+            }
         }
         Message::RemoveProvider(id) => {
             if guard_broken_config(app) {
@@ -3749,7 +3907,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             app.model_max_output_input.clear();
             app.model_reasoning_key_input.clear();
             app.model_cap_thinking = false;
-            app.model_cap_image_in = false;
+            app.model_cap_image_in = true;
             app.model_cap_video_in = false;
             Task::none()
         }
@@ -3770,17 +3928,18 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     .capabilities
                     .as_ref()
                     .and_then(|c| c.thinking)
-                    .unwrap_or(false);
+                    .unwrap_or_else(|| infer_model_supports_thinking(&m.model));
                 app.model_cap_image_in = m
                     .capabilities
                     .as_ref()
                     .and_then(|c| c.image_in)
-                    .unwrap_or(false);
+                    .unwrap_or(true);
                 app.model_cap_video_in = m
                     .capabilities
                     .as_ref()
                     .and_then(|c| c.video_in)
                     .unwrap_or(false);
+                return App::scroll_settings_to_bottom();
             }
             Task::none()
         }
@@ -3872,6 +4031,13 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             }
             persist_and_reload_config(app, &format!("已保存模型 `{alias}`"))
         }
+        Message::ArmRemoveModel(alias) => {
+            if app.arm_or_confirm(format!("rm-model:{alias}")) {
+                update(app, Message::RemoveModel(alias))
+            } else {
+                Task::none()
+            }
+        }
         Message::RemoveModel(alias) => {
             if guard_broken_config(app) {
                 return Task::none();
@@ -3931,6 +4097,10 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     "请输入权限匹配规则（如 Bash(rm -rf *) 或 Write(src/**)）",
                     true,
                 );
+                return Task::none();
+            }
+            if let Err(err) = lmcode_core::permission_chain::parse_pattern(&pat) {
+                app.set_toast(format!("权限规则语法无效：{err}"), true);
                 return Task::none();
             }
             let reason = app.perm_rule_reason_input.trim().to_string();
@@ -3995,7 +4165,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 .raw_config
                 .computer_use
                 .get_or_insert_with(|| ComputerUseConfig {
-                    enabled: true,
+                    enabled: false,
                     provider: None,
                     command: None,
                     args: Vec::new(),
@@ -4087,6 +4257,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             app.loop_first_token_ms_input = "30000".to_string();
             app.loop_idle_ms_input = "60000".to_string();
             app.loop_post_write_reviews_input = "3".to_string();
+            app.set_toast("已填充推荐默认值，点击「保存」生效", false);
             Task::none()
         }
         Message::SaveLoopControl => {
@@ -4181,7 +4352,11 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             persist_and_reload_config(app, "已保存循环与上下文控制参数")
         }
         Message::RawConfigAction(action) => {
+            let is_edit = matches!(action, text_editor::Action::Edit(_));
             app.raw_config_editor.perform(action);
+            if is_edit {
+                app.raw_config_save_error = None;
+            }
             Task::none()
         }
         Message::SaveRawConfig => {
@@ -4191,19 +4366,45 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 Ok(parsed) => match write_secret_file_atomic(&path, &text) {
                     Ok(()) => {
                         sync_settings_inputs_from_config(app, &parsed);
+                        if parsed.extra.contains_key("thinking")
+                            || parsed.default_thinking.is_some()
+                        {
+                            let level = initial_thinking_from_config(&parsed, &app.snapshot.model);
+                            app.snapshot.thinking = level.clone();
+                            app.persisted.default_thinking = Some(level.clone());
+                            app.persisted.save();
+                            let _ = app
+                                .runtime
+                                .cmd_tx
+                                .send(RuntimeCommand::SetThinking { level });
+                        }
                         app.raw_config = parsed;
                         app.config_load_error = None;
+                        app.raw_config_saved_text = text;
+                        app.raw_config_save_error = None;
                         app.available_models = build_model_choices(&app.raw_config);
                         app.set_toast("config.toml 校验通过并已保存", false);
                         let _ = app.runtime.cmd_tx.send(RuntimeCommand::ReloadConfig);
                     }
-                    Err(err) => app.set_toast(format!("写入 config.toml 失败: {err}"), true),
+                    Err(err) => {
+                        let msg = format!("写入 config.toml 失败: {err}");
+                        app.raw_config_save_error = Some(msg.clone());
+                        app.set_toast(msg, true);
+                    }
                 },
-                Err(err) => app.set_toast(format!("TOML 校验失败: {err}"), true),
+                Err(err) => {
+                    let msg = format!("TOML 校验失败: {err}");
+                    app.raw_config_save_error = Some(msg.clone());
+                    app.set_toast(msg, true);
+                }
             }
             Task::none()
         }
         Message::FetchProviderUsage => {
+            if app.provider_usage_loading {
+                return Task::none();
+            }
+            app.provider_usage_loading = true;
             let cfg: RawConfig = app.raw_config.clone();
             Task::perform(
                 async move { usage::fetch_provider_usage(&cfg).await },
@@ -4211,11 +4412,12 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             )
         }
         Message::ProviderUsageLoaded(snap) => {
+            app.provider_usage_loading = false;
             if snap.entries.is_empty() {
-                app.toast = Some((
-                    "未找到支持实时余额查询的已启用供应商（支持 DeepSeek / Moonshot / Kimi Code / OpenCode Go）".to_string(),
+                app.set_toast(
+                    "未找到支持实时余额查询的已启用供应商（支持 DeepSeek / Moonshot / Kimi Code / OpenCode Go）",
                     false,
-                ));
+                );
             }
             app.provider_usage = snap;
             Task::none()
@@ -4258,12 +4460,12 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 version,
                 installer_path,
             };
-            app.toast = Some(("新版本安装包已下载并通过 SHA-256 校验".to_string(), false));
+            app.set_toast("新版本安装包已下载并通过 SHA-256 校验", false);
             Task::none()
         }
         Message::UpdateDownloaded(Err(err)) => {
             app.update_status = UpdateStatus::Error(err.clone());
-            app.toast = Some((err, true));
+            app.set_toast(err, true);
             Task::none()
         }
         Message::InstallUpdate => {
@@ -4271,7 +4473,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 match updater::launch_installer(installer_path) {
                     Ok(()) => return shutdown_app(app, None),
                     Err(err) => {
-                        app.toast = Some((err, true));
+                        app.set_toast(err, true);
                     }
                 }
             }
@@ -4510,12 +4712,17 @@ fn persist_and_reload_config(app: &mut App, success_msg: &str) -> Task<Message> 
         Ok(()) => {
             if let Ok(raw) = std::fs::read_to_string(&path) {
                 app.raw_config_editor = text_editor::Content::with_text(&raw);
+                app.raw_config_saved_text = raw;
             }
+            app.raw_config_save_error = None;
             app.available_models = build_model_choices(&app.raw_config);
             app.set_toast(success_msg, false);
             let _ = app.runtime.cmd_tx.send(RuntimeCommand::ReloadConfig);
         }
         Err(err) => {
+            if let Ok(disk_cfg) = load_config(Some(&path)) {
+                app.raw_config = disk_cfg;
+            }
             app.set_toast(format!("保存配置失败: {err}"), true);
         }
     }
@@ -4605,6 +4812,7 @@ mod tests {
             renaming_session: None,
             inline_title_editing: None,
             pending_delete_session: None,
+            pending_confirm: None,
             cmd_palette_open: false,
             cmd_palette_query: String::new(),
             cmd_palette_selected: 0,
@@ -4664,6 +4872,8 @@ mod tests {
             raw_config: RawConfig::default(),
             config_load_error: None,
             raw_config_editor: text_editor::Content::new(),
+            raw_config_saved_text: String::new(),
+            raw_config_save_error: None,
             provider_id_input: String::new(),
             provider_type_input: "openai".to_string(),
             provider_base_url_input: String::new(),
@@ -4697,6 +4907,7 @@ mod tests {
             loop_first_token_ms_input: "30000".to_string(),
             loop_idle_ms_input: "60000".to_string(),
             loop_post_write_reviews_input: "3".to_string(),
+            provider_usage_loading: false,
             provider_usage: ProviderUsageSnapshot::default(),
             update_status: UpdateStatus::Idle,
         };
@@ -5375,14 +5586,17 @@ mod tests {
     #[test]
     fn resumed_history_strips_attached_document_xml_into_clean_badges() {
         let raw_xml = "<attached_document name=\"spec.pdf\" kind=\"pdf\" size=\"12KB\">\nPage 1 huge content\n</attached_document>\n\n请总结这份文档";
-        let entry = ChatEntry::from_history(crate::runtime::HistoryBubble {
-            role: "user".to_string(),
-            text: raw_xml.to_string(),
-            thinking: String::new(),
-            tool_name: None,
-            tool_arguments: None,
-            tool_ok: None,
-        });
+        let entry = ChatEntry::from_history(
+            crate::runtime::HistoryBubble {
+                role: "user".to_string(),
+                text: raw_xml.to_string(),
+                thinking: String::new(),
+                tool_name: None,
+                tool_arguments: None,
+                tool_ok: None,
+            },
+            std::path::Path::new("."),
+        );
         match entry {
             ChatEntry::User {
                 text,
@@ -5409,6 +5623,7 @@ mod tests {
         app.messages.push(ChatEntry::Assistant {
             raw_text: html_reply.to_string(),
             markdown: Box::new(markdown::Content::parse(html_reply)),
+            referenced_paths: Vec::new(),
             thinking: String::new(),
             thinking_expanded: false,
             thinking_user_toggled: false,
@@ -5647,5 +5862,111 @@ mod tests {
         app.perm_rule_pattern_input = "   ".to_string();
         let _ = update(&mut app, Message::AddPermissionRule);
         assert!(app.toast.as_ref().is_some_and(|(_, is_err)| *is_err));
+    }
+
+    #[test]
+    fn rsi_guards_invalid_rules_cold_boot_narrow_sidebar_search_autoswitch_and_defaults() {
+        let (mut app, mut cmd_rx) = test_app();
+
+        // 1. Invalid permission rule syntax (missing closing paren) is rejected before mutating config.
+        app.perm_rule_pattern_input = "Bash(rm -rf *".to_string();
+        let _ = update(&mut app, Message::AddPermissionRule);
+        assert!(app.raw_config.permission.is_none());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(m, is_err)| *is_err && m.contains("权限规则语法无效"))
+        );
+
+        // 2. Cold boot empty session_id refuses SendOrSteer instead of losing user's message.
+        app.snapshot.session_id.clear();
+        app.composer = text_editor::Content::with_text("hello cold boot");
+        let _ = update(&mut app, Message::SendOrSteer);
+        assert!(app.messages.is_empty());
+        assert!(cmd_rx.try_recv().is_err());
+        assert_eq!(app.composer.text().trim(), "hello cold boot");
+        app.snapshot.session_id = "sess-1".to_string();
+
+        // 3. Narrow window ToggleSidebar closes conflicting right drawer so sidebar visibly opens.
+        app.persisted.window_width = 960.0;
+        app.sidebar_open = false;
+        app.active_panel = Some(RightPanel::GitReview);
+        let _ = update(&mut app, Message::ToggleSidebar);
+        assert!(app.sidebar_open);
+        assert_eq!(app.active_panel, None);
+
+        // 4. SettingsSearchChanged auto-switches active tab when current tab doesn't match.
+        app.active_panel = Some(RightPanel::Settings);
+        app.settings_tab = SettingsTab::General;
+        let _ = update(&mut app, Message::SettingsSearchChanged("cua".to_string()));
+        assert_eq!(app.settings_tab, SettingsTab::ComputerUse);
+
+        // 5. Chat shortcuts (FindInChat / NewSession) are suppressed while Full-Screen Settings is open.
+        let _ = update(
+            &mut app,
+            Message::KeyboardShortcut(ShortcutAction::FindInChat),
+        );
+        assert!(!app.chat_search_open);
+        let _ = update(
+            &mut app,
+            Message::KeyboardShortcut(ShortcutAction::NewSession),
+        );
+        assert!(cmd_rx.try_recv().is_err());
+
+        // 6. EditModel with unspecified capabilities defaults image_in=true and infers thinking.
+        app.raw_config.models.insert(
+            "r1".to_string(),
+            RawModelAlias {
+                provider: "deepseek".to_string(),
+                model: "deepseek-r1".to_string(),
+                max_context_size: Some(128_000),
+                max_output_size: None,
+                display_name: None,
+                capabilities: None,
+                reasoning_key: None,
+                extra: HashMap::new(),
+            },
+        );
+        let _ = update(&mut app, Message::EditModel("r1".to_string()));
+        assert!(app.model_cap_image_in);
+        assert!(app.model_cap_thinking);
+        assert!(!app.model_cap_video_in);
+
+        // 7. ApplyProviderPreset loads existing provider instead of blanking its saved fields.
+        app.raw_config.providers.insert(
+            "openai".to_string(),
+            RawProvider {
+                provider_type: "openai".to_string(),
+                base_url: Some("https://custom.proxy/v1".to_string()),
+                reasoning_key: Some("reasoning_content".to_string()),
+                ..Default::default()
+            },
+        );
+        let _ = update(
+            &mut app,
+            Message::ApplyProviderPreset {
+                id: "openai".to_string(),
+                provider_type: "openai".to_string(),
+                base_url: "https://api.openai.com/v1".to_string(),
+            },
+        );
+        assert_eq!(app.provider_base_url_input, "https://custom.proxy/v1");
+        assert_eq!(app.provider_reasoning_key_input, "reasoning_content");
+
+        // 8. 2-click arming on ArmRemoveProvider arms on first click without deleting.
+        let _ = update(&mut app, Message::ArmRemoveProvider("openai".to_string()));
+        assert!(app.is_confirm_armed("rm-provider:openai"));
+        assert!(app.raw_config.providers.contains_key("openai"));
+
+        // 9. GitDiffLoaded ignores stale diff responses for a previously selected file.
+        app.selected_git_file = Some(("src/new.rs".to_string(), false));
+        let _ = update(
+            &mut app,
+            Message::GitDiffLoaded(Ok(git::GitFileDiff {
+                path: "src/old.rs".to_string(),
+                ..Default::default()
+            })),
+        );
+        assert!(app.git_diff.is_none());
     }
 }

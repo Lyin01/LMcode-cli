@@ -31,6 +31,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     .size(12.5)
                     .width(Length::Fixed(96.0))
                     .style(theme::input_style(mode)),
+                if is_running {
+                    text("重启服务后生效").size(11).color(t.text_muted)
+                } else {
+                    text("").size(11)
+                },
                 space::horizontal(),
                 if is_running {
                     status_pill("运行中".to_string(), t.success_soft, t.success, t.success)
@@ -53,21 +58,25 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 } else {
                     button(text("启动远程服务").size(12.5))
                         .padding([6, 14])
-                        .style(theme::primary_button(mode))
+                        .style(theme::terracotta_button(mode))
                         .on_press(Message::RemoteStart)
                 },
                 if is_running {
-                    button(text("轮换配对 Token").size(12.5))
-                        .padding([6, 12])
-                        .style(theme::secondary_button(mode))
-                        .on_press(Message::RemoteRegenerateToken)
+                    Element::from(
+                        button(text("轮换配对 Token").size(12.5))
+                            .padding([6, 12])
+                            .style(theme::secondary_button(mode))
+                            .on_press(Message::RemoteRegenerateToken),
+                    )
                 } else {
-                    button(text("256-bit 随机令牌保护").size(11.5))
-                        .padding([6, 10])
-                        .style(theme::ghost_button(mode, false))
+                    text("256-bit 随机令牌保护")
+                        .size(11.5)
+                        .color(t.text_muted)
+                        .into()
                 },
             ]
-            .spacing(8),
+            .spacing(10)
+            .align_y(Alignment::Center),
         ]
         .spacing(10),
     )
@@ -92,10 +101,28 @@ pub fn view(app: &App) -> Element<'_, Message> {
                         iced::Color::BLACK,
                         t.border_strong,
                     )),
-                    button(text("复制配对链接").size(12))
+                    {
+                        let copied = app.is_copied("remote-pairing");
+                        button(
+                            text(if copied {
+                                "已复制 ✓"
+                            } else {
+                                "复制配对链接"
+                            })
+                            .size(12)
+                            .color(if copied {
+                                t.success
+                            } else {
+                                t.text_primary
+                            }),
+                        )
                         .padding([6, 14])
                         .style(theme::secondary_button(mode))
-                        .on_press(Message::CopyText(info.pairing_url.clone())),
+                        .on_press(Message::CopyWithKey(
+                            "remote-pairing".to_string(),
+                            info.pairing_url.clone(),
+                        ))
+                    },
                 ]
                 .spacing(10)
                 .align_x(Alignment::Center),
@@ -109,7 +136,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
         }
 
         let mut urls_col = column![text("可用局域网地址").size(12).color(t.text_muted),].spacing(4);
-        for url in &info.lan_urls {
+        for (url_idx, url) in info.lan_urls.iter().enumerate() {
+            let copy_key = format!("remote-url-{url_idx}");
+            let copied = app.is_copied(&copy_key);
             urls_col = urls_col.push(
                 row![
                     text(url.as_str())
@@ -117,24 +146,44 @@ pub fn view(app: &App) -> Element<'_, Message> {
                         .font(theme::mono_font())
                         .color(t.link),
                     space::horizontal(),
-                    button(text("复制").size(11))
-                        .padding([2, 8])
-                        .style(theme::ghost_button(mode, false))
-                        .on_press(Message::CopyText(url.clone())),
+                    button(
+                        text(if copied { "已复制 ✓" } else { "复制" })
+                            .size(11)
+                            .color(if copied { t.success } else { t.text_secondary }),
+                    )
+                    .padding([2, 8])
+                    .style(theme::ghost_button(mode, false))
+                    .on_press(Message::CopyWithKey(copy_key, url.clone())),
                 ]
                 .align_y(Alignment::Center),
             );
         }
 
+        let token_copied = app.is_copied("remote-token");
         urls_col = urls_col
             .push(
                 row![
                     text("当前访问令牌 (Token)").size(12).color(t.text_muted),
                     space::horizontal(),
-                    button(text("复制 Token").size(11))
-                        .padding([2, 8])
-                        .style(theme::secondary_button(mode))
-                        .on_press(Message::CopyText(info.token.clone())),
+                    button(
+                        text(if token_copied {
+                            "已复制 ✓"
+                        } else {
+                            "复制 Token"
+                        })
+                        .size(11)
+                        .color(if token_copied {
+                            t.success
+                        } else {
+                            t.text_primary
+                        }),
+                    )
+                    .padding([2, 8])
+                    .style(theme::secondary_button(mode))
+                    .on_press(Message::CopyWithKey(
+                        "remote-token".to_string(),
+                        info.token.clone(),
+                    )),
                 ]
                 .align_y(Alignment::Center),
             )

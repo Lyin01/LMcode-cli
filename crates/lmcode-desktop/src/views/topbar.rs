@@ -16,7 +16,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let t = theme::tokens(mode);
     let center_w = center_pane_width(app);
     let compact_tools = center_w < 700.0;
-    let title_cols = if center_w < 580.0 {
+    let title_cols = if center_w < 500.0 {
+        12
+    } else if center_w < 580.0 {
         18
     } else if center_w < 820.0 {
         30
@@ -34,6 +36,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     );
 
     let title_widget: Element<'_, Message> = if let Some(draft) = &app.inline_title_editing {
+        let edit_w = (center_w - 220.0).clamp(120.0, 240.0);
         row![
             text_input("输入会话标题...", draft)
                 .id(iced::widget::Id::new(INLINE_TITLE_INPUT_ID))
@@ -41,7 +44,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .on_submit(Message::ConfirmInlineTitle)
                 .size(13)
                 .padding([4, 8])
-                .width(Length::Fixed(240.0))
+                .width(Length::Fixed(edit_w))
                 .style(theme::input_style(mode)),
             button(icons::icon(icons::CHECK, 13.5, t.success))
                 .padding([4, 6])
@@ -56,6 +59,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .align_y(Alignment::Center)
         .into()
     } else {
+        let can_rename = !app.snapshot.session_id.is_empty() && !app.turn_running;
         let session_title = truncate_display_width(&app.snapshot.title, title_cols);
         icon_tooltip(
             button(
@@ -66,8 +70,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
             )
             .padding([4, 8])
             .style(theme::ghost_button(mode, false))
-            .on_press(Message::StartInlineTitleEdit),
-            "点击重命名当前对话",
+            .on_press_maybe(can_rename.then_some(Message::StartInlineTitleEdit)),
+            if can_rename {
+                "点击重命名当前对话"
+            } else {
+                "对话初始化或运行中暂不可重命名"
+            },
             mode,
         )
     };
@@ -88,7 +96,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         } else {
             "● 运行中".to_string()
         };
-        header_row = header_row.push(
+        header_row = header_row.push(icon_tooltip(
             button(status_pill(
                 label,
                 t.claude_accent_soft,
@@ -98,7 +106,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .padding([2, 3])
             .style(theme::ghost_button(mode, false))
             .on_press(Message::TogglePanel(RightPanel::Tasks)),
-        );
+            "查看所有并行任务与后台会话",
+            mode,
+        ));
     }
 
     // Calm right-side triggers: [Git] [终端] [产物] [···]
@@ -133,25 +143,26 @@ pub fn view(app: &App) -> Element<'_, Message> {
         mode,
     );
 
+    let mut cmd_k_inner = row![icons::icon(icons::SEARCH, 13.0, t.text_muted)]
+        .spacing(5)
+        .align_y(Alignment::Center);
+    if !compact_tools {
+        cmd_k_inner = cmd_k_inner.push(
+            text(if cfg!(target_os = "macos") {
+                "⌘K"
+            } else {
+                "Ctrl+K"
+            })
+            .size(11)
+            .font(theme::mono_font())
+            .color(t.text_muted),
+        );
+    }
     let cmd_k_btn = icon_tooltip(
-        button(
-            row![
-                icons::icon(icons::SEARCH, 13.0, t.text_muted),
-                text(if cfg!(target_os = "macos") {
-                    "⌘K"
-                } else {
-                    "Ctrl+K"
-                })
-                .size(11)
-                .font(theme::mono_font())
-                .color(t.text_muted),
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center),
-        )
-        .padding([5, 9])
-        .style(theme::subtle_chip_button(mode))
-        .on_press(Message::OpenCommandPalette),
+        button(cmd_k_inner)
+            .padding(if compact_tools { [5, 7] } else { [5, 9] })
+            .style(theme::subtle_chip_button(mode))
+            .on_press(Message::OpenCommandPalette),
         "命令面板与全局检索 (Ctrl+K)",
         mode,
     );

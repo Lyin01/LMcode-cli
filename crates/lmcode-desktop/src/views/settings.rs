@@ -21,9 +21,11 @@ use lmcode_core::config::{
 };
 
 use crate::services::updater::{CURRENT_VERSION, UpdateStatus};
-use crate::state::{App, Message, SettingsTab};
+use crate::state::{App, Message, SETTINGS_SCROLL_ID, SettingsTab};
 use crate::theme::{self, ThemeMode};
-use crate::views::{icons, panels, purge_panel, remote_panel, status_pill, truncate_display_width};
+use crate::views::{
+    icon_tooltip, icons, panels, purge_panel, remote_panel, status_pill, truncate_display_width,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProviderTypeOption {
@@ -71,22 +73,31 @@ impl fmt::Display for ProviderTypeOption {
     }
 }
 
-fn provider_type_label(raw: &str) -> &'static str {
-    let norm = raw.trim().to_ascii_lowercase();
-    for opt in PROVIDER_TYPES {
-        if opt.value == norm {
-            return opt.label;
-        }
+fn provider_type_short(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openai" | "openai_legacy" | "openai-compatible" => "OpenAI",
+        "anthropic" => "Anthropic",
+        "openai_responses" => "Responses",
+        "google-genai" | "gemini" | "google" => "Gemini",
+        "vertexai" => "Vertex",
+        "lmcode" => "LMcode",
+        _ => "自定义",
     }
-    match norm.as_str() {
-        "openai_legacy" | "openai-compatible" => "OpenAI Chat Completions",
-        "gemini" | "google" => "Google GenAI (Gemini)",
-        _ => "自定义协议",
+}
+
+fn canonical_provider_type(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "anthropic" => "anthropic",
+        "openai_responses" => "openai_responses",
+        "google-genai" | "gemini" | "google" => "google-genai",
+        "vertexai" => "vertexai",
+        "lmcode" => "lmcode",
+        _ => "openai",
     }
 }
 
 fn provider_endpoint_hint(raw: &str) -> &'static str {
-    let norm = raw.trim().to_ascii_lowercase();
+    let norm = canonical_provider_type(raw);
     PROVIDER_TYPES
         .iter()
         .find(|opt| opt.value == norm)
@@ -158,22 +169,29 @@ fn view_nav_rail(app: &App) -> Element<'_, Message> {
     .style(theme::ghost_button(mode, false))
     .on_press(Message::ClosePanel);
 
-    let search_pill = container(
-        row![
-            icons::icon(icons::SEARCH, 13.0, t.text_muted),
-            text_input("搜索设置项...", &app.settings_search)
-                .on_input(Message::SettingsSearchChanged)
-                .padding([5, 2])
-                .size(12.5)
-                .style(theme::borderless_input_style(mode))
-                .width(Length::Fill),
-        ]
-        .spacing(7)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding([2, 10])
-    .style(theme::search_pill_box(mode));
+    let mut search_row = row![
+        icons::icon(icons::SEARCH, 13.0, t.text_muted),
+        text_input("搜索设置项...", &app.settings_search)
+            .on_input(Message::SettingsSearchChanged)
+            .padding([5, 2])
+            .size(12.5)
+            .style(theme::borderless_input_style(mode))
+            .width(Length::Fill),
+    ]
+    .spacing(7)
+    .align_y(Alignment::Center);
+    if !app.settings_search.is_empty() {
+        search_row = search_row.push(
+            button(icons::icon(icons::CLOSE_X, 12.0, t.text_muted))
+                .padding([2, 4])
+                .style(theme::ghost_button(mode, false))
+                .on_press(Message::SettingsSearchChanged(String::new())),
+        );
+    }
+    let search_pill = container(search_row)
+        .width(Length::Fill)
+        .padding([2, 10])
+        .style(theme::search_pill_box(mode));
 
     let groups: &[SettingsNavGroup] = &[
         (
@@ -367,7 +385,6 @@ fn view_content_canvas(app: &App) -> Element<'_, Message> {
             | SettingsTab::Safety
             | SettingsTab::ComputerUse
             | SettingsTab::LoopControl
-            | SettingsTab::RawConfig
     ) {
         header_actions = header_actions.push(
             button(
@@ -469,19 +486,12 @@ fn view_content_canvas(app: &App) -> Element<'_, Message> {
             .height(Length::Fill)
             .padding([20, 36])
             .into(),
-        SettingsTab::Remote => scrollable(
-            container(
-                container(remote_panel::view(app))
-                    .max_width(780.0)
-                    .width(Length::Fill),
-            )
+        SettingsTab::Remote => container(remote_panel::view(app))
+            .max_width(780.0)
             .width(Length::Fill)
-            .padding([24, 36])
-            .center_x(Length::Fill),
-        )
-        .height(Length::Fill)
-        .style(theme::subtle_scrollable(mode))
-        .into(),
+            .height(Length::Fill)
+            .padding([20, 36])
+            .into(),
         _ => {
             let inner = match tab {
                 SettingsTab::General => view_general(app),
@@ -499,6 +509,7 @@ fn view_content_canvas(app: &App) -> Element<'_, Message> {
                     .padding([24, 36])
                     .center_x(Length::Fill),
             )
+            .id(iced::widget::Id::new(SETTINGS_SCROLL_ID))
             .height(Length::Fill)
             .style(theme::subtle_scrollable(mode))
             .into()
@@ -633,9 +644,14 @@ fn view_general(app: &App) -> Element<'_, Message> {
             "最大化思维链预算，攻克高难度疑难问题",
         ),
     ];
+    let active_thinking = app
+        .persisted
+        .default_thinking
+        .as_deref()
+        .unwrap_or(&app.snapshot.thinking);
     let mut thinking_col = column![].spacing(8).width(Length::Fill);
     for (val, title, desc) in thinking_opts {
-        let selected = app.snapshot.thinking.eq_ignore_ascii_case(val);
+        let selected = active_thinking.eq_ignore_ascii_case(val);
         thinking_col = thinking_col.push(radio_option_card(
             mode,
             title,
@@ -643,6 +659,44 @@ fn view_general(app: &App) -> Element<'_, Message> {
             selected,
             Message::SetDefaultThinkingConfig((*val).to_string()),
         ));
+    }
+
+    // 4. Embedded Keyboard Shortcuts Summary Card
+    let key_pairs: &[(&str, &str)] = &[
+        ("Ctrl + K", "命令面板：速切会话、模型与功能面板"),
+        ("Ctrl + ,", "打开 / 关闭全屏设置中心"),
+        ("Ctrl + B", "展开 / 收起左侧边栏"),
+        ("Ctrl + N / Ctrl + Shift + N", "新建对话 / 新建独立窗口"),
+        ("Ctrl + F", "在当前对话内搜索消息"),
+        ("Ctrl + Shift + G / Ctrl + `", "打开 Git 审查 / 项目终端"),
+        ("Ctrl + V / Ctrl + Shift + V", "智能粘贴图片或文本"),
+        ("Esc", "关闭弹窗或设置 / 中断当前生成"),
+    ];
+    let mut shortcuts_col = column![].width(Length::Fill);
+    for (idx, (combo, desc)) in key_pairs.iter().enumerate() {
+        if idx > 0 {
+            shortcuts_col = shortcuts_col.push(rule::horizontal(1).style(theme::subtle_rule(mode)));
+        }
+        shortcuts_col = shortcuts_col.push(
+            container(
+                row![
+                    text(*desc)
+                        .size(12.5)
+                        .color(t.text_secondary)
+                        .width(Length::Fill),
+                    status_pill(
+                        (*combo).to_string(),
+                        t.bg_code,
+                        t.text_primary,
+                        t.border_strong,
+                    ),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([10, 16]),
+        );
     }
 
     column![
@@ -666,6 +720,10 @@ fn view_general(app: &App) -> Element<'_, Message> {
             "同步写入 config.toml 与当前会话，支持推理的模型将按此档位执行",
         ),
         thinking_col,
+        section_heading(t, "快捷键速查", "支持中文输入法环境下的全局快捷键"),
+        container(shortcuts_col)
+            .width(Length::Fill)
+            .style(theme::settings_group_card(mode)),
     ]
     .spacing(16)
     .width(Length::Fill)
@@ -873,15 +931,33 @@ fn view_providers(app: &App) -> Element<'_, Message> {
             space::horizontal(),
             button(
                 row![
-                    icons::icon(icons::REFRESH_CW, 12.5, t.text_primary),
-                    text("刷新余额").size(12).color(t.text_primary),
+                    icons::icon(
+                        icons::REFRESH_CW,
+                        12.5,
+                        if app.provider_usage_loading {
+                            t.text_muted
+                        } else {
+                            t.text_primary
+                        },
+                    ),
+                    text(if app.provider_usage_loading {
+                        "查询中…"
+                    } else {
+                        "刷新余额"
+                    })
+                    .size(12)
+                    .color(if app.provider_usage_loading {
+                        t.text_muted
+                    } else {
+                        t.text_primary
+                    }),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),
             )
             .padding([6, 12])
             .style(theme::subtle_chip_button(mode))
-            .on_press(Message::FetchProviderUsage),
+            .on_press_maybe((!app.provider_usage_loading).then_some(Message::FetchProviderUsage)),
         ]
         .align_y(Alignment::Center),
     ]
@@ -979,44 +1055,72 @@ fn view_providers(app: &App) -> Element<'_, Message> {
                 .unwrap_or("默认官方端点");
 
             let provider_id_clone = (*id).clone();
+            let is_editing = app.provider_id_input.trim() == id.as_str();
+            let rm_armed = app.is_confirm_armed(&format!("rm-provider:{id}"));
+            let mut title_badges = row![
+                text(id.as_str())
+                    .size(13.5)
+                    .font(theme::mono_font())
+                    .color(if enabled {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    }),
+                status_pill(
+                    provider_type_short(&p.provider_type).to_string(),
+                    t.accent_soft,
+                    t.text_secondary,
+                    t.border,
+                ),
+                status_pill(
+                    format!("{model_count} 模型"),
+                    t.bg_code,
+                    t.text_muted,
+                    t.border,
+                ),
+                status_pill(
+                    key_label.to_string(),
+                    if has_key {
+                        t.success_soft
+                    } else {
+                        t.warning_soft
+                    },
+                    if has_key { t.success } else { t.warning },
+                    if has_key { t.success } else { t.warning },
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            if is_editing {
+                title_badges = title_badges.push(status_pill(
+                    "编辑中".to_string(),
+                    t.claude_accent_soft,
+                    t.claude_accent,
+                    t.claude_accent,
+                ));
+            }
+            let rm_btn: Element<'_, Message> = if rm_armed {
+                button(text("确认删?").size(11).color(t.error))
+                    .padding([5, 8])
+                    .style(theme::danger_button(mode))
+                    .on_press(Message::ArmRemoveProvider((*id).clone()))
+                    .into()
+            } else {
+                icon_tooltip(
+                    button(icons::icon(icons::TRASH, 13.5, t.error))
+                        .padding([6, 7])
+                        .style(theme::ghost_button(mode, false))
+                        .on_press(Message::ArmRemoveProvider((*id).clone())),
+                    "删除供应商（需二次点击确认）",
+                    mode,
+                )
+            };
             let row_item = container(
                 row![
                     text("●").size(10).color(dot_color),
                     column![
-                        row![
-                            text(id.as_str()).size(13.5).font(theme::mono_font()).color(
-                                if enabled {
-                                    t.text_primary
-                                } else {
-                                    t.text_muted
-                                }
-                            ),
-                            status_pill(
-                                provider_type_label(&p.provider_type).to_string(),
-                                t.accent_soft,
-                                t.text_secondary,
-                                t.border,
-                            ),
-                            status_pill(
-                                format!("{model_count} 模型"),
-                                t.bg_code,
-                                t.text_muted,
-                                t.border,
-                            ),
-                            status_pill(
-                                key_label.to_string(),
-                                if has_key {
-                                    t.success_soft
-                                } else {
-                                    t.warning_soft
-                                },
-                                if has_key { t.success } else { t.warning },
-                                if has_key { t.success } else { t.warning },
-                            ),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                        text(truncate_display_width(url_preview, 64))
+                        title_badges,
+                        text(truncate_display_width(url_preview, 44))
                             .size(11.5)
                             .font(theme::mono_font())
                             .color(t.text_muted),
@@ -1034,10 +1138,7 @@ fn view_providers(app: &App) -> Element<'_, Message> {
                         .padding([5, 10])
                         .style(theme::subtle_chip_button(mode))
                         .on_press(Message::EditProvider((*id).clone())),
-                    button(icons::icon(icons::TRASH, 13.5, t.error))
-                        .padding([6, 7])
-                        .style(theme::ghost_button(mode, false))
-                        .on_press(Message::RemoveProvider((*id).clone())),
+                    rm_btn,
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center)
@@ -1104,12 +1205,10 @@ fn view_providers(app: &App) -> Element<'_, Message> {
         );
     }
 
+    let canon_ptype = canonical_provider_type(&app.provider_type_input);
     let selected_ptype = PROVIDER_TYPES
         .iter()
-        .find(|opt| {
-            opt.value
-                .eq_ignore_ascii_case(app.provider_type_input.trim())
-        })
+        .find(|opt| opt.value == canon_ptype)
         .cloned()
         .or_else(|| Some(PROVIDER_TYPES[0].clone()));
 
@@ -1133,18 +1232,26 @@ fn view_providers(app: &App) -> Element<'_, Message> {
         .size(13)
         .style(theme::input_style(mode))
         .width(Length::Fill),
-        button(icons::icon(
+        icon_tooltip(
+            button(icons::icon(
+                if app.provider_show_key {
+                    icons::EYE_OFF
+                } else {
+                    icons::EYE
+                },
+                14.5,
+                t.text_secondary,
+            ))
+            .padding([8, 10])
+            .style(theme::subtle_chip_button(mode))
+            .on_press(Message::ToggleProviderApiKeyVisible),
             if app.provider_show_key {
-                icons::EYE_OFF
+                "隐藏 API Key"
             } else {
-                icons::EYE
+                "显示 API Key"
             },
-            14.5,
-            t.text_secondary,
-        ))
-        .padding([8, 10])
-        .style(theme::subtle_chip_button(mode))
-        .on_press(Message::ToggleProviderApiKeyVisible),
+            mode,
+        ),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -1353,26 +1460,34 @@ fn view_models(app: &App) -> Element<'_, Message> {
         })
         .collect();
 
-    let search_bar = row![
-        container(
-            row![
-                icons::icon(icons::SEARCH, 13.5, t.text_muted),
-                text_input(
-                    "筛选模型别名、展示名、真实 ID 或供应商...",
-                    &app.model_search_query
-                )
-                .on_input(Message::ModelSearchChanged)
-                .padding([6, 4])
-                .size(12.5)
-                .style(theme::borderless_input_style(mode))
-                .width(Length::Fill),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+    let mut model_search_row = row![
+        icons::icon(icons::SEARCH, 13.5, t.text_muted),
+        text_input(
+            "筛选模型别名、展示名、真实 ID 或供应商...",
+            &app.model_search_query
         )
-        .width(Length::Fill)
-        .padding([2, 12])
-        .style(theme::search_pill_box(mode)),
+        .on_input(Message::ModelSearchChanged)
+        .padding([6, 4])
+        .size(12.5)
+        .style(theme::borderless_input_style(mode))
+        .width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if !app.model_search_query.is_empty() {
+        model_search_row = model_search_row.push(
+            button(icons::icon(icons::CLOSE_X, 12.0, t.text_muted))
+                .padding([2, 4])
+                .style(theme::ghost_button(mode, false))
+                .on_press(Message::ModelSearchChanged(String::new())),
+        );
+    }
+
+    let search_bar = row![
+        container(model_search_row)
+            .width(Length::Fill)
+            .padding([2, 12])
+            .style(theme::search_pill_box(mode)),
         text(format!(
             "{} / {} 模型",
             filtered.len(),
@@ -1408,6 +1523,12 @@ fn view_models(app: &App) -> Element<'_, Message> {
                 continue;
             };
             let is_def = *alias == default_alias;
+            let is_editing = app.model_alias_input.trim() == alias.as_str();
+            let provider_active = app
+                .raw_config
+                .providers
+                .get(&m.provider)
+                .is_some_and(|p| p.enabled != Some(false));
             let disp_title = m
                 .display_name
                 .as_deref()
@@ -1423,6 +1544,14 @@ fn view_models(app: &App) -> Element<'_, Message> {
             .spacing(5)
             .align_y(Alignment::Center);
 
+            if !provider_active {
+                badges = badges.push(status_pill(
+                    "供应商已停用".to_string(),
+                    t.warning_soft,
+                    t.warning,
+                    t.warning,
+                ));
+            }
             if let Some(ctx) = m.max_context_size {
                 badges = badges.push(status_pill(
                     format!("{}k ctx", ctx / 1000),
@@ -1464,6 +1593,42 @@ fn view_models(app: &App) -> Element<'_, Message> {
                 ));
             }
 
+            let mut title_row = row![
+                text(truncate_display_width(disp_title, 28))
+                    .size(13.5)
+                    .color(if provider_active {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    }),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            if disp_title != alias.as_str() {
+                title_row = title_row.push(
+                    text(format!("({})", truncate_display_width(alias, 18)))
+                        .size(11.5)
+                        .font(theme::mono_font())
+                        .color(t.text_muted),
+                );
+            }
+            if is_def {
+                title_row = title_row.push(status_pill(
+                    "默认".to_string(),
+                    t.claude_accent_soft,
+                    t.claude_accent,
+                    t.claude_accent,
+                ));
+            }
+            if is_editing {
+                title_row = title_row.push(status_pill(
+                    "编辑中".to_string(),
+                    t.accent_soft,
+                    t.text_primary,
+                    t.border_strong,
+                ));
+            }
+
             let mut item_row = row![
                 icons::icon(
                     icons::STAR,
@@ -1475,40 +1640,12 @@ fn view_models(app: &App) -> Element<'_, Message> {
                     },
                 ),
                 column![
-                    row![
-                        text(truncate_display_width(disp_title, 34))
-                            .size(13.5)
-                            .color(t.text_primary),
-                        if disp_title != alias.as_str() {
-                            text(format!("({alias})"))
-                                .size(11.5)
-                                .font(theme::mono_font())
-                                .color(t.text_muted)
-                        } else {
-                            text("").size(11)
-                        },
-                        if is_def {
-                            status_pill(
-                                "默认".to_string(),
-                                t.claude_accent_soft,
-                                t.claude_accent,
-                                t.claude_accent,
-                            )
-                        } else {
-                            container(space()).into()
-                        },
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                    row![
-                        text(truncate_display_width(&m.model, 36))
-                            .size(11.5)
-                            .font(theme::mono_font())
-                            .color(t.text_muted),
-                        badges,
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
+                    title_row,
+                    text(truncate_display_width(&m.model, 28))
+                        .size(11.5)
+                        .font(theme::mono_font())
+                        .color(t.text_muted),
+                    badges,
                 ]
                 .spacing(4)
                 .width(Length::Fill),
@@ -1525,6 +1662,23 @@ fn view_models(app: &App) -> Element<'_, Message> {
                         .on_press(Message::SetDefaultModelConfig((*alias).clone())),
                 );
             }
+            let rm_armed = app.is_confirm_armed(&format!("rm-model:{alias}"));
+            let rm_btn: Element<'_, Message> = if rm_armed {
+                button(text("确认删?").size(11).color(t.error))
+                    .padding([5, 8])
+                    .style(theme::danger_button(mode))
+                    .on_press(Message::ArmRemoveModel((*alias).clone()))
+                    .into()
+            } else {
+                icon_tooltip(
+                    button(icons::icon(icons::TRASH, 13.5, t.error))
+                        .padding([6, 7])
+                        .style(theme::ghost_button(mode, false))
+                        .on_press(Message::ArmRemoveModel((*alias).clone())),
+                    "删除模型（需二次点击确认）",
+                    mode,
+                )
+            };
             item_row = item_row
                 .push(
                     button(text("编辑").size(12))
@@ -1532,12 +1686,7 @@ fn view_models(app: &App) -> Element<'_, Message> {
                         .style(theme::subtle_chip_button(mode))
                         .on_press(Message::EditModel((*alias).clone())),
                 )
-                .push(
-                    button(icons::icon(icons::TRASH, 13.5, t.error))
-                        .padding([6, 7])
-                        .style(theme::ghost_button(mode, false))
-                        .on_press(Message::RemoveModel((*alias).clone())),
-                );
+                .push(rm_btn);
 
             list_col = list_col.push(container(item_row).padding([11, 16]));
         }
@@ -1706,14 +1855,9 @@ fn view_models(app: &App) -> Element<'_, Message> {
     .padding(18)
     .style(theme::settings_group_card(mode));
 
-    let list_card = container(
-        scrollable(list_col)
-            .height(Length::Shrink)
-            .style(theme::subtle_scrollable(mode)),
-    )
-    .width(Length::Fill)
-    .max_height(360.0)
-    .style(theme::settings_group_card(mode));
+    let list_card = container(list_col)
+        .width(Length::Fill)
+        .style(theme::settings_group_card(mode));
 
     column![search_bar, list_card, form,]
         .spacing(16)
@@ -1953,7 +2097,18 @@ fn view_computer_use(app: &App) -> Element<'_, Message> {
                             "点击右侧按钮检测系统 PATH 与本地目录中的 cua / agent-desktop 驱动"
                         ),)
                         .size(11.5)
-                        .color(t.text_muted),
+                        .color(match app.cu_driver_status.as_deref() {
+                            Some(s) if s.contains("已检测") || s.contains("已就绪") =>
+                                t.success,
+                            Some(s)
+                                if s.contains("未检测")
+                                    || s.contains("未在")
+                                    || s.contains("异常") =>
+                            {
+                                t.warning
+                            }
+                            _ => t.text_muted,
+                        }),
                     ]
                     .spacing(3)
                     .width(Length::Fill),
@@ -1977,21 +2132,21 @@ fn view_computer_use(app: &App) -> Element<'_, Message> {
             mode,
             "标准模式 (Standard · 推荐)",
             "每次执行敏感桌面点击、文本提交或窗口操作前均弹窗确认",
-            cu_mode == ComputerUsePermissionMode::Standard,
+            cu_enabled && cu_mode == ComputerUsePermissionMode::Standard,
             Message::SetComputerUseMode(ComputerUsePermissionMode::Standard),
         ),
         radio_option_card(
             mode,
             "边界模式 (Bounded)",
             "限定在当前目标应用窗口内自动交互，跨应用或系统级敏感操作仍需确认",
-            cu_mode == ComputerUsePermissionMode::Bounded,
+            cu_enabled && cu_mode == ComputerUsePermissionMode::Bounded,
             Message::SetComputerUseMode(ComputerUsePermissionMode::Bounded),
         ),
         radio_option_card(
             mode,
             "无限制模式 (Unrestricted)",
             "允许全桌面免确认操控，适合完全无人值守的受信任环境",
-            cu_mode == ComputerUsePermissionMode::Unrestricted,
+            cu_enabled && cu_mode == ComputerUsePermissionMode::Unrestricted,
             Message::SetComputerUseMode(ComputerUsePermissionMode::Unrestricted),
         ),
     ]
@@ -2041,19 +2196,38 @@ fn view_computer_use(app: &App) -> Element<'_, Message> {
     .padding(18)
     .style(theme::settings_group_card(mode));
 
-    column![
-        master_card,
+    let mode_heading_row = row![
         section_heading(
             t,
             "操作授权策略",
-            "控制 Agent 操控本机桌面 GUI 时的安全边界"
+            if cu_enabled {
+                "控制 Agent 操控本机桌面 GUI 时的安全边界"
+            } else {
+                "当前已停用；可预先选择授权策略，开启上方总开关后生效"
+            },
         ),
-        mode_cards,
-        driver_form,
+        space::horizontal(),
+        status_pill(
+            if cu_enabled {
+                "已启用".to_string()
+            } else {
+                format!("当前已停用 · 预设 {:?}", cu_mode)
+            },
+            if cu_enabled {
+                t.success_soft
+            } else {
+                t.accent_soft
+            },
+            if cu_enabled { t.success } else { t.text_muted },
+            if cu_enabled { t.success } else { t.border },
+        ),
     ]
-    .spacing(16)
-    .width(Length::Fill)
-    .into()
+    .align_y(Alignment::Center);
+
+    column![master_card, mode_heading_row, mode_cards, driver_form,]
+        .spacing(16)
+        .width(Length::Fill)
+        .into()
 }
 
 // ── Section 6: Loop & Context Control ([loop_control]) ──────────────────────
@@ -2067,7 +2241,7 @@ fn view_loop_control(app: &App) -> Element<'_, Message> {
             row![
                 labeled_field(
                     t,
-                    "单轮最大步数 (max_steps_per_turn · 1~500)",
+                    "单轮最大步数 (1~500)",
                     text_input("50", &app.loop_max_steps_input)
                         .on_input(Message::LoopMaxStepsChanged)
                         .padding([8, 12])
@@ -2078,7 +2252,7 @@ fn view_loop_control(app: &App) -> Element<'_, Message> {
                 ),
                 labeled_field(
                     t,
-                    "单步最大重试 (max_retries_per_step · 1~20)",
+                    "单步最大重试 (1~20)",
                     text_input("3", &app.loop_max_retries_input)
                         .on_input(Message::LoopMaxRetriesChanged)
                         .padding([8, 12])
@@ -2092,7 +2266,7 @@ fn view_loop_control(app: &App) -> Element<'_, Message> {
             row![
                 labeled_field(
                     t,
-                    "自动压缩触发阈值 (compaction_trigger_ratio · 0.10~0.99)",
+                    "自动压缩阈值 (0.10~0.99)",
                     text_input("0.85", &app.loop_compaction_ratio_input)
                         .on_input(Message::LoopCompactionRatioChanged)
                         .padding([8, 12])
@@ -2103,7 +2277,7 @@ fn view_loop_control(app: &App) -> Element<'_, Message> {
                 ),
                 labeled_field(
                     t,
-                    "预留上下文 Token (reserved_context_size)",
+                    "预留上下文 (Token)",
                     text_input("16000", &app.loop_reserved_ctx_input)
                         .on_input(Message::LoopReservedCtxChanged)
                         .padding([8, 12])
@@ -2117,7 +2291,7 @@ fn view_loop_control(app: &App) -> Element<'_, Message> {
             row![
                 labeled_field(
                     t,
-                    "首 Token 超时 ms (stream_first_token_timeout_ms)",
+                    "首 Token 超时 (ms)",
                     text_input("30000", &app.loop_first_token_ms_input)
                         .on_input(Message::LoopFirstTokenMsChanged)
                         .padding([8, 12])
@@ -2128,7 +2302,7 @@ fn view_loop_control(app: &App) -> Element<'_, Message> {
                 ),
                 labeled_field(
                     t,
-                    "流式空闲超时 ms (stream_idle_timeout_ms)",
+                    "流式空闲超时 (ms)",
                     text_input("60000", &app.loop_idle_ms_input)
                         .on_input(Message::LoopIdleMsChanged)
                         .padding([8, 12])
@@ -2141,7 +2315,7 @@ fn view_loop_control(app: &App) -> Element<'_, Message> {
             .spacing(14),
             labeled_field(
                 t,
-                "写后审查最大次数 (max_post_write_reviews_per_turn · 0~20)",
+                "写后审查最大次数 (0~20)",
                 text_input("3", &app.loop_post_write_reviews_input)
                     .on_input(Message::LoopPostWriteReviewsChanged)
                     .padding([8, 12])
@@ -2196,30 +2370,67 @@ fn view_raw_config(app: &App) -> Element<'_, Message> {
     let mode = app.theme_mode;
     let t = theme::tokens(mode);
     let cfg_path = default_config_path();
+    let is_dirty = app.raw_config_editor.text() != app.raw_config_saved_text;
 
-    column![
-        row![
-            icons::icon(icons::FILE_CODE, 14.5, t.text_muted),
-            text(cfg_path.display().to_string())
-                .size(12)
-                .font(theme::mono_font())
-                .color(t.text_secondary)
-                .width(Length::Fill),
+    let mut top_row = row![
+        icons::icon(icons::FILE_CODE, 14.5, t.text_muted),
+        text(truncate_display_width(&cfg_path.display().to_string(), 42))
+            .size(12)
+            .font(theme::mono_font())
+            .color(t.text_secondary)
+            .width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if is_dirty {
+        top_row = top_row.push(status_pill(
+            "有未保存修改 · Ctrl+S 保存".to_string(),
+            t.warning_soft,
+            t.warning,
+            t.warning,
+        ));
+    }
+
+    top_row = top_row
+        .push(
             button(text("在资源管理器显示").size(12))
                 .padding([6, 10])
                 .style(theme::ghost_button(mode, false))
                 .on_press(Message::RevealInExplorer(cfg_path)),
+        )
+        .push(
             button(text("从磁盘重载").size(12))
                 .padding([6, 12])
                 .style(theme::subtle_chip_button(mode))
                 .on_press(Message::ReloadSettings),
+        )
+        .push(
             button(text("校验并保存").size(12.5))
                 .padding([6, 16])
                 .style(theme::terracotta_button(mode))
                 .on_press(Message::SaveRawConfig),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+        );
+
+    let mut col = column![top_row]
+        .spacing(10)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    if let Some(err) = &app.raw_config_save_error {
+        col = col.push(
+            container(text(err.as_str()).size(12).color(t.error))
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(theme::badge_style(
+                    t.error_soft,
+                    t.error,
+                    Color { a: 0.35, ..t.error },
+                )),
+        );
+    }
+
+    col.push(
         text_editor(&app.raw_config_editor)
             .on_action(Message::RawConfigAction)
             .font(theme::mono_font())
@@ -2227,10 +2438,7 @@ fn view_raw_config(app: &App) -> Element<'_, Message> {
             .padding(14)
             .size(12.5)
             .style(theme::editor_style(mode)),
-    ]
-    .spacing(12)
-    .width(Length::Fill)
-    .height(Length::Fill)
+    )
     .into()
 }
 
@@ -2342,6 +2550,10 @@ fn view_updates(app: &App) -> Element<'_, Message> {
     .width(Length::Fill)
     .style(theme::settings_group_card(mode));
 
+    let update_busy = matches!(
+        app.update_status,
+        UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+    );
     let mut update_col = column![
         row![
             column![
@@ -2356,15 +2568,33 @@ fn view_updates(app: &App) -> Element<'_, Message> {
             space::horizontal(),
             button(
                 row![
-                    icons::icon(icons::REFRESH_CW, 13.0, t.text_primary),
-                    text("检查更新").size(12.5).color(t.text_primary),
+                    icons::icon(
+                        icons::REFRESH_CW,
+                        13.0,
+                        if update_busy {
+                            t.text_muted
+                        } else {
+                            t.text_primary
+                        },
+                    ),
+                    text(if matches!(app.update_status, UpdateStatus::Checking) {
+                        "检查中…"
+                    } else {
+                        "检查更新"
+                    })
+                    .size(12.5)
+                    .color(if update_busy {
+                        t.text_muted
+                    } else {
+                        t.text_primary
+                    }),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
             )
             .padding([7, 14])
             .style(theme::subtle_chip_button(mode))
-            .on_press(Message::CheckUpdates),
+            .on_press_maybe((!update_busy).then_some(Message::CheckUpdates)),
         ]
         .align_y(Alignment::Center),
     ]
@@ -2403,10 +2633,15 @@ fn view_updates(app: &App) -> Element<'_, Message> {
                     t.claude_accent,
                 ))
                 .push(
-                    container(text(info.notes.as_str()).size(12).color(t.text_secondary))
-                        .width(Length::Fill)
-                        .padding(12)
-                        .style(theme::code_box(mode)),
+                    container(
+                        scrollable(text(info.notes.as_str()).size(12).color(t.text_secondary))
+                            .height(Length::Shrink)
+                            .style(theme::subtle_scrollable(mode)),
+                    )
+                    .width(Length::Fill)
+                    .max_height(200.0)
+                    .padding(12)
+                    .style(theme::code_box(mode)),
                 )
                 .push(
                     row![

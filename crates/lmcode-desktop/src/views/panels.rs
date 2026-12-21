@@ -35,7 +35,7 @@ pub fn view_terminal(app: &App) -> Element<'_, Message> {
         } else {
             button(text("启动终端").size(12))
                 .padding([4, 10])
-                .style(theme::primary_button(mode))
+                .style(theme::terracotta_button(mode))
                 .on_press(Message::TerminalStart)
         },
         button(text("清屏").size(12))
@@ -79,7 +79,7 @@ pub fn view_terminal(app: &App) -> Element<'_, Message> {
             .width(Length::Fill),
         button(text("执行").size(12.5))
             .padding([6, 12])
-            .style(theme::primary_button(mode))
+            .style(theme::terracotta_button(mode))
             .on_press(Message::TerminalSendInput),
     ]
     .spacing(6);
@@ -164,7 +164,7 @@ fn view_mcp_tab(app: &App) -> Element<'_, Message> {
                 .style(theme::input_style(mode)),
             button(text("安装并连接").size(12))
                 .padding([5, 12])
-                .style(theme::primary_button(mode))
+                .style(theme::terracotta_button(mode))
                 .on_press(Message::McpInstall),
         ]
         .spacing(6),
@@ -263,7 +263,7 @@ fn view_skills_tab(app: &App) -> Element<'_, Message> {
                             space::horizontal(),
                             button(text("立即触发").size(11.5))
                                 .padding([3, 10])
-                                .style(theme::primary_button(mode))
+                                .style(theme::terracotta_button(mode))
                                 .on_press(Message::ActivateSkill(sk.name.clone())),
                         ]
                         .align_y(Alignment::Center),
@@ -298,20 +298,39 @@ pub fn view_memory(app: &App) -> Element<'_, Message> {
     let mode = app.theme_mode;
     let t = theme::tokens(mode);
 
-    let search_bar = row![
+    let mut search_input_row = row![
+        icons::icon(icons::SEARCH, 13.0, t.text_muted),
         text_input("按关键词检索跨会话记忆...", &app.memo_search)
             .on_input(Message::MemoSearchChanged)
             .on_submit(Message::SearchMemos)
-            .padding([6, 10])
+            .padding([5, 4])
             .size(12.5)
-            .style(theme::input_style(mode))
+            .style(theme::borderless_input_style(mode))
             .width(Length::Fill),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    if !app.memo_search.is_empty() {
+        search_input_row = search_input_row.push(
+            button(icons::icon(icons::CLOSE_X, 12.0, t.text_muted))
+                .padding([2, 4])
+                .style(theme::ghost_button(mode, false))
+                .on_press(Message::MemoSearchChanged(String::new())),
+        );
+    }
+
+    let search_bar = row![
+        container(search_input_row)
+            .width(Length::Fill)
+            .padding([2, 10])
+            .style(theme::search_pill_box(mode)),
         button(text("搜索").size(12))
             .padding([6, 12])
-            .style(theme::primary_button(mode))
+            .style(theme::terracotta_button(mode))
             .on_press(Message::SearchMemos),
     ]
-    .spacing(6);
+    .spacing(6)
+    .align_y(Alignment::Center);
 
     let mut list = column![].spacing(8).width(Length::Fill);
     if app.memos.is_empty() {
@@ -614,14 +633,18 @@ pub fn view_tasks(app: &App) -> Element<'_, Message> {
                                 .color(t.text_primary),
                             space::horizontal(),
                             if running {
-                                button(text("终止").size(11.5))
-                                    .padding([2, 8])
-                                    .style(theme::danger_button(mode))
-                                    .on_press(Message::StopBackgroundTask(task.id.clone()))
+                                Element::from(
+                                    button(text("终止").size(11.5))
+                                        .padding([2, 8])
+                                        .style(theme::danger_button(mode))
+                                        .on_press(Message::StopBackgroundTask(task.id.clone())),
+                                )
                             } else {
-                                button(text(format!("exit {:?}", task.exit_code)).size(11))
-                                    .padding([2, 6])
-                                    .style(theme::ghost_button(mode, false))
+                                let exit_label = match task.exit_code {
+                                    Some(code) => format!("exit {code}"),
+                                    None => "已结束".to_string(),
+                                };
+                                status_pill(exit_label, t.bg_code, t.text_muted, t.border)
                             },
                         ]
                         .spacing(6)
@@ -732,12 +755,14 @@ pub fn view_inbox(app: &App) -> Element<'_, Message> {
                 .on_press(Message::MarkAllInboxRead),
         );
     }
-    header = header.push(
-        button(text("清空全部").size(12))
-            .padding([4, 10])
-            .style(theme::ghost_button(mode, false))
-            .on_press(Message::ClearInbox),
-    );
+    if !app.inbox.is_empty() {
+        header = header.push(
+            button(text("清空全部").size(12))
+                .padding([4, 10])
+                .style(theme::ghost_button(mode, false))
+                .on_press(Message::ClearInbox),
+        );
+    }
 
     let mut list = column![].spacing(8).width(Length::Fill);
     if app.inbox.is_empty() {
@@ -938,11 +963,9 @@ pub fn view_artifacts(app: &App) -> Element<'_, Message> {
         let title_label = selected_chat
             .map(|a| a.title.as_str())
             .unwrap_or("Markdown 预览");
-        let mut toolbar = row![
-            text(truncate_chars(title_label, 22))
-                .size(12.5)
-                .color(t.text_primary),
-            space::horizontal(),
+        let show_toolbar_copy =
+            app.artifact_show_source || selected_chat.is_none_or(|a| a.is_markdown());
+        let mut actions_row = row![
             button(
                 row![
                     icons::icon(
@@ -968,29 +991,34 @@ pub fn view_artifacts(app: &App) -> Element<'_, Message> {
             .padding([4, 8])
             .style(theme::ghost_button(mode, app.artifact_show_source))
             .on_press(Message::ToggleArtifactSourceView),
-            button(
-                row![
-                    icons::icon(
-                        if copied { icons::CHECK } else { icons::COPY },
-                        12.0,
-                        if copied { t.success } else { t.text_secondary },
-                    ),
-                    text(if copied { "已复制" } else { "复制" })
-                        .size(11.5)
-                        .color(if copied { t.success } else { t.text_secondary }),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
-            )
-            .padding([4, 8])
-            .style(theme::ghost_button(mode, false))
-            .on_press(Message::CopyArtifactSource),
         ]
         .spacing(5)
         .align_y(Alignment::Center);
 
+        if show_toolbar_copy {
+            actions_row = actions_row.push(
+                button(
+                    row![
+                        icons::icon(
+                            if copied { icons::CHECK } else { icons::COPY },
+                            12.0,
+                            if copied { t.success } else { t.text_secondary },
+                        ),
+                        text(if copied { "已复制" } else { "复制" })
+                            .size(11.5)
+                            .color(if copied { t.success } else { t.text_secondary }),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([4, 8])
+                .style(theme::ghost_button(mode, false))
+                .on_press(Message::CopyArtifactSource),
+            );
+        }
+
         if selected_chat.is_some_and(|a| a.is_web_previewable()) {
-            toolbar = toolbar.push(
+            actions_row = actions_row.push(
                 button(
                     row![
                         icons::icon(icons::EXTERNAL_LINK, 12.0, t.claude_accent),
@@ -1004,7 +1032,7 @@ pub fn view_artifacts(app: &App) -> Element<'_, Message> {
                 .on_press(Message::OpenArtifactInBrowser),
             );
         } else if let Some(art_path) = selected_plan_path {
-            toolbar = toolbar.push(
+            actions_row = actions_row.push(
                 button(text("外部打开").size(11.5))
                     .padding([4, 9])
                     .style(theme::ghost_button(mode, false))
@@ -1012,12 +1040,21 @@ pub fn view_artifacts(app: &App) -> Element<'_, Message> {
             );
         }
 
-        toolbar = toolbar.push(
+        actions_row = actions_row.push(space::horizontal()).push(
             button(text("另存为").size(11.5))
                 .padding([4, 9])
                 .style(theme::secondary_button(mode))
                 .on_press(Message::SaveArtifactAs),
         );
+
+        let toolbar = column![
+            text(truncate_chars(title_label, 38))
+                .size(12.5)
+                .color(t.text_primary),
+            actions_row,
+        ]
+        .spacing(6)
+        .width(Length::Fill);
 
         let body_view: Element<'_, Message> = if app.artifact_show_source {
             scrollable(
@@ -1108,8 +1145,10 @@ pub fn view_shortcuts(app: &App) -> Element<'_, Message> {
                         t.text_primary,
                         t.border_strong,
                     ),
-                    text(*desc).size(12.5).color(t.text_secondary),
-                    space::horizontal(),
+                    text(*desc)
+                        .size(12.5)
+                        .color(t.text_secondary)
+                        .width(Length::Fill),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
