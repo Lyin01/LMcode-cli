@@ -3,6 +3,7 @@
 mod runtime;
 mod services;
 mod state;
+mod streams;
 mod theme;
 mod update;
 mod views;

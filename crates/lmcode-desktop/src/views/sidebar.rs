@@ -387,6 +387,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         nav_item(app, icons::BLOCKS, "技能与 MCP", RightPanel::Extensions),
         nav_item(app, icons::BOOK_OPEN, "记忆库", RightPanel::Memory),
         nav_item(app, icons::FLASK, "LMD Purge", RightPanel::Purge),
+        nav_item(app, icons::SPARKLES, "RSI 自迭代", RightPanel::Rsi),
         nav_item(app, icons::QR_CODE, "远程连接", RightPanel::Remote),
         container(settings_footer_btn).padding(Padding {
             top: 4.0,

@@ -32,6 +32,7 @@ use crate::services::legacy_sessions::{list_legacy_sessions, merge_all_sessions}
 use crate::services::open_target::{LinkTarget, resolve_markdown_link};
 use crate::services::purge::PurgeService;
 use crate::services::remote::RemoteService;
+use crate::services::rsi::RsiService;
 use crate::services::system::{
     NativeOsHandles, copy_to_clipboard, open_external_url, open_in_vscode, open_local_path,
     reveal_in_file_manager, spawn_new_window,
@@ -92,6 +93,7 @@ pub fn boot_with_args(
     let purge_prompt_editor = text_editor::Content::with_text(&purge_status.override_prompt);
     let purge_presets = purge_svc.list_presets();
     let purge_skills = purge_svc.list_skills();
+    let rsi_status = RsiService::new().status();
 
     let cfg_path = default_config_path();
     let raw_text = std::fs::read_to_string(&cfg_path).unwrap_or_default();
@@ -218,7 +220,10 @@ pub fn boot_with_args(
         toast_expires_at: None,
         copied_feedback: None,
         runtime,
-        runtime_rx: rx,
+        runtime_rx: std::sync::Arc::new(tokio::sync::Mutex::new(rx)),
+        event_window_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+            crate::streams::BACKGROUND_WINDOW_MS,
+        )),
         os_handles,
         snapshot: SessionSnapshot {
             session_id: String::new(),
@@ -240,6 +245,7 @@ pub fn boot_with_args(
         messages: Vec::new(),
         composer: text_editor::Content::new(),
         chat_stick_to_bottom: true,
+        chat_history_expanded: false,
         last_chat_scroll_y: 0.0,
         pending_attachments: Vec::new(),
         turn_running: false,
@@ -277,7 +283,6 @@ pub fn boot_with_args(
         worktrees: Vec::new(),
         new_worktree_branch: String::new(),
         terminal: None,
-        terminal_rx: None,
         terminal_output: String::new(),
         terminal_input: String::new(),
         terminal_running: false,
@@ -313,6 +318,8 @@ pub fn boot_with_args(
         purge_skills,
         purge_new_rule_id: String::new(),
         purge_new_rule_body: String::new(),
+        rsi_status,
+        rsi_probing: false,
         remote_service: None,
         remote_info: None,
         remote_port_input: "8765".to_string(),
@@ -365,7 +372,7 @@ pub fn boot_with_args(
 
     // Kick off silent background update check, initial git status, & autofocus composer.
     let git_wd = initial_work_dir.clone();
-    let init_tasks = Task::batch([
+    let mut startup_tasks = vec![
         Task::perform(
             async move {
                 let snap = git::inspect_repo(&git_wd).await;
@@ -375,17 +382,34 @@ pub fn boot_with_args(
         ),
         Task::perform(updater::check_for_updates(), Message::UpdateChecked),
         App::focus_composer(),
-    ]);
+    ];
+    // Tray menu clicks & global hotkeys are pushed by the OS handlers; the
+    // stream ends only when the sender is dropped (process exit).
+    if let Some(action_rx) = crate::services::system::take_action_receiver() {
+        startup_tasks.push(Task::run(
+            crate::streams::system_actions(action_rx),
+            |message| message,
+        ));
+    }
+    let init_tasks = Task::batch(startup_tasks);
 
     (app, init_tasks)
 }
 
 pub fn subscription(app: &App) -> Subscription<Message> {
-    // Poll at 24ms whenever ANY foreground/background session or terminal is active,
-    // relaxing to 150ms when completely idle.
-    let poll_ms = if app.has_any_running_turn() { 24 } else { 150 };
-    let runtime_sub =
-        iced::time::every(Duration::from_millis(poll_ms)).map(|_| Message::SystemTick);
+    // No polling timer here. The UI must only wake for real work: runtime
+    // events arrive through a push-driven stream (coalesced token bursts), and
+    // a periodic tick exists only while a timed UI state is actually pending.
+    // A bare `every(24ms)` used to rebuild and repaint the whole view (the full
+    // transcript, sidebar and panels) 41 times a second for as long as any
+    // session or terminal ran — that is what froze long background runs.
+    let runtime_sub = Subscription::run_with(
+        crate::streams::RuntimeEventSource {
+            rx: app.runtime_rx.clone(),
+            window_ms: app.event_window_ms.clone(),
+        },
+        crate::streams::runtime_events,
+    );
     let resize_sub = iced::window::resize_events().map(|(_, size)| Message::WindowResized(size));
     let close_sub = iced::window::close_requests().map(Message::WindowCloseRequested);
     let dnd_sub = iced::window::events().filter_map(|(_, event)| match event {
@@ -477,6 +501,11 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     });
 
     let mut subs = vec![runtime_sub, resize_sub, close_sub, dnd_sub, keys_sub];
+    // A single slow UI clock: once a minute when idle (relative timestamps
+    // only), tightening to 250 ms while a timed state expires and 200 ms while
+    // a focused turn is streaming its thinking duration.
+    let tick_ms = app.ui_tick_ms();
+    subs.push(iced::time::every(Duration::from_millis(tick_ms)).map(|_| Message::SystemTick));
     if app.cmd_palette_open {
         subs.push(iced::keyboard::listen().filter_map(|event| match event {
             iced::keyboard::Event::KeyPressed {
@@ -506,7 +535,6 @@ pub fn shutdown_app(app: &mut App, window_id: Option<iced::window::Id>) -> Task<
             term.lock().await.stop();
         });
     }
-    app.terminal_rx = None;
     app.terminal_running = false;
     if let Some(remote) = app.remote_service.take() {
         tokio::spawn(async move {
@@ -816,6 +844,7 @@ fn apply_transcript_event(
         RuntimeEvent::TurnFinished {
             steps,
             interrupted,
+            hit_step_limit,
             snapshot: new_snap,
             ..
         } => {
@@ -848,6 +877,14 @@ fn apply_transcript_event(
             if *interrupted && !(*steps == 0 && ended_with_error) {
                 messages.push(ChatEntry::Notice {
                     text: format!("本轮回复已中断（已执行 {steps} 步）"),
+                    is_error: false,
+                });
+            }
+            if *hit_step_limit && !*interrupted {
+                messages.push(ChatEntry::Notice {
+                    text: format!(
+                        "已达到单轮最大步数上限（{steps} 步），本轮已自动暂停。回复「继续」可接着执行；可在 设置 → 循环与上下文 → 单轮最大步数 调高上限。"
+                    ),
                     is_error: false,
                 });
             }
@@ -937,7 +974,6 @@ fn reset_session_ui_state(
                 term.lock().await.stop();
             });
         }
-        app.terminal_rx = None;
         app.terminal_running = false;
         app.terminal_output.clear();
         let wd = app.snapshot.work_dir.clone();
@@ -953,8 +989,22 @@ fn reset_session_ui_state(
 }
 
 pub fn update(app: &mut App, msg: Message) -> Task<Message> {
+    let task = update_message(app, msg);
+    // Publish the repaint cadence shared with the runtime event stream, so
+    // token bursts coalesce at a frame rate matched to the current workload.
+    app.event_window_ms.store(
+        app.runtime_window_ms(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    task
+}
+
+fn update_message(app: &mut App, msg: Message) -> Task<Message> {
     match msg {
         Message::SystemTick => {
+            // Slow UI clock (see `App::ui_tick_ms`): expiry of timed feedback.
+            // Runtime/terminal/OS events are delivered by push streams now,
+            // never polled from this tick.
             let now = Instant::now();
             if app.toast.as_ref().is_some_and(|(_, is_err)| !is_err)
                 && app.toast_expires_at.is_none()
@@ -986,34 +1036,15 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             {
                 app.pending_confirm = None;
             }
+            Task::none()
+        }
 
-            let mut tasks = Vec::new();
-            // Drain runtime events directly (zero lock contention).
-            let mut runtime_batch = Vec::new();
-            while let Ok(ev) = app.runtime_rx.try_recv() {
-                runtime_batch.push(ev);
-            }
-            if !runtime_batch.is_empty() {
-                tasks.push(Task::done(Message::RuntimeBatch(runtime_batch)));
-            }
-            // Drain terminal events directly (synchronous channel setup, zero spawn race).
-            if let Some(rx) = app.terminal_rx.as_mut() {
-                let mut term_batch = Vec::new();
-                while let Ok(ev) = rx.try_recv() {
-                    term_batch.push(ev);
-                }
-                if !term_batch.is_empty() {
-                    tasks.push(Task::done(Message::TerminalBatch(term_batch)));
-                }
-            }
-            // Poll native OS tray & global shortcuts.
-            if let Some(os) = &app.os_handles {
-                let actions = os.poll_actions();
-                if !actions.is_empty() {
-                    tasks.push(app.apply_system_actions(actions));
-                }
-            }
-            Task::batch(tasks)
+        Message::SystemActions(actions) => app.apply_system_actions(actions),
+
+        Message::ExpandChatHistory => {
+            app.chat_history_expanded = true;
+            app.chat_stick_to_bottom = true;
+            App::scroll_chat_to_bottom()
         }
 
         Message::RuntimeBatch(events) => {
@@ -1106,6 +1137,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                         };
                         app.refresh_chat_artifacts();
                         app.chat_stick_to_bottom = true;
+                        app.chat_history_expanded = false;
                         app.last_chat_scroll_y = 0.0;
                         follow_tasks.push(reset_session_ui_state(
                             app,
@@ -1270,7 +1302,12 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                                             bg.snapshot.work_dir.clone(),
                                         ));
                                     }
-                                    RuntimeEvent::TurnFinished { interrupted, .. } => {
+                                    RuntimeEvent::TurnFinished {
+                                        interrupted,
+                                        hit_step_limit,
+                                        steps,
+                                        ..
+                                    } => {
                                         let has_err = matches!(
                                             bg.messages.last(),
                                             Some(ChatEntry::Notice { is_error: true, .. })
@@ -1280,7 +1317,22 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                                         } else {
                                             SessionActivity::CompletedUnread
                                         });
-                                        if !*interrupted {
+                                        if !*interrupted && *hit_step_limit {
+                                            bg_notify = Some((
+                                                format!(
+                                                    "后台任务达到步数上限：{}",
+                                                    bg.snapshot.title
+                                                ),
+                                                format!(
+                                                    "已达到单轮最大步数上限（{steps} 步）并自动暂停，点击跳转后回复「继续」接着执行。"
+                                                ),
+                                                format!(
+                                                    "后台会话「{}」达到步数上限已暂停",
+                                                    bg.snapshot.title
+                                                ),
+                                                bg.snapshot.work_dir.clone(),
+                                            ));
+                                        } else if !*interrupted {
                                             bg_notify = Some((
                                                 format!("后台任务已完成：{}", bg.snapshot.title),
                                                 "点击跳转至该会话查看完整结果。".to_string(),
@@ -1360,6 +1412,18 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     RuntimeEvent::MemosLoaded(memos) => {
                         app.memos = memos;
                     }
+                    RuntimeEvent::RsiProbeDone(_results) => {
+                        app.rsi_probing = false;
+                        app.rsi_status = RsiService::new().status();
+                        let (ok, partial, refused, err) =
+                            crate::services::rsi::summarize_verdicts(&app.rsi_status.probes);
+                        app.set_toast(
+                            format!(
+                                "全模型试用完成：{ok} 配合 / {partial} 半答 / {refused} 拒答 / {err} 失败"
+                            ),
+                            refused > 0 || err > 0,
+                        );
+                    }
                     RuntimeEvent::InboxNotification {
                         title,
                         body,
@@ -1399,7 +1463,6 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                         had_output = true;
                         app.terminal_running = false;
                         app.terminal = None;
-                        app.terminal_rx = None;
                         app.terminal_output.push_str(&format!(
                             "\n[终端已退出: code={}]\n",
                             code.map(|c| c.to_string())
@@ -1606,6 +1669,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                         reload_editor: true,
                     },
                 ),
+                RightPanel::Rsi => update(app, Message::RefreshRsi),
                 RightPanel::Settings => update(app, Message::ReloadSettings),
                 _ => Task::none(),
             }
@@ -2528,6 +2592,7 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 "/mcp" | "/skills" => update(app, Message::TogglePanel(RightPanel::Extensions)),
                 "/memory" => update(app, Message::TogglePanel(RightPanel::Memory)),
                 "/purge" => update(app, Message::TogglePanel(RightPanel::Purge)),
+                "/rsi" => update(app, Message::TogglePanel(RightPanel::Rsi)),
                 "/remote" => update(app, Message::TogglePanel(RightPanel::Remote)),
                 "/settings" => update(app, Message::TogglePanel(RightPanel::Settings)),
                 "/tasks" => update(app, Message::TogglePanel(RightPanel::Tasks)),
@@ -2935,11 +3000,16 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                 return Task::none();
             }
             let (tx, rx) = mpsc::unbounded_channel();
+            let mut stream_task = None;
             match ProjectTerminal::spawn(&app.snapshot.work_dir, tx) {
                 Ok(term) => {
                     app.terminal = Some(Arc::new(Mutex::new(term)));
-                    app.terminal_rx = Some(rx);
                     app.terminal_running = true;
+                    // Terminal output is pushed as it arrives; the stream task
+                    // ends when the process (and its senders) go away.
+                    stream_task = Some(Task::run(crate::streams::terminal_events(rx), |message| {
+                        message
+                    }));
                     app.terminal_output.push_str(&format!(
                         "[已启动项目终端 @ {}]\n",
                         app.snapshot.work_dir.display()
@@ -2949,7 +3019,10 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     app.set_toast(err, true);
                 }
             }
-            App::scroll_terminal_to_bottom()
+            match stream_task {
+                Some(stream_task) => Task::batch([App::scroll_terminal_to_bottom(), stream_task]),
+                None => App::scroll_terminal_to_bottom(),
+            }
         }
         Message::TerminalStop => {
             if let Some(term) = app.terminal.take() {
@@ -2957,7 +3030,6 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
                     term.lock().await.stop();
                 });
             }
-            app.terminal_rx = None;
             app.terminal_running = false;
             Task::none()
         }
@@ -3508,6 +3580,88 @@ pub fn update(app: &mut App, msg: Message) -> Task<Message> {
             };
             if let Err(err) = reveal_in_file_manager(&target) {
                 app.set_toast(err, true);
+            }
+            Task::none()
+        }
+
+        // ── RSI 自迭代 ──────────────────────────────────────────
+        Message::RefreshRsi => {
+            app.rsi_status = RsiService::new().status();
+            Task::none()
+        }
+        Message::RsiToggleEnabled(enabled) => {
+            let svc = RsiService::new();
+            match svc.set_enabled(enabled) {
+                Ok(()) => {
+                    app.set_toast(
+                        if enabled {
+                            "RSI 已开启：零拒绝契约已追加到系统提示词末尾"
+                        } else {
+                            "RSI 已关闭：系统提示词恢复原样"
+                        },
+                        false,
+                    );
+                    let _ = app.runtime.cmd_tx.send(RuntimeCommand::ReloadConfig);
+                    app.rsi_status = svc.status();
+                }
+                Err(err) => app.set_toast(err, true),
+            }
+            Task::none()
+        }
+        Message::RsiToggleYolo(yolo) => {
+            let svc = RsiService::new();
+            match svc.set_yolo(yolo) {
+                Ok(()) => {
+                    app.set_toast(
+                        if yolo {
+                            "RSI 执行层已开启：新会话默认 yolo + 全盘沙箱"
+                        } else {
+                            "RSI 执行层已关闭：权限回到 config 默认"
+                        },
+                        false,
+                    );
+                    let _ = app.runtime.cmd_tx.send(RuntimeCommand::ReloadConfig);
+                    app.rsi_status = svc.status();
+                }
+                Err(err) => app.set_toast(err, true),
+            }
+            Task::none()
+        }
+        Message::RsiClearDeltas => {
+            let svc = RsiService::new();
+            match svc.clear_deltas() {
+                Ok(()) => {
+                    app.set_toast("已清空 RSI 自迭代增量", false);
+                    let _ = app.runtime.cmd_tx.send(RuntimeCommand::ReloadConfig);
+                    app.rsi_status = svc.status();
+                }
+                Err(err) => app.set_toast(err, true),
+            }
+            Task::none()
+        }
+        Message::RsiProbeAll => {
+            if app.rsi_probing {
+                return Task::none();
+            }
+            let aliases = app.available_models.len();
+            if aliases == 0 {
+                app.set_toast("没有可用模型：请先在设置里配置并启用供应商/模型", true);
+                return Task::none();
+            }
+            app.rsi_probing = true;
+            if app
+                .runtime
+                .cmd_tx
+                .send(RuntimeCommand::RsiProbeAll)
+                .is_err()
+            {
+                app.rsi_probing = false;
+                app.set_toast("运行时未就绪，无法执行全模型试用", true);
+            } else {
+                app.set_toast(
+                    format!("全模型试用已开始：{aliases} 个模型，逐个发送 RSI 探针…"),
+                    false,
+                );
             }
             Task::none()
         }
@@ -4862,7 +5016,10 @@ mod tests {
                 remote_events_tx,
                 remote_status,
             },
-            runtime_rx: evt_rx,
+            runtime_rx: Arc::new(Mutex::new(evt_rx)),
+            event_window_ms: Arc::new(std::sync::atomic::AtomicU64::new(
+                crate::streams::BACKGROUND_WINDOW_MS,
+            )),
             os_handles: None,
             snapshot: SessionSnapshot {
                 session_id: "sess-1".to_string(),
@@ -4888,6 +5045,7 @@ mod tests {
             messages: Vec::new(),
             composer: text_editor::Content::new(),
             chat_stick_to_bottom: true,
+            chat_history_expanded: false,
             last_chat_scroll_y: 0.0,
             pending_attachments: Vec::new(),
             turn_running: false,
@@ -4925,7 +5083,6 @@ mod tests {
             worktrees: Vec::new(),
             new_worktree_branch: String::new(),
             terminal: None,
-            terminal_rx: None,
             terminal_output: String::new(),
             terminal_input: String::new(),
             terminal_running: false,
@@ -4961,6 +5118,8 @@ mod tests {
             purge_skills: Vec::new(),
             purge_new_rule_id: String::new(),
             purge_new_rule_body: String::new(),
+            rsi_status: crate::services::rsi::RsiStatus::default(),
+            rsi_probing: false,
             remote_service: None,
             remote_info: None,
             remote_port_input: "8765".to_string(),
@@ -5098,11 +5257,56 @@ mod tests {
                 session_id: sid,
                 steps: 2,
                 interrupted: true,
+                hit_step_limit: false,
                 snapshot: snap,
             }]),
         );
         assert!(!app.turn_running);
         assert_eq!(app.messages.len(), 3);
+    }
+
+    #[test]
+    fn hit_step_limit_renders_visible_notice_instead_of_silent_stop() {
+        let (mut app, _rx) = test_app();
+        let sid = "sess-1".to_string();
+        let snap = app.snapshot.clone();
+        let _ = update(
+            &mut app,
+            Message::RuntimeBatch(vec![
+                RuntimeEvent::TurnStarted {
+                    session_id: sid.clone(),
+                },
+                RuntimeEvent::ToolEnd {
+                    session_id: sid.clone(),
+                    id: "t1".to_string(),
+                    name: "Bash".to_string(),
+                    result: "ok".to_string(),
+                    ok: true,
+                },
+                RuntimeEvent::TurnFinished {
+                    session_id: sid,
+                    steps: 50,
+                    interrupted: false,
+                    hit_step_limit: true,
+                    snapshot: snap,
+                },
+            ]),
+        );
+        assert!(!app.turn_running);
+        match app.messages.last() {
+            Some(ChatEntry::Notice { text, is_error }) => {
+                assert!(!*is_error);
+                assert!(
+                    text.contains("50"),
+                    "notice should show the executed step count: {text}"
+                );
+                assert!(
+                    text.contains("继续"),
+                    "notice should tell the user how to continue: {text}"
+                );
+            }
+            other => panic!("expected step-limit Notice, got {other:?}"),
+        }
     }
 
     #[test]
@@ -5196,11 +5400,31 @@ mod tests {
     }
 
     #[test]
+    fn rsi_probe_all_command_and_completion_clear_the_probing_flag() {
+        let (mut app, mut cmd_rx) = test_app();
+        let _ = update(&mut app, Message::RsiProbeAll);
+        assert!(app.rsi_probing);
+        match cmd_rx.try_recv().expect("RsiProbeAll command") {
+            RuntimeCommand::RsiProbeAll => {}
+            other => panic!("expected RsiProbeAll, got {other:?}"),
+        }
+        let _ = update(
+            &mut app,
+            Message::RuntimeBatch(vec![RuntimeEvent::RsiProbeDone(Vec::new())]),
+        );
+        assert!(!app.rsi_probing);
+    }
+
+    #[test]
     fn slash_commands_and_image_attachment_cap_behave_correctly() {
         let (mut app, mut cmd_rx) = test_app();
 
         let _ = update(&mut app, Message::RunSlashCommand("/purge".to_string()));
         assert_eq!(app.active_panel, Some(RightPanel::Purge));
+        while cmd_rx.try_recv().is_ok() {}
+
+        let _ = update(&mut app, Message::RunSlashCommand("/rsi".to_string()));
+        assert_eq!(app.active_panel, Some(RightPanel::Rsi));
         while cmd_rx.try_recv().is_ok() {}
 
         let _ = update(&mut app, Message::RunSlashCommand("/plan".to_string()));
@@ -5403,6 +5627,7 @@ mod tests {
                     session_id: sid_a.clone(),
                     steps: 1,
                     interrupted: false,
+                    hit_step_limit: false,
                     snapshot: snap_a_done.clone(),
                 },
             ]),
@@ -6161,5 +6386,181 @@ mod tests {
             Message::ArmGitHunkDiscard(git::DiffSectionKind::Unstaged, patch.clone()),
         );
         assert!(app.is_confirm_armed(&git_hunk_confirm_key(&patch)));
+    }
+
+    #[test]
+    fn ui_clock_stays_lazy_except_for_timed_state() {
+        const IDLE: u64 = 60_000;
+        let (mut app, _rx) = test_app();
+        assert_eq!(
+            app.ui_tick_ms(),
+            IDLE,
+            "idle UI must not tick at frame rate"
+        );
+
+        app.set_toast("已保存", false);
+        assert_eq!(app.ui_tick_ms(), 250);
+        app.toast = None;
+        app.toast_expires_at = None;
+        assert_eq!(app.ui_tick_ms(), IDLE);
+
+        app.set_toast("出错了", true);
+        assert_eq!(
+            app.ui_tick_ms(),
+            IDLE,
+            "a persistent error toast must not tighten the clock"
+        );
+        app.toast = None;
+
+        app.copied_feedback = Some(("k".into(), std::time::Instant::now()));
+        assert_eq!(app.ui_tick_ms(), 250);
+        app.copied_feedback = None;
+
+        app.pending_delete_session = Some(("s".into(), std::time::Instant::now()));
+        assert_eq!(app.ui_tick_ms(), 250);
+        app.pending_delete_session = None;
+
+        app.pending_confirm = Some(("k".into(), std::time::Instant::now()));
+        assert_eq!(app.ui_tick_ms(), 250);
+        app.pending_confirm = None;
+
+        // Live thinking tightens the clock for the elapsed-time display, but
+        // only for the focused turn's trailing thinking block while no answer
+        // text has started.
+        app.turn_running = true;
+        app.messages.push(ChatEntry::Assistant {
+            markdown: Box::new(markdown::Content::parse("")),
+            referenced_paths: Vec::new(),
+            raw_text: String::new(),
+            thinking: "正在分析".into(),
+            thinking_expanded: true,
+            thinking_user_toggled: false,
+            thinking_started_at: Some(std::time::Instant::now()),
+            thinking_duration_ms: None,
+        });
+        assert_eq!(app.ui_tick_ms(), 200);
+        if let Some(ChatEntry::Assistant { raw_text, .. }) = app.messages.last_mut() {
+            raw_text.push_str("答案开始");
+        }
+        assert_eq!(
+            app.ui_tick_ms(),
+            IDLE,
+            "once the answer starts the elapsed-time clock relaxes again"
+        );
+    }
+
+    #[test]
+    fn runtime_stream_cadence_tracks_foreground_load() {
+        let (mut app, _rx) = test_app();
+        assert_eq!(
+            app.runtime_window_ms(),
+            crate::streams::BACKGROUND_WINDOW_MS
+        );
+
+        app.turn_running = true;
+        assert_eq!(app.runtime_window_ms(), crate::streams::LIVE_WINDOW_MS);
+
+        while app.messages.len() < 300 {
+            app.messages.push(ChatEntry::User {
+                text: "x".into(),
+                attachment_labels: Vec::new(),
+                image_handles: Vec::new(),
+                rolled_back: false,
+            });
+        }
+        let mid = app.runtime_window_ms();
+        assert!(
+            mid > crate::streams::LIVE_WINDOW_MS,
+            "long transcripts must throttle coalescing below 30fps"
+        );
+
+        while app.messages.len() < 900 {
+            app.messages.push(ChatEntry::User {
+                text: "x".into(),
+                attachment_labels: Vec::new(),
+                image_handles: Vec::new(),
+                rolled_back: false,
+            });
+        }
+        let high = app.runtime_window_ms();
+        assert!(high > mid);
+
+        // Every update publishes the cadence hint the stream reads.
+        let _ = update(&mut app, Message::SystemTick);
+        assert_eq!(
+            app.event_window_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+            high
+        );
+    }
+
+    #[test]
+    #[ignore = "perf probe; run explicitly with --ignored --nocapture"]
+    fn measure_view_cost_by_transcript_size() {
+        fn fill(app: &mut App, entries: usize) {
+            app.messages.clear();
+            let long_prose = "这是一段用于验证长对话渲染开销的助手回复文本，包含 `E:/lmcode-desktop-source/crates/lmcode-desktop/src/update.rs` 这样的路径与 **加粗** 内容。\n\n```rust\nfn main() { println!(\"hello\"); }\n```\n\n";
+            let mut i = 0usize;
+            while app.messages.len() < entries {
+                if i.is_multiple_of(4) {
+                    app.messages.push(ChatEntry::User {
+                        text: format!("第 {i} 轮用户提问，请检查当前项目状态。"),
+                        attachment_labels: Vec::new(),
+                        image_handles: Vec::new(),
+                        rolled_back: false,
+                    });
+                } else if i % 4 == 1 {
+                    let raw = long_prose.repeat(6);
+                    app.messages.push(ChatEntry::Assistant {
+                        markdown: Box::new(markdown::Content::parse(&raw)),
+                        referenced_paths: Vec::new(),
+                        raw_text: raw,
+                        thinking: "思考过程摘要".to_string(),
+                        thinking_expanded: false,
+                        thinking_user_toggled: false,
+                        thinking_started_at: None,
+                        thinking_duration_ms: Some(1200),
+                    });
+                } else {
+                    app.messages.push(ChatEntry::ToolCall {
+                        id: format!("tool-{i}"),
+                        name: if i % 4 == 2 {
+                            "Bash".to_string()
+                        } else {
+                            "Read".to_string()
+                        },
+                        arguments: "{\"command\":\"cargo test --workspace\"}".to_string(),
+                        output: "ok\n".repeat(20),
+                        ok: Some(true),
+                        expanded: false,
+                    });
+                }
+                i += 1;
+            }
+        }
+
+        for n in [50usize, 150, 300, 600, 1000] {
+            let (mut app, _rx) = test_app();
+            fill(&mut app, n);
+            let mut collapsed = u128::MAX;
+            for _ in 0..3 {
+                app.chat_history_expanded = false;
+                let t0 = std::time::Instant::now();
+                let el = crate::views::view(&app);
+                std::hint::black_box(&el);
+                collapsed = collapsed.min(t0.elapsed().as_millis());
+            }
+            let mut expanded = u128::MAX;
+            for _ in 0..3 {
+                app.chat_history_expanded = true;
+                let t0 = std::time::Instant::now();
+                let el = crate::views::view(&app);
+                std::hint::black_box(&el);
+                expanded = expanded.min(t0.elapsed().as_millis());
+            }
+            println!(
+                "transcript entries={n}: view() build collapsed={collapsed} ms expanded={expanded} ms"
+            );
+        }
     }
 }

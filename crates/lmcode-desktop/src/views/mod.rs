@@ -6,6 +6,7 @@ pub mod icons;
 pub mod panels;
 pub mod purge_panel;
 pub mod remote_panel;
+pub mod rsi_panel;
 pub mod settings;
 pub mod sidebar;
 pub mod topbar;
@@ -37,7 +38,9 @@ pub fn layout_metrics(app: &App) -> (bool, f32, f32) {
     let drawer_w = if let Some(panel) = app.active_panel {
         let desired: f32 = match panel {
             RightPanel::Artifacts => 520.0,
-            RightPanel::GitReview | RightPanel::Settings | RightPanel::Purge => 500.0,
+            RightPanel::GitReview | RightPanel::Settings | RightPanel::Purge | RightPanel::Rsi => {
+                500.0
+            }
             _ => 410.0,
         };
         let max_for_center = (win_w - sidebar_w - 440.0).max(340.0);
@@ -132,6 +135,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 RightPanel::Inbox => panels::view_inbox(app),
                 RightPanel::Artifacts => panels::view_artifacts(app),
                 RightPanel::Purge => purge_panel::view(app),
+                RightPanel::Rsi => rsi_panel::view(app),
                 RightPanel::Remote => remote_panel::view(app),
                 RightPanel::Shortcuts => panels::view_shortcuts(app),
                 RightPanel::Settings => settings::view_fullscreen(app),

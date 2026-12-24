@@ -3,9 +3,11 @@
 //! and VS Code launch.
 
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
+use tokio::sync::mpsc;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
@@ -17,6 +19,20 @@ pub enum SystemAction {
     NewWindow,
     OpenSettings,
     QuitApp,
+}
+
+/// Receiving half of the tray/hotkey action channel. The OS event handlers
+/// registered in [`NativeOsHandles::init`] push actions here; the iced boot
+/// task takes it once and turns it into a push-driven event stream, so no
+/// polling timer is needed to notice tray clicks or global shortcuts.
+static ACTION_RX: OnceLock<Mutex<Option<mpsc::UnboundedReceiver<SystemAction>>>> = OnceLock::new();
+
+/// Take the tray/hotkey action stream receiver (available after [`NativeOsHandles::init`]).
+pub fn take_action_receiver() -> Option<mpsc::UnboundedReceiver<SystemAction>> {
+    ACTION_RX
+        .get()
+        .and_then(|slot| slot.lock().ok())
+        .and_then(|mut slot| slot.take())
 }
 
 /// Holds the native system tray icon and global hotkey registrations alive for
@@ -91,36 +107,42 @@ impl NativeOsHandles {
             handles._hotkey_manager = Some(manager);
         }
 
-        handles
-    }
+        // Push tray/hotkey events into the action channel instead of being
+        // polled from the UI timer. `set_event_handler` replaces the global
+        // event channels (they can only be installed once per process).
+        let (action_tx, action_rx) = mpsc::unbounded_channel::<SystemAction>();
+        let _ = ACTION_RX.set(Mutex::new(Some(action_rx)));
+        let menu_routes = [
+            (handles.menu_show_id.clone(), SystemAction::ShowWindow),
+            (handles.menu_new_id.clone(), SystemAction::NewSession),
+            (handles.menu_new_window_id.clone(), SystemAction::NewWindow),
+            (handles.menu_settings_id.clone(), SystemAction::OpenSettings),
+            (handles.menu_quit_id.clone(), SystemAction::QuitApp),
+        ];
+        let menu_tx = action_tx.clone();
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            let id = event.id.0.as_str();
+            if let Some((_, action)) = menu_routes
+                .iter()
+                .find(|(menu_id, _)| menu_id.as_deref() == Some(id))
+            {
+                let _ = menu_tx.send(*action);
+            }
+        }));
+        let show_hotkey_id = handles.show_hotkey_id;
+        let minimize_hotkey_id = handles.minimize_hotkey_id;
+        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+            if event.state != global_hotkey::HotKeyState::Pressed {
+                return;
+            }
+            if Some(event.id) == show_hotkey_id {
+                let _ = action_tx.send(SystemAction::ShowWindow);
+            } else if Some(event.id) == minimize_hotkey_id {
+                let _ = action_tx.send(SystemAction::MinimizeWindow);
+            }
+        }));
 
-    /// Non-blocking poll for tray menu clicks and global hotkey presses.
-    pub fn poll_actions(&self) -> Vec<SystemAction> {
-        let mut actions = Vec::new();
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            let id = &event.id.0;
-            if self.menu_show_id.as_deref() == Some(id.as_str()) {
-                actions.push(SystemAction::ShowWindow);
-            } else if self.menu_new_id.as_deref() == Some(id.as_str()) {
-                actions.push(SystemAction::NewSession);
-            } else if self.menu_new_window_id.as_deref() == Some(id.as_str()) {
-                actions.push(SystemAction::NewWindow);
-            } else if self.menu_settings_id.as_deref() == Some(id.as_str()) {
-                actions.push(SystemAction::OpenSettings);
-            } else if self.menu_quit_id.as_deref() == Some(id.as_str()) {
-                actions.push(SystemAction::QuitApp);
-            }
-        }
-        while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
-            if event.state == global_hotkey::HotKeyState::Pressed {
-                if self.show_hotkey_id == Some(event.id) {
-                    actions.push(SystemAction::ShowWindow);
-                } else if self.minimize_hotkey_id == Some(event.id) {
-                    actions.push(SystemAction::MinimizeWindow);
-                }
-            }
-        }
-        actions
+        handles
     }
 }
 

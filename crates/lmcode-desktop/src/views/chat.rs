@@ -25,6 +25,21 @@ use crate::views::{
     truncate_chars, truncate_display_width, truncate_multiline,
 };
 
+/// Number of newest transcript entries rendered by default. Older entries are
+/// kept in memory but not turned into widgets until the user expands history
+/// (or searches), so frame cost stays bounded in long-running sessions.
+pub const CHAT_RENDER_WINDOW: usize = 300;
+
+/// How many leading transcript entries are folded away for the given flags.
+/// Search results and explicitly expanded history render everything.
+pub fn hidden_transcript_count(total: usize, searching: bool, expanded: bool) -> usize {
+    if searching || expanded || total <= CHAT_RENDER_WINDOW {
+        0
+    } else {
+        total - CHAT_RENDER_WINDOW
+    }
+}
+
 const STARTER_PROMPTS: &[(&str, &str)] = &[
     (
         "梳理当前项目架构",
@@ -68,10 +83,36 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .iter()
         .rposition(|e| matches!(e, ChatEntry::Assistant { raw_text, .. } if !raw_text.is_empty()));
 
+    // Long sessions keep thousands of entries in memory. Turning every one of
+    // them into widgets on each rebuild is what makes long-running sessions
+    // freeze, so only the newest window is rendered; earlier history can be
+    // expanded with one click (search still scans and shows every match).
+    let hidden_count = hidden_transcript_count(
+        app.messages.len(),
+        !search_q.is_empty(),
+        app.chat_history_expanded,
+    );
+
     let mut transcript = column![].spacing(20).width(Length::Fill);
+    if hidden_count > 0 {
+        transcript = transcript.push(
+            container(
+                button(
+                    text(format!("展开更早的 {hidden_count} 条消息"))
+                        .size(12.5)
+                        .color(t.text_secondary),
+                )
+                .on_press(Message::ExpandChatHistory)
+                .padding([8, 14])
+                .style(theme::secondary_button(mode)),
+            )
+            .width(Length::Fill)
+            .center_x(Length::Fill),
+        );
+    }
     let mut matched_count = 0usize;
 
-    let mut i = 0usize;
+    let mut i = hidden_count;
     while i < app.messages.len() {
         // Group 2+ consecutive ToolCall entries into a sleek Claude Desktop step-group accordion
         // when not filtering with in-chat search.
@@ -2126,4 +2167,25 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
     }
 
     wrapper.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CHAT_RENDER_WINDOW, hidden_transcript_count};
+
+    #[test]
+    fn long_transcripts_fold_beyond_render_window() {
+        assert_eq!(hidden_transcript_count(CHAT_RENDER_WINDOW, false, false), 0);
+        assert_eq!(
+            hidden_transcript_count(CHAT_RENDER_WINDOW + 1, false, false),
+            1
+        );
+        assert_eq!(
+            hidden_transcript_count(5_000, false, false),
+            5_000 - CHAT_RENDER_WINDOW
+        );
+        // Search must see all entries; explicit expansion shows everything.
+        assert_eq!(hidden_transcript_count(5_000, true, false), 0);
+        assert_eq!(hidden_transcript_count(5_000, false, true), 0);
+    }
 }

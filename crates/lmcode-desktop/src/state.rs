@@ -33,6 +33,7 @@ use crate::services::git::{
 use crate::services::open_target::ReferencedPath;
 use crate::services::purge::{PresetApplyMode, PurgePreset, PurgeSkill, PurgeStatus};
 use crate::services::remote::{RemoteInfo, RemoteService};
+use crate::services::rsi::RsiStatus;
 use crate::services::system::{NativeOsHandles, SystemAction};
 use crate::services::terminal::{ProjectTerminal, TerminalEvent};
 use crate::services::updater::{ReleaseInfo, UpdateStatus};
@@ -70,6 +71,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/mcp", "管理 MCP 服务器与技能"),
     ("/memory", "搜索与管理跨会话记忆库"),
     ("/purge", "打开 LMD Purge 清洗面板"),
+    ("/rsi", "打开 RSI 自迭代面板"),
     ("/remote", "开启局域网远程连接"),
     ("/settings", "打开供应商/模型/安全设置"),
     ("/export", "导出当前会话为 ZIP 归档"),
@@ -93,6 +95,7 @@ pub enum RightPanel {
     Inbox,
     Artifacts,
     Purge,
+    Rsi,
     Remote,
     Settings,
     Shortcuts,
@@ -110,6 +113,7 @@ impl RightPanel {
             Self::Inbox => "收件箱",
             Self::Artifacts => "计划与产物",
             Self::Purge => "LMD Purge 清洗",
+            Self::Rsi => "RSI 自迭代",
             Self::Remote => "局域网远程连接",
             Self::Settings => "设置",
             Self::Shortcuts => "快捷键",
@@ -548,6 +552,8 @@ pub enum Message {
     // ── Runtime & System subscriptions ──────────────────────────
     RuntimeBatch(Vec<RuntimeEvent>),
     TerminalBatch(Vec<TerminalEvent>),
+    SystemActions(Vec<SystemAction>),
+    ExpandChatHistory,
     SystemTick,
     WindowResized(iced::Size),
     WindowCloseRequested(iced::window::Id),
@@ -744,6 +750,13 @@ pub enum Message {
     PurgeDeleteSkill(String),
     PurgeRevealDir,
 
+    // ── RSI 自迭代 ──────────────────────────────────────────────
+    RefreshRsi,
+    RsiToggleEnabled(bool),
+    RsiToggleYolo(bool),
+    RsiClearDeltas,
+    RsiProbeAll,
+
     // ── Remote Connect ──────────────────────────────────────────
     RemotePortChanged(String),
     RemoteStart,
@@ -867,7 +880,11 @@ pub struct App {
 
     // Runtime & OS bridges
     pub runtime: RuntimeHandles,
-    pub runtime_rx: mpsc::UnboundedReceiver<RuntimeEvent>,
+    /// Runtime event receiver, read only by the push-driven subscription in
+    /// `update::subscription` (never polled from a timer).
+    pub runtime_rx: Arc<Mutex<mpsc::UnboundedReceiver<RuntimeEvent>>>,
+    /// Repaint cadence hint (milliseconds) shared with the runtime event stream.
+    pub event_window_ms: Arc<std::sync::atomic::AtomicU64>,
     pub os_handles: Option<NativeOsHandles>,
 
     // Active session state
@@ -877,6 +894,11 @@ pub struct App {
     pub messages: Vec<ChatEntry>,
     pub composer: text_editor::Content,
     pub chat_stick_to_bottom: bool,
+    /// When false (default), only the newest `views::chat::CHAT_RENDER_WINDOW`
+    /// transcript entries are turned into widgets so a long-running session
+    /// never forces an unbounded rebuild on every frame. The chat view offers
+    /// an explicit "expand earlier messages" button that sets this flag.
+    pub chat_history_expanded: bool,
     pub last_chat_scroll_y: f32,
     pub pending_attachments: Vec<PendingAttachment>,
     pub turn_running: bool,
@@ -923,7 +945,6 @@ pub struct App {
 
     // Terminal
     pub terminal: Option<Arc<Mutex<ProjectTerminal>>>,
-    pub terminal_rx: Option<mpsc::UnboundedReceiver<TerminalEvent>>,
     pub terminal_output: String,
     pub terminal_input: String,
     pub terminal_running: bool,
@@ -969,6 +990,10 @@ pub struct App {
     pub purge_skills: Vec<PurgeSkill>,
     pub purge_new_rule_id: String,
     pub purge_new_rule_body: String,
+
+    // RSI 自迭代 (Recursive Self-Improvement harness)
+    pub rsi_status: RsiStatus,
+    pub rsi_probing: bool,
 
     // Remote Connect
     pub remote_service: Option<Arc<Mutex<RemoteService>>>,
@@ -1209,6 +1234,12 @@ impl App {
                 PaletteAction::OpenPanel(RightPanel::Purge),
             ),
             (
+                "打开 RSI 自迭代",
+                "零拒绝契约、自迭代增量与全模型试用",
+                "/rsi",
+                PaletteAction::OpenPanel(RightPanel::Rsi),
+            ),
+            (
                 "打开远程连接",
                 "生成局域网二维码用手机控制",
                 "/remote",
@@ -1348,10 +1379,58 @@ impl App {
         n
     }
 
+    /// Whether any foreground/background session or the terminal is running.
+    /// The UI no longer polls on this (wake-ups are push-driven), but the
+    /// state contract is still asserted by the background-session test.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn has_any_running_turn(&self) -> bool {
         self.turn_running
             || self.bg_sessions.values().any(|bg| bg.turn_running)
             || self.terminal_running
+    }
+
+    /// Repaint cadence for the runtime event stream. A focused streaming turn
+    /// gets a frame-sized window whose size grows with the transcript, so a
+    /// long chat can't keep the UI pinned at 30 full rebuilds per second;
+    /// background-only activity gets a lazy window.
+    pub fn runtime_window_ms(&self) -> u64 {
+        if self.turn_running {
+            match self.messages.len() {
+                0..=250 => crate::streams::LIVE_WINDOW_MS,
+                251..=800 => 66,
+                _ => 120,
+            }
+        } else if self.terminal_running {
+            66
+        } else {
+            crate::streams::BACKGROUND_WINDOW_MS
+        }
+    }
+
+    /// Periodic wake-up interval (ms) for timed UI state. Most of the time
+    /// this is a lazy once-a-minute heartbeat that refreshes relative
+    /// timestamps; it tightens only while something actually needs a clock
+    /// (toast expiry, copied feedback, pending confirmations, live thinking
+    /// duration). The old code woke the whole UI every 24–150 ms forever.
+    pub fn ui_tick_ms(&self) -> u64 {
+        let thinking_live = self.turn_running
+            && matches!(
+                self.messages.last(),
+                Some(ChatEntry::Assistant {
+                    raw_text,
+                    thinking,
+                    ..
+                }) if raw_text.is_empty() && !thinking.trim().is_empty()
+            );
+        if thinking_live {
+            return 200;
+        }
+        let expiring = self.toast.as_ref().is_some_and(|(_, is_err)| !is_err)
+            || self.toast_expires_at.is_some()
+            || self.copied_feedback.is_some()
+            || self.pending_delete_session.is_some()
+            || self.pending_confirm.is_some();
+        if expiring { 250 } else { 60_000 }
     }
 
     /// Ordered list of active/waiting/unread parallel sessions for the sidebar strip & Tasks panel.

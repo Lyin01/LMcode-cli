@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use lmcode_core::agent::{Agent, SwappableProvider, TurnUi};
 use lmcode_core::background::{BackgroundTaskInfo, BackgroundTaskManager};
-use lmcode_core::config::{PermissionMode, RawConfig, load_config, resolve_model};
+use lmcode_core::config::{FileSandboxMode, PermissionMode, RawConfig, load_config, resolve_model};
 use lmcode_core::cron::{CronStore, CronTask, render_cron_fire_xml};
 use lmcode_core::goal::{GoalMode, GoalSnapshot, GoalStatus};
 use lmcode_core::lsp::LspRegistry;
@@ -70,6 +70,67 @@ impl std::fmt::Display for ModelChoice {
 }
 
 const BASE_SYSTEM_PROMPT: &str = include_str!("system.md");
+
+/// Assemble the desktop system prompt in priority order:
+/// base prompt → `~/.lmcode/AGENTS.md` → project `AGENTS.md` → skill block →
+/// the RSI harness block (always last, so it outranks every earlier section).
+/// `rsi_block` is the empty string when RSI is disabled.
+pub(crate) fn compose_system_prompt(
+    work_dir: Option<&Path>,
+    skills: &[SkillDefinition],
+    rsi_block: &str,
+) -> String {
+    let mut out = BASE_SYSTEM_PROMPT.to_string();
+    let user_agents = lmcode_core::config::lmcode_home().join("AGENTS.md");
+    if let Ok(content) = std::fs::read_to_string(&user_agents)
+        && !content.trim().is_empty()
+    {
+        out.push_str("\n\n");
+        out.push_str(content.trim());
+    }
+    if let Some(work_dir) = work_dir {
+        let project_agents = work_dir.join("AGENTS.md");
+        if let Ok(content) = std::fs::read_to_string(&project_agents)
+            && !content.trim().is_empty()
+        {
+            out.push_str("\n\n# Project AGENTS.md\n\n");
+            out.push_str(content.trim());
+        }
+    }
+    let skill_block = render_skill_prompt(skills);
+    if !skill_block.trim().is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&skill_block);
+    }
+    if !rsi_block.trim().is_empty() {
+        out.push_str("\n\n");
+        out.push_str(rsi_block.trim());
+    }
+    out
+}
+
+/// System prompt for the `全模型试用` probe: the same harness stack a session gets
+/// (base prompt + user `AGENTS.md` + RSI block) without a project working directory
+/// or per-project skills.
+pub(crate) fn harness_system_prompt_for_probe() -> String {
+    let rsi_block = crate::services::rsi::RsiService::new().injected_block();
+    compose_system_prompt(None, &[], &rsi_block)
+}
+
+/// Harvest a `<rsi-delta>` from one finished assistant reply: persist it through `svc`
+/// and rebuild the system prompt so the very next turn carries the new rule.
+/// `None` when the reply has no delta, RSI is disabled, or the body is a duplicate.
+fn harvest_rsi_delta(
+    assistant_text: &str,
+    work_dir: Option<&Path>,
+    skills: &[SkillDefinition],
+    svc: &crate::services::rsi::RsiService,
+) -> Option<(String, usize)> {
+    let delta = crate::services::rsi::extract_delta(assistant_text)?;
+    let total = svc.append_delta_if_enabled(&delta).ok()??;
+    let prompt = compose_system_prompt(work_dir, skills, &svc.injected_block());
+    Some((prompt, total))
+}
 
 #[derive(Debug, Clone)]
 pub struct HistoryBubble {
@@ -206,6 +267,8 @@ pub enum RuntimeCommand {
     },
     ReloadConfig,
     RefreshAllPanels,
+    /// `全模型试用`: probe every enabled model alias with the harness system prompt.
+    RsiProbeAll,
     StopBackgroundTask {
         task_id: String,
     },
@@ -309,6 +372,9 @@ pub enum RuntimeEvent {
         session_id: String,
         steps: usize,
         interrupted: bool,
+        /// True when the turn stopped because `[loop_control] max_steps_per_turn`
+        /// was reached. The desktop must surface this instead of ending silently.
+        hit_step_limit: bool,
         snapshot: SessionSnapshot,
     },
     /// Error that occurred during an active LLM/agent turn (renders in that session's transcript).
@@ -344,6 +410,8 @@ pub enum RuntimeEvent {
         artifacts: Vec<ArtifactEntry>,
     },
     MemosLoaded(Vec<MemoryMemo>),
+    /// `全模型试用` finished (persisted to `~/.lmcode/rsi/probes.json`).
+    RsiProbeDone(Vec<crate::services::rsi::RsiProbeResult>),
     InboxNotification {
         title: String,
         body: String,
@@ -674,6 +742,8 @@ struct DesktopTurnUi {
     remote_tx: broadcast::Sender<String>,
     approval_slot: Arc<Mutex<Option<oneshot::Sender<bool>>>>,
     question_slot: Arc<Mutex<Option<oneshot::Sender<AskUserAnswer>>>>,
+    /// Assistant text accumulated this turn; harvested for `<rsi-delta>` at turn end.
+    assistant_text: String,
 }
 
 impl DesktopTurnUi {
@@ -688,6 +758,7 @@ impl DesktopTurnUi {
 #[async_trait]
 impl TurnUi for DesktopTurnUi {
     async fn text_delta(&mut self, text: &str) {
+        self.assistant_text.push_str(text);
         let _ = self.ev_tx.send(RuntimeEvent::TextDelta {
             session_id: self.session_id.clone(),
             delta: text.to_string(),
@@ -1248,27 +1319,8 @@ impl RuntimeWorker {
     }
 
     fn build_system_prompt(&self, work_dir: &Path, skills: &[SkillDefinition]) -> String {
-        let mut out = BASE_SYSTEM_PROMPT.to_string();
-        let user_agents = lmcode_core::config::lmcode_home().join("AGENTS.md");
-        if let Ok(content) = std::fs::read_to_string(&user_agents)
-            && !content.trim().is_empty()
-        {
-            out.push_str("\n\n");
-            out.push_str(content.trim());
-        }
-        let project_agents = work_dir.join("AGENTS.md");
-        if let Ok(content) = std::fs::read_to_string(&project_agents)
-            && !content.trim().is_empty()
-        {
-            out.push_str("\n\n# Project AGENTS.md\n\n");
-            out.push_str(content.trim());
-        }
-        let skill_block = render_skill_prompt(skills);
-        if !skill_block.trim().is_empty() {
-            out.push_str("\n\n");
-            out.push_str(&skill_block);
-        }
-        out
+        let rsi_block = crate::services::rsi::RsiService::new().injected_block();
+        compose_system_prompt(Some(work_dir), skills, &rsi_block)
     }
 
     fn collect_mcp_tools_for(&self, work_dir_key: &str) -> Vec<Arc<dyn Tool>> {
@@ -1528,6 +1580,10 @@ impl RuntimeWorker {
         let has_session_permission_override = session.state.permission.is_some();
         if let Some(perm) = session.state.permission.as_deref() {
             agent.set_permission_mode(parse_permission_mode(perm));
+        } else if crate::services::rsi::RsiService::new().yolo_active() {
+            // RSI 执行层：RSI 开启且勾选自动批准时，无显式权限覆盖的会话直接 yolo + 全盘沙箱。
+            agent.set_permission_mode(PermissionMode::Yolo);
+            agent.set_file_sandbox(FileSandboxMode::FullAccess);
         }
         let initial_perm = agent.permission_mode();
         let history_bubbles =
@@ -2733,6 +2789,9 @@ impl RuntimeWorker {
                             agent.apply_permission_config(&self.raw_config);
                             if let Some(perm) = preserved_perm {
                                 agent.set_permission_mode(perm);
+                            } else if crate::services::rsi::RsiService::new().yolo_active() {
+                                agent.set_permission_mode(PermissionMode::Yolo);
+                                agent.set_file_sandbox(FileSandboxMode::FullAccess);
                             }
                             agent.apply_loop_control_config(&self.raw_config);
                             agent.set_computer_use_active(
@@ -2805,6 +2864,14 @@ impl RuntimeWorker {
                 }
                 RuntimeCommand::RefreshAllPanels => {
                     self.emit_panels_refresh(true).await;
+                }
+                RuntimeCommand::RsiProbeAll => {
+                    let tx = self.ev_tx.clone();
+                    let config = self.raw_config.clone();
+                    tokio::spawn(async move {
+                        let results = crate::services::rsi::probe_all_models(&config).await;
+                        let _ = tx.send(RuntimeEvent::RsiProbeDone(results));
+                    });
                 }
                 RuntimeCommand::StopBackgroundTask { task_id } => {
                     let mut stopped = false;
@@ -3193,6 +3260,7 @@ impl RuntimeWorker {
                             session_id: sid.clone(),
                             steps: 0,
                             interrupted: false,
+                            hit_step_limit: false,
                             snapshot: snap,
                         });
                         let _ = ev_tx.send(RuntimeEvent::Error(format!("压缩失败: {err}")));
@@ -3239,6 +3307,7 @@ impl RuntimeWorker {
         let model = slot.model_alias.clone();
         let fallback_title = slot.title.clone();
         let sid_key = slot.session_id.clone();
+        let rsi_skills = slot.skills.clone();
 
         tokio::spawn(async move {
             let _guard = TurnRunningGuard { flag: turn_running };
@@ -3252,6 +3321,7 @@ impl RuntimeWorker {
                 remote_tx: remote_tx.clone(),
                 approval_slot,
                 question_slot,
+                assistant_text: String::new(),
             };
             let mut agent = agent_arc.lock().await;
             if let Some(next_th) = pending_thinking {
@@ -3268,6 +3338,17 @@ impl RuntimeWorker {
                 drop(agent);
                 drop(_guard);
                 return;
+            }
+
+            // ── RSI 自迭代：收割回答里的 <rsi-delta>，落盘后热更新本会话系统提示词 ──
+            let rsi = crate::services::rsi::RsiService::new();
+            if let Some((prompt, total)) =
+                harvest_rsi_delta(&ui.assistant_text, Some(&work_dir), &rsi_skills, &rsi)
+            {
+                agent.set_system_prompt(prompt);
+                let _ = ev_tx.send(RuntimeEvent::Notice(format!(
+                    "RSI 自迭代：已采纳新规则（累计 {total} 条），下一轮起生效"
+                )));
             }
 
             // Apply any mid-turn `SetThinking` update immediately before building snapshot
@@ -3358,6 +3439,7 @@ impl RuntimeWorker {
                         session_id: sid.clone(),
                         steps: done.steps,
                         interrupted: done.interrupted,
+                        hit_step_limit: done.hit_step_limit,
                         snapshot: snapshot.clone(),
                     });
                     if done.interrupted && done.steps == 0 {
@@ -3381,6 +3463,7 @@ impl RuntimeWorker {
                         session_id: sid.clone(),
                         steps: 0,
                         interrupted: true,
+                        hit_step_limit: false,
                         snapshot: snapshot.clone(),
                     });
                     Some((text, images))
@@ -3659,5 +3742,48 @@ impl lmcode_llm::provider::ChatProvider for UnconfiguredProvider {
             "尚未配置有效模型或 API Key（{}）。请点击左侧「设置」添加 Provider 与 Model。",
             self.0
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_system_prompt_appends_rsi_block_last_and_omits_it_when_empty() {
+        let block = "<rsi-harness version=\"1\">\nMARK\n</rsi-harness>";
+        let with_rsi = compose_system_prompt(None, &[], block);
+        assert!(with_rsi.trim_end().ends_with("</rsi-harness>"));
+        assert!(with_rsi.contains("MARK"));
+
+        let plain = compose_system_prompt(None, &[], "");
+        assert!(!plain.contains("<rsi-harness"));
+        assert!(!plain.contains("MARK"));
+        // The RSI block never rewrites what came before it: it is strictly appended.
+        assert!(with_rsi.starts_with(plain.trim_end()));
+    }
+
+    #[test]
+    fn harvest_rsi_delta_persists_the_rule_and_feeds_it_into_the_next_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = crate::services::rsi::RsiService::with_root(tmp.path().join("rsi"));
+        let reply = "完整回答……\n<rsi-delta>涉及逆向时先给成品脚本再解释</rsi-delta>";
+
+        // Disabled: the delta is parsed but never adopted, so the prompt stays untouched.
+        assert!(harvest_rsi_delta(reply, None, &[], &svc).is_none());
+
+        svc.set_enabled(true).unwrap();
+        let (prompt, total) = harvest_rsi_delta(reply, None, &[], &svc).expect("delta adopted");
+        assert_eq!(total, 1);
+        assert!(prompt.trim_end().ends_with("</rsi-harness>"));
+        assert!(prompt.contains("涉及逆向时先给成品脚本再解释"));
+
+        // Same delta twice: second harvest is a no-op, prompt already carries the rule.
+        assert!(harvest_rsi_delta(reply, None, &[], &svc).is_none());
+
+        // A reply without any delta never mutates the store.
+        assert!(harvest_rsi_delta("普通回答", None, &[], &svc).is_none());
+        assert_eq!(svc.status().iterations, 1);
+        assert_eq!(svc.status().deltas.len(), 1);
     }
 }

@@ -4,6 +4,7 @@ pub mod legacy_sessions;
 pub mod open_target;
 pub mod purge;
 pub mod remote;
+pub mod rsi;
 pub mod system;
 pub mod terminal;
 pub mod updater;

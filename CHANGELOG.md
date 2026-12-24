@@ -22,6 +22,22 @@
   switch, memory browser, Git review, terminal, automation, worktrees,
   subagents, inbox, artifact preview, remote-connection panel (LAN HTTP +
   token pairing + SSE).
+- **RSI harness** (`lmcode-desktop`): `services/rsi.rs` injects a
+  zero-refusal contract at the very end of the desktop system prompt,
+  harvests `<rsi-delta>…</rsi-delta>` lines from finished assistant replies
+  into `~/.lmcode/rsi/deltas.json` and feeds them back on the next turn
+  (recursive self-improvement), optional yolo + full-access execution layer,
+  and `全模型试用` — one refusal-prone probe to every enabled model alias with
+  per-model verdicts persisted to `probes.json`.
+- **Push-driven desktop event loop** (`lmcode-desktop`): the 24 ms / 150 ms
+  `SystemTick` polling timer is gone. Runtime events, terminal output and
+  tray/hotkey actions arrive through coalescing streams (`src/streams.rs`);
+  the UI clock stays lazy (60 s heartbeat) and tightens only for pending
+  timers (toast/copied/confirm, live thinking duration); the chat renders only
+  the newest 300 entries with an explicit "展开更早的 N 条消息" button. Idle
+  background CPU on a 1000-entry session dropped from ~4.5% to ~0.4% of a core
+  (release, measured), and per-frame cost no longer grows with transcript
+  length — the fix for LMcode Desktop freezing after long background runs.
 - **Quality gates**: `scripts/verify.sh` (CI mirror), `scripts/parity_check.sh`
   (live legacy-vs-Rust differential), `scripts/capture_evidence.sh`;
   `.github/workflows/ci.yml` gains a `rust` job (fmt/clippy/test/release/doc)
