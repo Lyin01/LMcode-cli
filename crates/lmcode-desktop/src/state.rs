@@ -735,6 +735,7 @@ pub enum Message {
     },
     PurgePromptAction(text_editor::Action),
     PurgeSavePrompt,
+    ArmPurgeClearPrompt,
     PurgeClearPrompt,
     PurgeApply,
     PurgeRevert,
@@ -743,10 +744,12 @@ pub enum Message {
     PurgeNewRuleBodyChanged(String),
     PurgeSaveRule,
     PurgeToggleRule(String, bool),
+    ArmPurgeDeleteRule(String),
     PurgeDeleteRule(String),
     PurgeSyncSkills,
     PurgeImportSkillDialog,
     PurgeImportSkillChosen(Option<PathBuf>),
+    ArmPurgeDeleteSkill(String),
     PurgeDeleteSkill(String),
     PurgeRevealDir,
 
@@ -948,6 +951,12 @@ pub struct App {
     pub terminal_output: String,
     pub terminal_input: String,
     pub terminal_running: bool,
+    /// Generation of the current terminal instance; events tagged with an older
+    /// generation are ignored so a late `Exited` can never kill the next one.
+    pub terminal_generation: u64,
+    /// Persistent terminal event channel — drained by the app-level subscription.
+    pub terminal_event_tx: mpsc::UnboundedSender<TerminalEvent>,
+    pub terminal_event_rx: Arc<Mutex<mpsc::UnboundedReceiver<TerminalEvent>>>,
 
     // Extensions (MCP + Skills)
     pub extensions_tab: ExtensionsTab,

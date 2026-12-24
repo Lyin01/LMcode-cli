@@ -4,14 +4,44 @@
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc};
 
+/// Upper bound on waiting for stdout/stderr EOF after the shell exited.
+/// A leaked grandchild that inherited the pipes must not keep the terminal
+/// "running" forever; on POSIX the leftover process group is killed instead.
+const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// One terminal instance is identified by `generation`; events from an older
+/// instance must never tear down a newly started one.
 #[derive(Debug, Clone)]
-pub enum TerminalEvent {
+pub struct TerminalEvent {
+    pub generation: u64,
+    pub kind: TerminalEventKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum TerminalEventKind {
     Output(String),
     Exited(Option<i32>),
+}
+
+impl TerminalEvent {
+    pub fn output(generation: u64, chunk: String) -> Self {
+        Self {
+            generation,
+            kind: TerminalEventKind::Output(chunk),
+        }
+    }
+
+    pub fn exited(generation: u64, code: Option<i32>) -> Self {
+        Self {
+            generation,
+            kind: TerminalEventKind::Exited(code),
+        }
+    }
 }
 
 /// Incremental UTF-8 decoder that carries incomplete trailing multi-byte
@@ -72,7 +102,11 @@ pub struct ProjectTerminal {
 }
 
 impl ProjectTerminal {
-    pub fn spawn(cwd: &Path, tx: mpsc::UnboundedSender<TerminalEvent>) -> Result<Self, String> {
+    pub fn spawn(
+        cwd: &Path,
+        generation: u64,
+        tx: mpsc::UnboundedSender<TerminalEvent>,
+    ) -> Result<Self, String> {
         let mut cmd = build_shell_command(cwd);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -105,12 +139,12 @@ impl ProjectTerminal {
                     }
                     let chunk = decoder.push(&buf[..n]);
                     if !chunk.is_empty() {
-                        let _ = tx_out.send(TerminalEvent::Output(chunk));
+                        let _ = tx_out.send(TerminalEvent::output(generation, chunk));
                     }
                 }
                 let tail = decoder.finish();
                 if !tail.is_empty() {
-                    let _ = tx_out.send(TerminalEvent::Output(tail));
+                    let _ = tx_out.send(TerminalEvent::output(generation, tail));
                 }
             })
         });
@@ -125,12 +159,12 @@ impl ProjectTerminal {
                     }
                     let chunk = decoder.push(&buf[..n]);
                     if !chunk.is_empty() {
-                        let _ = tx_err.send(TerminalEvent::Output(chunk));
+                        let _ = tx_err.send(TerminalEvent::output(generation, chunk));
                     }
                 }
                 let tail = decoder.finish();
                 if !tail.is_empty() {
-                    let _ = tx_err.send(TerminalEvent::Output(tail));
+                    let _ = tx_err.send(TerminalEvent::output(generation, tail));
                 }
             })
         });
@@ -138,19 +172,36 @@ impl ProjectTerminal {
         let pid_for_waiter = Arc::clone(&pid);
         let waiter = tokio::spawn(async move {
             let code = child.wait().await.ok().and_then(|s| s.code());
-            // Clear PID immediately once the shell exits so stop()/Drop can never
-            // target an OS-recycled PID later.
+            // Drain both pipes so final lines never drop — but bounded: a
+            // background grandchild that inherited the pipe (e.g. `dev &`) must
+            // not keep the terminal "running" forever with no way to stop it.
+            let drain = async {
+                if let Some(h) = out_handle {
+                    let _ = h.await;
+                }
+                if let Some(h) = err_handle {
+                    let _ = h.await;
+                }
+            };
+            let drained = tokio::time::timeout(PIPE_DRAIN_TIMEOUT, drain)
+                .await
+                .is_ok();
+            #[cfg(not(windows))]
+            if !drained {
+                // The shell is gone; kill whatever is left in its process
+                // group (POSIX keeps the PGID reserved while members live) so
+                // the pipe closes and nothing leaks past the terminal.
+                if let Ok(guard) = pid_for_waiter.lock() {
+                    kill_tree(*guard);
+                }
+            }
+            let _ = drained;
+            // Clear PID only after the group cleanup decision, so stop()/Drop
+            // can never target an OS-recycled PID later.
             if let Ok(mut guard) = pid_for_waiter.lock() {
                 *guard = None;
             }
-            // Drain both stdout and stderr tasks before signaling Exited so final lines never drop.
-            if let Some(h) = out_handle {
-                let _ = h.await;
-            }
-            if let Some(h) = err_handle {
-                let _ = h.await;
-            }
-            let _ = tx.send(TerminalEvent::Exited(code));
+            let _ = tx.send(TerminalEvent::exited(generation, code));
         });
 
         Ok(Self {
@@ -257,5 +308,30 @@ mod tests {
         let part2 = dec.push(&bytes[2..5]);
         let part3 = dec.push(&bytes[5..]);
         assert_eq!(format!("{part1}{part2}{part3}"), "你好世界");
+    }
+
+    /// A background grandchild holding stdout open must not block `Exited`
+    /// forever (and leak the process group): the drain is bounded and the
+    /// leftover group is killed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exited_is_delivered_when_a_grandchild_holds_the_pipe() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let dir = std::env::temp_dir();
+        let mut term = ProjectTerminal::spawn(&dir, 7, tx).expect("spawn shell");
+        term.write("sleep 30 &\nexit\n").await.expect("write");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(event)) if matches!(event.kind, TerminalEventKind::Exited(_)) => {
+                    assert_eq!(event.generation, 7);
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                other => panic!("Exited not delivered in time: {other:?}"),
+            }
+        }
+        term.stop();
     }
 }

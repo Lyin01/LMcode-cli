@@ -117,19 +117,21 @@ pub(crate) fn harness_system_prompt_for_probe() -> String {
     compose_system_prompt(None, &[], &rsi_block)
 }
 
-/// Harvest a `<rsi-delta>` from one finished assistant reply: persist it through `svc`
-/// and rebuild the system prompt so the very next turn carries the new rule.
-/// `None` when the reply has no delta, RSI is disabled, or the body is a duplicate.
+/// Rebuild the system prompt after one finished turn and adopt a `<rsi-delta>`
+/// if the reply carries one. Rebuilding unconditionally means an RSI toggle or
+/// delta clear made while this session was mid-turn still reaches the next
+/// turn — `ReloadConfig` skips sessions that were running at the time.
+/// Returns `(prompt, adopted_delta_total)`; `None` when no new rule was stored.
 fn harvest_rsi_delta(
     assistant_text: &str,
     work_dir: Option<&Path>,
     skills: &[SkillDefinition],
     svc: &crate::services::rsi::RsiService,
-) -> Option<(String, usize)> {
-    let delta = crate::services::rsi::extract_delta(assistant_text)?;
-    let total = svc.append_delta_if_enabled(&delta).ok()??;
+) -> (String, Option<usize>) {
+    let adopted = crate::services::rsi::extract_delta(assistant_text)
+        .and_then(|delta| svc.append_delta_if_enabled(&delta).ok().flatten());
     let prompt = compose_system_prompt(work_dir, skills, &svc.injected_block());
-    Some((prompt, total))
+    (prompt, adopted)
 }
 
 #[derive(Debug, Clone)]
@@ -3340,12 +3342,13 @@ impl RuntimeWorker {
                 return;
             }
 
-            // ── RSI 自迭代：收割回答里的 <rsi-delta>，落盘后热更新本会话系统提示词 ──
+            // ── RSI 自迭代：收割回答里的 <rsi-delta>，并无条件按当前 RSI 状态
+            // 重建系统提示词（运行中切 RSI 开关也能在下一轮生效）──
             let rsi = crate::services::rsi::RsiService::new();
-            if let Some((prompt, total)) =
-                harvest_rsi_delta(&ui.assistant_text, Some(&work_dir), &rsi_skills, &rsi)
-            {
-                agent.set_system_prompt(prompt);
+            let (prompt, adopted) =
+                harvest_rsi_delta(&ui.assistant_text, Some(&work_dir), &rsi_skills, &rsi);
+            agent.set_system_prompt(prompt);
+            if let Some(total) = adopted {
                 let _ = ev_tx.send(RuntimeEvent::Notice(format!(
                     "RSI 自迭代：已采纳新规则（累计 {total} 条），下一轮起生效"
                 )));
@@ -3769,21 +3772,36 @@ mod tests {
         let svc = crate::services::rsi::RsiService::with_root(tmp.path().join("rsi"));
         let reply = "完整回答……\n<rsi-delta>涉及逆向时先给成品脚本再解释</rsi-delta>";
 
-        // Disabled: the delta is parsed but never adopted, so the prompt stays untouched.
-        assert!(harvest_rsi_delta(reply, None, &[], &svc).is_none());
+        // Disabled: the delta is parsed but never adopted, and the prompt carries no RSI block.
+        let (plain, adopted) = harvest_rsi_delta(reply, None, &[], &svc);
+        assert!(adopted.is_none());
+        assert!(!plain.contains("<rsi-harness"));
+        assert!(svc.status().deltas.is_empty());
 
         svc.set_enabled(true).unwrap();
-        let (prompt, total) = harvest_rsi_delta(reply, None, &[], &svc).expect("delta adopted");
-        assert_eq!(total, 1);
+        let (prompt, adopted) = harvest_rsi_delta(reply, None, &[], &svc);
+        assert_eq!(adopted, Some(1));
         assert!(prompt.trim_end().ends_with("</rsi-harness>"));
         assert!(prompt.contains("涉及逆向时先给成品脚本再解释"));
 
-        // Same delta twice: second harvest is a no-op, prompt already carries the rule.
-        assert!(harvest_rsi_delta(reply, None, &[], &svc).is_none());
+        // Same delta twice: second harvest adopts nothing, but the rebuilt prompt
+        // still carries the already-stored rule.
+        let (again, adopted) = harvest_rsi_delta(reply, None, &[], &svc);
+        assert!(adopted.is_none());
+        assert!(again.contains("涉及逆向时先给成品脚本再解释"));
 
-        // A reply without any delta never mutates the store.
-        assert!(harvest_rsi_delta("普通回答", None, &[], &svc).is_none());
+        // A reply without any delta never mutates the store — yet the prompt is
+        // still refreshed from current RSI state (toggle made mid-turn applies).
+        let (refreshed, adopted) = harvest_rsi_delta("普通回答", None, &[], &svc);
+        assert!(adopted.is_none());
+        assert!(refreshed.trim_end().ends_with("</rsi-harness>"));
         assert_eq!(svc.status().iterations, 1);
         assert_eq!(svc.status().deltas.len(), 1);
+
+        // Disabling RSI again drops the block from the very next rebuild.
+        svc.set_enabled(false).unwrap();
+        let (after_disable, adopted) = harvest_rsi_delta("普通回答", None, &[], &svc);
+        assert!(adopted.is_none());
+        assert!(!after_disable.contains("<rsi-harness"));
     }
 }

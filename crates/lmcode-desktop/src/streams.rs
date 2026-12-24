@@ -111,23 +111,42 @@ pub fn runtime_events(
     })
 }
 
+/// Shared state of the terminal-event subscription: a persistent channel pair
+/// created at app boot and drained for the lifetime of the window. Because the
+/// subscription lives in `subscription(app)` (like [`RuntimeEventSource`]), a
+/// terminal started from any handler can never lose its event stream.
+#[derive(Clone)]
+pub struct TerminalEventSource {
+    pub rx: Arc<Mutex<mpsc::UnboundedReceiver<TerminalEvent>>>,
+}
+
+impl Hash for TerminalEventSource {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Constant recipe identity — the stream must stay alive across updates.
+        std::any::TypeId::of::<Self>().hash(state);
+    }
+}
+
 /// Fold one terminal channel into frame-sized batches (`Message::TerminalBatch`).
 pub fn terminal_events(
-    rx: mpsc::UnboundedReceiver<TerminalEvent>,
-) -> impl Stream<Item = Message> + Send + 'static {
-    stream::unfold(rx, |mut rx| async move {
-        let first = rx.recv().await?;
+    source: &TerminalEventSource,
+) -> impl Stream<Item = Message> + Send + 'static + use<> {
+    let rx = source.rx.clone();
+    stream::unfold(rx, |rx| async move {
+        let mut receiver = rx.lock().await;
+        let first = receiver.recv().await?;
         let mut batch = vec![first];
         let deadline = tokio::time::Instant::now() + Duration::from_millis(TERMINAL_WINDOW_MS);
         while batch.len() < MAX_BATCH {
-            match rx.try_recv() {
+            match receiver.try_recv() {
                 Ok(event) => batch.push(event),
-                Err(_) => match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Err(_) => match tokio::time::timeout_at(deadline, receiver.recv()).await {
                     Ok(Some(event)) => batch.push(event),
                     _ => break,
                 },
             }
         }
+        drop(receiver);
         Some((Message::TerminalBatch(batch), rx))
     })
 }
@@ -251,10 +270,13 @@ mod tests {
     #[tokio::test]
     async fn terminal_stream_batches_output_events() {
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut stream = Box::pin(terminal_events(rx));
-        tx.send(TerminalEvent::Output("hello\n".to_string()))
+        let source = TerminalEventSource {
+            rx: Arc::new(Mutex::new(rx)),
+        };
+        let mut stream = Box::pin(terminal_events(&source));
+        tx.send(TerminalEvent::output(1, "hello\n".to_string()))
             .unwrap();
-        tx.send(TerminalEvent::Exited(Some(0))).unwrap();
+        tx.send(TerminalEvent::exited(1, Some(0))).unwrap();
         let batch = tokio::time::timeout(Duration::from_millis(200), stream.next())
             .await
             .expect("terminal events must be delivered")
@@ -263,6 +285,7 @@ mod tests {
             panic!("terminal stream must emit TerminalBatch");
         };
         assert_eq!(events.len(), 2);
+        assert_eq!(events[0].generation, 1);
     }
 
     #[tokio::test]

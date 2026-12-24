@@ -107,6 +107,44 @@ impl PurgeService {
         std::fs::read_to_string(self.legacy_override_prompt_path()).unwrap_or_default()
     }
 
+    /// Read `AGENTS.md` strictly: only a missing file means "empty". Invalid
+    /// UTF-8 or an IO error is returned as `Err` so apply/revert can abort
+    /// instead of silently overwriting (or reporting on) a file they could
+    /// not actually read.
+    fn read_agents_md(&self) -> Result<String, String> {
+        let path = self.agents_md_path();
+        match std::fs::read(&path) {
+            Ok(bytes) => String::from_utf8(bytes).map_err(|_| {
+                format!(
+                    "{} 不是有效的 UTF-8 文本，已中止以保护原文件（请先另存为 UTF-8）",
+                    path.display()
+                )
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(err) => Err(format!("读取 {} 失败: {err}", path.display())),
+        }
+    }
+
+    /// Write `AGENTS.md` atomically (temp file in the same directory + rename)
+    /// and only after all validation succeeded, so an interrupted write can
+    /// never leave a truncated override block behind.
+    fn write_agents_md(&self, content: &str) -> Result<(), String> {
+        let path = self.agents_md_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+        let tmp = path.with_extension(format!("md.tmp-{}", std::process::id()));
+        if let Err(err) = std::fs::write(&tmp, content) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("写入 AGENTS.md 失败: {err}"));
+        }
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("写入 AGENTS.md 失败: {err}"));
+        }
+        Ok(())
+    }
+
     fn rules_dir(&self) -> PathBuf {
         self.purge_root().join("rules")
     }
@@ -246,15 +284,16 @@ impl PurgeService {
         payload.push_str(PURGE_END);
 
         let agents_path = self.agents_md_path();
-        if let Some(parent) = agents_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-        }
-        let existing = std::fs::read_to_string(&agents_path).unwrap_or_default();
+        let existing = self.read_agents_md()?;
+        // Refuse to touch a file with an orphan/nested marker before writing a
+        // backup: appending a second block to an orphaned `begin` marker would
+        // make the next revert delete everything between the two markers.
+        find_purge_span(&existing)?;
         if !existing.is_empty() {
             self.write_backup(&existing);
         }
-        let next = splice_purge_block(&existing, Some(&payload));
-        std::fs::write(&agents_path, next).map_err(|err| format!("写入 AGENTS.md 失败: {err}"))?;
+        let next = splice_purge_block(&existing, Some(&payload))?;
+        self.write_agents_md(&next)?;
         Ok(format!(
             "已写入 {}（启用 {} 条规则）",
             agents_path.display(),
@@ -263,14 +302,13 @@ impl PurgeService {
     }
 
     pub fn revert(&self) -> Result<String, String> {
-        let agents_path = self.agents_md_path();
-        let existing = std::fs::read_to_string(&agents_path).unwrap_or_default();
-        if !has_purge_block(&existing) {
+        let existing = self.read_agents_md()?;
+        if find_purge_span(&existing)?.is_none() {
             return Ok("AGENTS.md 中未检测到 LMD Purge 覆盖段".to_string());
         }
         self.write_backup(&existing);
-        let next = splice_purge_block(&existing, None);
-        std::fs::write(&agents_path, next).map_err(|err| format!("还原 AGENTS.md 失败: {err}"))?;
+        let next = splice_purge_block(&existing, None)?;
+        self.write_agents_md(&next)?;
         Ok("已从 AGENTS.md 移除 LMD Purge 覆盖段（块外内容保持不变）".to_string())
     }
 
@@ -392,6 +430,12 @@ impl PurgeService {
             let path = entry.path();
             if path.is_dir() && path.join("SKILL.md").is_file() {
                 let target = self.skills_dir.join(entry.file_name());
+                // Replace the installed copy wholesale so locally modified or
+                // removed files don't linger merged into the fresh skill.
+                if target.exists() {
+                    std::fs::remove_dir_all(&target)
+                        .map_err(|err| format!("替换技能目录失败: {err}"))?;
+                }
                 copy_dir_recursive(&path, &target)?;
                 synced += 1;
             }
@@ -421,6 +465,14 @@ impl PurgeService {
             if canon_target == canon_src || canon_target.starts_with(&canon_src) {
                 return Err("目标技能目录与源目录相同或存在包含关系，无需重复导入".to_string());
             }
+        }
+
+        // Never merge into an existing skill directory: refuse so the user can
+        // delete the old copy first (silent overwrites lose local edits).
+        if target.exists() {
+            return Err(format!(
+                "技能 {name} 已存在，请先删除该技能后再导入（避免覆盖原有内容）"
+            ));
         }
 
         copy_dir_recursive(source_dir, &target)?;
@@ -489,20 +541,41 @@ fn validate_skill_dir_name(name: &str) -> Result<(), String> {
 }
 
 fn has_purge_block(text: &str) -> bool {
-    if let Some(start) = text.find(PURGE_BEGIN) {
-        text[start + PURGE_BEGIN.len()..].contains(PURGE_END)
-    } else {
-        false
-    }
+    matches!(find_purge_span(text), Ok(Some(_)))
 }
 
-pub fn splice_purge_block(existing: &str, replacement: Option<&str>) -> String {
-    if let Some(start) = existing.find(PURGE_BEGIN)
-        && let Some(rel_end) = existing[start + PURGE_BEGIN.len()..].find(PURGE_END)
-    {
-        let end = start + PURGE_BEGIN.len() + rel_end;
-        let before = existing[..start].trim_end();
-        let after = existing[end + PURGE_END.len()..].trim_start();
+/// Locate the `begin … end` override span. An orphan begin marker (or a
+/// nested begin marker before the end) is rejected: appending a second block
+/// to such a file would make the next revert delete every line between the
+/// orphan begin and the newly appended end — i.e. real user content.
+fn find_purge_span(text: &str) -> Result<Option<(usize, usize)>, String> {
+    let Some(start) = text.find(PURGE_BEGIN) else {
+        return Ok(None);
+    };
+    let after_begin = start + PURGE_BEGIN.len();
+    let Some(rel_end) = text[after_begin..].find(PURGE_END) else {
+        return Err(
+            "检测到孤立的 <!-- lmd-purge:begin v1 -->（缺少结束标记），已中止以免破坏原内容；请先手工删除或补齐该标记"
+                .to_string(),
+        );
+    };
+    let end = after_begin + rel_end;
+    if text[after_begin..end].contains(PURGE_BEGIN) {
+        return Err(
+            "检测到嵌套的 <!-- lmd-purge:begin v1 --> 标记，已中止以免破坏原内容；请先手工修复"
+                .to_string(),
+        );
+    }
+    Ok(Some((start, end)))
+}
+
+pub fn splice_purge_block(existing: &str, replacement: Option<&str>) -> Result<String, String> {
+    if let Some((start, end_marker_start)) = find_purge_span(existing)? {
+        let end = end_marker_start + PURGE_END.len();
+        // Only drop the blank-line separators around the block — never the
+        // indentation or trailing spaces of surrounding user content.
+        let before = existing[..start].trim_end_matches(['\n', '\r']);
+        let after = existing[end..].trim_start_matches(['\n', '\r']);
         let mut parts = Vec::new();
         if !before.is_empty() {
             parts.push(before.to_string());
@@ -517,18 +590,21 @@ pub fn splice_purge_block(existing: &str, replacement: Option<&str>) -> String {
         if !joined.is_empty() {
             joined.push('\n');
         }
-        return joined;
+        return Ok(joined);
     }
 
     match replacement {
         Some(block) => {
             if existing.trim().is_empty() {
-                format!("{block}\n")
+                Ok(format!("{block}\n"))
             } else {
-                format!("{}\n\n{block}\n", existing.trim_end())
+                Ok(format!(
+                    "{}\n\n{block}\n",
+                    existing.trim_end_matches(['\n', '\r'])
+                ))
             }
         }
-        None => existing.to_string(),
+        None => Ok(existing.to_string()),
     }
 }
 
@@ -542,11 +618,9 @@ fn resolve_bundled_purge_dir() -> Option<PathBuf> {
             candidates.push(ancestor.join("plugins").join("lmd-purge"));
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors().take(4) {
-            candidates.push(ancestor.join("plugins").join("lmd-purge"));
-        }
-    }
+    // Deliberately NOT derived from the process CWD: opening any untrusted
+    // project that ships `plugins/lmd-purge` must not be able to inject its
+    // own presets or skills as if they were the bundled ones.
     candidates
         .into_iter()
         .find(|dir| dir.join("presets").is_dir())
@@ -665,7 +739,8 @@ mod tests {
         let existing =
             format!("{PURGE_END}\nKeep before\n{PURGE_BEGIN}\nold\n{PURGE_END}\nKeep after");
         let replaced =
-            splice_purge_block(&existing, Some(&format!("{PURGE_BEGIN}\nnew\n{PURGE_END}")));
+            splice_purge_block(&existing, Some(&format!("{PURGE_BEGIN}\nnew\n{PURGE_END}")))
+                .unwrap();
         assert!(replaced.contains("Keep before"));
         assert!(replaced.contains("new"));
         assert!(!replaced.contains("\nold\n"));
@@ -680,5 +755,103 @@ mod tests {
         svc.delete_skill("命理解读师").unwrap();
         assert!(!zh_skill.exists());
         assert!(svc.delete_skill("../escape").is_err());
+    }
+
+    #[test]
+    fn orphan_begin_marker_is_rejected_and_user_content_survives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = PurgeService::with_dirs(tmp.path().join("home"), tmp.path().join("skills"), None);
+        std::fs::create_dir_all(tmp.path().join("home")).unwrap();
+        let original = format!("AAA\n{PURGE_BEGIN}\nSECRET USER CONTENT\n");
+        std::fs::write(svc.agents_md_path(), &original).unwrap();
+        svc.save_prompt("override body").unwrap();
+
+        // Applying must fail (never append a second block) and leave the file untouched.
+        let err = svc.apply().unwrap_err();
+        assert!(err.contains("孤立的"), "unexpected error: {err}");
+        assert_eq!(
+            std::fs::read_to_string(svc.agents_md_path()).unwrap(),
+            original
+        );
+        // Reverting must also refuse instead of deleting SECRET USER CONTENT.
+        assert!(svc.revert().is_err());
+        assert_eq!(
+            std::fs::read_to_string(svc.agents_md_path()).unwrap(),
+            original
+        );
+        assert!(!svc.status().applied);
+    }
+
+    #[test]
+    fn non_utf8_agents_md_is_never_overwritten_by_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let svc = PurgeService::with_dirs(home.clone(), tmp.path().join("skills"), None);
+        let gbk_bytes: Vec<u8> = vec![0xC4, 0xE3, 0xBA, 0xC3, 0xFF];
+        std::fs::write(svc.agents_md_path(), &gbk_bytes).unwrap();
+        svc.save_prompt("override body").unwrap();
+
+        assert!(svc.apply().is_err());
+        assert!(svc.revert().is_err());
+        assert_eq!(std::fs::read(svc.agents_md_path()).unwrap(), gbk_bytes);
+        // The failure path must not have created a backup pretending success either.
+        assert_eq!(svc.status().backup_count, 0);
+    }
+
+    #[test]
+    fn splice_preserves_indentation_and_trailing_spaces_outside_the_block() {
+        let block = format!("{PURGE_BEGIN}\nbody\n{PURGE_END}");
+        let existing = format!("intro line  \n\n{block}\n\n    indented code\n");
+        let next = splice_purge_block(&existing, Some(&block)).unwrap();
+        assert!(next.contains("intro line  \n\n"), "got: {next:?}");
+        assert!(next.contains("\n\n    indented code\n"), "got: {next:?}");
+
+        let removed = splice_purge_block(&next, None).unwrap();
+        assert!(removed.contains("intro line  "));
+        assert!(removed.contains("    indented code"));
+    }
+
+    #[test]
+    fn skill_import_refuses_existing_target_and_sync_replaces_stale_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_dir = tmp.path().join("skills");
+        let old_skill = skills_dir.join("foo");
+        std::fs::create_dir_all(&old_skill).unwrap();
+        std::fs::write(old_skill.join("SKILL.md"), "old content").unwrap();
+        std::fs::write(old_skill.join("stale.txt"), "stale").unwrap();
+
+        // Source dir with the same name, outside skills_dir.
+        let source = tmp.path().join("incoming").join("foo");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("SKILL.md"), "new content").unwrap();
+
+        let svc = PurgeService::with_dirs(tmp.path().join("home"), skills_dir.clone(), None);
+        assert!(svc.import_skill_dir(&source).is_err());
+        assert_eq!(
+            std::fs::read_to_string(old_skill.join("SKILL.md")).unwrap(),
+            "old content"
+        );
+
+        // Bundled sync replaces the directory wholesale: no stale leftovers.
+        let bundled = tmp.path().join("bundled");
+        let bundled_skill = bundled.join("skills").join("foo");
+        std::fs::create_dir_all(&bundled_skill).unwrap();
+        std::fs::write(bundled_skill.join("SKILL.md"), "bundled content").unwrap();
+        let svc =
+            PurgeService::with_dirs(tmp.path().join("home"), skills_dir.clone(), Some(bundled));
+        assert_eq!(svc.sync_bundled_skills().unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(old_skill.join("SKILL.md")).unwrap(),
+            "bundled content"
+        );
+        assert!(!old_skill.join("stale.txt").exists());
+
+        // A fresh name still imports fine.
+        let fresh = tmp.path().join("incoming").join("bar");
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::write(fresh.join("SKILL.md"), "bar").unwrap();
+        assert_eq!(svc.import_skill_dir(&fresh).unwrap(), "bar");
+        assert!(skills_dir.join("bar").join("SKILL.md").is_file());
     }
 }

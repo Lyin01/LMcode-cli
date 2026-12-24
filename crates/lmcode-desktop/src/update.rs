@@ -206,6 +206,7 @@ pub fn boot_with_args(
 
     let theme_mode = persisted.theme;
     let sidebar_open = persisted.sidebar_open;
+    let (terminal_event_tx, terminal_event_rx) = mpsc::unbounded_channel();
 
     let app = App {
         persisted,
@@ -286,6 +287,9 @@ pub fn boot_with_args(
         terminal_output: String::new(),
         terminal_input: String::new(),
         terminal_running: false,
+        terminal_generation: 0,
+        terminal_event_tx,
+        terminal_event_rx: std::sync::Arc::new(tokio::sync::Mutex::new(terminal_event_rx)),
         extensions_tab: ExtensionsTab::Mcp,
         mcp_servers: Vec::new(),
         mcp_new_name: String::new(),
@@ -410,6 +414,15 @@ pub fn subscription(app: &App) -> Subscription<Message> {
         },
         crate::streams::runtime_events,
     );
+    // Terminal events live on a persistent channel drained by this app-level
+    // subscription, so starting a terminal from any handler can never drop its
+    // event stream (and a stale batch cannot tear down a newer terminal).
+    let terminal_sub = Subscription::run_with(
+        crate::streams::TerminalEventSource {
+            rx: app.terminal_event_rx.clone(),
+        },
+        crate::streams::terminal_events,
+    );
     let resize_sub = iced::window::resize_events().map(|(_, size)| Message::WindowResized(size));
     let close_sub = iced::window::close_requests().map(Message::WindowCloseRequested);
     let dnd_sub = iced::window::events().filter_map(|(_, event)| match event {
@@ -500,7 +513,14 @@ pub fn subscription(app: &App) -> Subscription<Message> {
         _ => None,
     });
 
-    let mut subs = vec![runtime_sub, resize_sub, close_sub, dnd_sub, keys_sub];
+    let mut subs = vec![
+        runtime_sub,
+        terminal_sub,
+        resize_sub,
+        close_sub,
+        dnd_sub,
+        keys_sub,
+    ];
     // A single slow UI clock: once a minute when idle (relative timestamps
     // only), tightening to 250 ms while a timed state expires and 200 ms while
     // a focused turn is streaming its thinking duration.
@@ -536,6 +556,7 @@ pub fn shutdown_app(app: &mut App, window_id: Option<iced::window::Id>) -> Task<
         });
     }
     app.terminal_running = false;
+    app.terminal_generation = app.terminal_generation.wrapping_add(1);
     if let Some(remote) = app.remote_service.take() {
         tokio::spawn(async move {
             remote.lock().await.stop();
@@ -1443,8 +1464,13 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
         Message::TerminalBatch(events) => {
             let mut had_output = false;
             for ev in events {
-                match ev {
-                    crate::services::terminal::TerminalEvent::Output(chunk) => {
+                // Ignore events from an older terminal generation so a late
+                // `Exited` can never tear down the freshly started terminal.
+                if ev.generation != app.terminal_generation {
+                    continue;
+                }
+                match ev.kind {
+                    crate::services::terminal::TerminalEventKind::Output(chunk) => {
                         had_output = true;
                         app.terminal_output.push_str(&chunk);
                         // Keep terminal buffer bounded at 256 KiB.
@@ -1459,7 +1485,7 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
                             app.terminal_output.drain(..safe);
                         }
                     }
-                    crate::services::terminal::TerminalEvent::Exited(code) => {
+                    crate::services::terminal::TerminalEventKind::Exited(code) => {
                         had_output = true;
                         app.terminal_running = false;
                         app.terminal = None;
@@ -2857,9 +2883,15 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
                 .root
                 .clone()
                 .unwrap_or_else(|| app.snapshot.work_dir.clone());
+            let original_path = app
+                .git_repo
+                .changes
+                .iter()
+                .find(|c| c.path == path)
+                .and_then(|c| c.original_path.clone());
             Task::perform(
                 async move {
-                    git::discard_file(&wd, &path, untracked).await?;
+                    git::discard_file(&wd, &path, original_path.as_deref(), untracked).await?;
                     Ok(format!("已还原 {path}"))
                 },
                 Message::GitActionDone,
@@ -2999,17 +3031,18 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
             if app.terminal_running {
                 return Task::none();
             }
-            let (tx, rx) = mpsc::unbounded_channel();
-            let mut stream_task = None;
-            match ProjectTerminal::spawn(&app.snapshot.work_dir, tx) {
+            // Bump the generation so late events from an earlier terminal
+            // instance are ignored instead of clobbering the new one.
+            let generation = app.terminal_generation.wrapping_add(1);
+            match ProjectTerminal::spawn(
+                &app.snapshot.work_dir,
+                generation,
+                app.terminal_event_tx.clone(),
+            ) {
                 Ok(term) => {
+                    app.terminal_generation = generation;
                     app.terminal = Some(Arc::new(Mutex::new(term)));
                     app.terminal_running = true;
-                    // Terminal output is pushed as it arrives; the stream task
-                    // ends when the process (and its senders) go away.
-                    stream_task = Some(Task::run(crate::streams::terminal_events(rx), |message| {
-                        message
-                    }));
                     app.terminal_output.push_str(&format!(
                         "[已启动项目终端 @ {}]\n",
                         app.snapshot.work_dir.display()
@@ -3019,10 +3052,7 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
                     app.set_toast(err, true);
                 }
             }
-            match stream_task {
-                Some(stream_task) => Task::batch([App::scroll_terminal_to_bottom(), stream_task]),
-                None => App::scroll_terminal_to_bottom(),
-            }
+            App::scroll_terminal_to_bottom()
         }
         Message::TerminalStop => {
             if let Some(term) = app.terminal.take() {
@@ -3030,6 +3060,7 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
                     term.lock().await.stop();
                 });
             }
+            app.terminal_generation = app.terminal_generation.wrapping_add(1);
             app.terminal_running = false;
             Task::none()
         }
@@ -3042,11 +3073,13 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
             if line.trim().is_empty() {
                 return Task::none();
             }
-            if !app.terminal_running {
-                let _ = update(app, Message::TerminalStart);
-            }
+            let start_task = if !app.terminal_running {
+                update(app, Message::TerminalStart)
+            } else {
+                Task::none()
+            };
             let Some(term) = app.terminal.clone() else {
-                return Task::none();
+                return start_task;
             };
             app.terminal_output.push_str(&format!("> {line}\n"));
             let eol = if cfg!(windows) { "\r\n" } else { "\n" };
@@ -3054,7 +3087,7 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
             tokio::spawn(async move {
                 let _ = term.lock().await.write(&payload).await;
             });
-            App::scroll_terminal_to_bottom()
+            Task::batch([start_task, App::scroll_terminal_to_bottom()])
         }
         Message::TerminalClear => {
             app.terminal_output.clear();
@@ -3370,6 +3403,13 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
                 }
             }
         }
+        Message::ArmPurgeClearPrompt => {
+            if app.arm_or_confirm("purge-clear-prompt") {
+                update(app, Message::PurgeClearPrompt)
+            } else {
+                Task::none()
+            }
+        }
         Message::PurgeClearPrompt => {
             let svc = PurgeService::new();
             match svc.clear_prompt() {
@@ -3491,6 +3531,13 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
                 },
             )
         }
+        Message::ArmPurgeDeleteRule(id) => {
+            if app.arm_or_confirm(format!("purge-rule:{id}")) {
+                update(app, Message::PurgeDeleteRule(id))
+            } else {
+                Task::none()
+            }
+        }
         Message::PurgeDeleteRule(id) => {
             let svc = PurgeService::new();
             if let Err(err) = svc.delete_rule(&id) {
@@ -3552,6 +3599,13 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
             }
         }
         Message::PurgeImportSkillChosen(None) => Task::none(),
+        Message::ArmPurgeDeleteSkill(id) => {
+            if app.arm_or_confirm(format!("purge-skill:{id}")) {
+                update(app, Message::PurgeDeleteSkill(id))
+            } else {
+                Task::none()
+            }
+        }
         Message::PurgeDeleteSkill(id) => {
             let svc = PurgeService::new();
             match svc.delete_skill(&id) {
@@ -4997,6 +5051,7 @@ mod tests {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (_evt_tx, evt_rx) = mpsc::unbounded_channel();
         let (remote_events_tx, _) = broadcast::channel(8);
+        let (terminal_event_tx, terminal_event_rx) = mpsc::unbounded_channel();
         let remote_status = Arc::new(std::sync::RwLock::new(RemoteStatusSnapshot::default()));
 
         let app = App {
@@ -5086,6 +5141,9 @@ mod tests {
             terminal_output: String::new(),
             terminal_input: String::new(),
             terminal_running: false,
+            terminal_generation: 0,
+            terminal_event_tx,
+            terminal_event_rx: Arc::new(Mutex::new(terminal_event_rx)),
             extensions_tab: ExtensionsTab::Mcp,
             mcp_servers: Vec::new(),
             mcp_new_name: String::new(),
@@ -6562,5 +6620,55 @@ mod tests {
                 "transcript entries={n}: view() build collapsed={collapsed} ms expanded={expanded} ms"
             );
         }
+    }
+
+    #[test]
+    fn stale_terminal_events_never_touch_the_new_terminal_generation() {
+        let (mut app, _rx) = test_app();
+        app.terminal_generation = 2;
+        app.terminal_running = true;
+
+        // Late `Exited` from the previous terminal instance (generation 1).
+        let _ = update(
+            &mut app,
+            Message::TerminalBatch(vec![crate::services::terminal::TerminalEvent::exited(
+                1,
+                Some(0),
+            )]),
+        );
+        assert!(app.terminal_running, "stale Exited must be ignored");
+        assert!(!app.terminal_output.contains("终端已退出"));
+
+        // Same batch for the current generation still closes the terminal.
+        let _ = update(
+            &mut app,
+            Message::TerminalBatch(vec![
+                crate::services::terminal::TerminalEvent::output(2, "hi\n".to_string()),
+                crate::services::terminal::TerminalEvent::exited(2, Some(0)),
+            ]),
+        );
+        assert!(!app.terminal_running);
+        assert!(app.terminal_output.contains("hi\n"));
+        assert!(app.terminal_output.contains("终端已退出"));
+
+        // Stop bumps the generation so in-flight events from the stopped
+        // terminal are ignored after a restart.
+        app.terminal_generation = 5;
+        let _ = update(&mut app, Message::TerminalStop);
+        assert_eq!(app.terminal_generation, 6);
+    }
+
+    #[test]
+    fn purge_destructive_actions_only_arm_on_the_first_click() {
+        let (mut app, _rx) = test_app();
+        let _ = update(&mut app, Message::ArmPurgeDeleteRule("ghost".to_string()));
+        assert!(app.is_confirm_armed("purge-rule:ghost"));
+        let _ = update(&mut app, Message::ArmPurgeDeleteSkill("ghost".to_string()));
+        assert!(app.is_confirm_armed("purge-skill:ghost"));
+        let _ = update(&mut app, Message::ArmPurgeClearPrompt);
+        assert!(app.is_confirm_armed("purge-clear-prompt"));
+        // First click never performs the destructive action: `ghost` was not
+        // removed (there is no such rule/skill) and no success toast fired.
+        assert!(app.toast.is_none());
     }
 }

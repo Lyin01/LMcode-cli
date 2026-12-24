@@ -150,10 +150,17 @@ fn view_override(app: &App) -> Element<'_, Message> {
                 .padding([6, 14])
                 .style(theme::terracotta_button(mode))
                 .on_press(Message::PurgeSavePrompt),
-            button(text("清空").size(12.5))
-                .padding([6, 12])
-                .style(theme::ghost_button(mode, false))
-                .on_press(Message::PurgeClearPrompt),
+            button(
+                text(if app.is_confirm_armed("purge-clear-prompt") {
+                    "确认清空?"
+                } else {
+                    "清空"
+                })
+                .size(12.5),
+            )
+            .padding([6, 12])
+            .style(theme::ghost_button(mode, false))
+            .on_press(Message::ArmPurgeClearPrompt),
             space::horizontal(),
         ]
         .spacing(8),
@@ -291,10 +298,17 @@ fn view_rules(app: &App) -> Element<'_, Message> {
                                 .padding([3, 8])
                                 .style(theme::secondary_button(mode))
                                 .on_press(Message::PurgeToggleRule(r.id.clone(), !r.enabled)),
-                            button(text("删除").size(11.5))
-                                .padding([3, 8])
-                                .style(theme::danger_button(mode))
-                                .on_press(Message::PurgeDeleteRule(r.id.clone())),
+                            button(
+                                text(if app.is_confirm_armed(&format!("purge-rule:{}", r.id)) {
+                                    "确认删除?"
+                                } else {
+                                    "删除"
+                                })
+                                .size(11.5),
+                            )
+                            .padding([3, 8])
+                            .style(theme::danger_button(mode))
+                            .on_press(Message::ArmPurgeDeleteRule(r.id.clone())),
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
@@ -354,10 +368,17 @@ fn view_skills(app: &App) -> Element<'_, Message> {
                         row![
                             text(sk.name.as_str()).size(13).color(t.text_primary),
                             space::horizontal(),
-                            button(text("删除").size(11.5))
-                                .padding([3, 8])
-                                .style(theme::danger_button(mode))
-                                .on_press(Message::PurgeDeleteSkill(sk.id.clone())),
+                            button(
+                                text(if app.is_confirm_armed(&format!("purge-skill:{}", sk.id)) {
+                                    "确认删除?"
+                                } else {
+                                    "删除"
+                                })
+                                .size(11.5),
+                            )
+                            .padding([3, 8])
+                            .style(theme::danger_button(mode))
+                            .on_press(Message::ArmPurgeDeleteSkill(sk.id.clone())),
                         ]
                         .align_y(Alignment::Center),
                         text(truncate_chars(&sk.description, 160))

@@ -11,13 +11,19 @@ use crate::theme::ThemeMode;
 
 const MAX_RECENT_PROJECTS: usize = 20;
 
-/// Canonical path key for cross-separator, case-insensitive deduplication on Windows.
+/// Canonical path key for cross-separator deduplication; case-folded only on
+/// Windows, where paths are case-insensitive. On case-sensitive filesystems
+/// `/home/Dev/app` and `/home/dev/app` are distinct projects and must not merge.
 pub fn normalize_project_key(work_dir: &str) -> String {
     let mut norm = work_dir.trim().replace('\\', "/");
     while norm.len() > 3 && norm.ends_with('/') {
         norm.pop();
     }
-    norm.to_ascii_lowercase()
+    if cfg!(windows) {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,5 +191,18 @@ mod tests {
         state.record_project("E:\\repo-b");
         state.record_project("e:/repo-a");
         assert_eq!(state.recent_projects, vec!["e:/repo-a", "E:\\repo-b"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_keys_stay_case_sensitive_off_windows() {
+        assert_ne!(
+            normalize_project_key("/home/Dev/app"),
+            normalize_project_key("/home/dev/app")
+        );
+        let mut state = DesktopState::default();
+        state.record_project("/home/Dev/app");
+        state.record_project("/home/dev/app");
+        assert_eq!(state.recent_projects.len(), 2);
     }
 }

@@ -534,7 +534,12 @@ pub async fn apply_hunk_action(
     Ok(())
 }
 
-pub async fn discard_file(work_dir: &Path, path: &str, is_untracked: bool) -> Result<(), String> {
+pub async fn discard_file(
+    work_dir: &Path,
+    path: &str,
+    original_path: Option<&str>,
+    is_untracked: bool,
+) -> Result<(), String> {
     if is_untracked {
         let target = work_dir.join(path);
         let Ok(meta) = std::fs::symlink_metadata(&target) else {
@@ -544,6 +549,28 @@ pub async fn discard_file(work_dir: &Path, path: &str, is_untracked: bool) -> Re
             std::fs::remove_file(&target).map_err(|err| format!("删除文件失败: {err}"))?;
         } else if meta.is_dir() {
             std::fs::remove_dir_all(&target).map_err(|err| format!("删除目录失败: {err}"))?;
+        }
+        return Ok(());
+    }
+    // Staged rename/copy: `git checkout HEAD -- path` cannot succeed (the new
+    // path is absent from HEAD) and `git checkout -- path` exits 0 without
+    // undoing the rename, so handle it explicitly instead of reporting a
+    // no-op as success.
+    if let Some(orig) = original_path.filter(|orig| !orig.is_empty() && *orig != path) {
+        let (ok, _, stderr) = run_git(work_dir, &["reset", "HEAD", "--", path, orig], None).await?;
+        if !ok {
+            return Err(stderr.trim().to_string());
+        }
+        let (ok_head, _, stderr_head) =
+            run_git(work_dir, &["checkout", "HEAD", "--", orig], None).await?;
+        if !ok_head {
+            return Err(stderr_head.trim().to_string());
+        }
+        // After the unstage the new path is an untracked leftover copy.
+        let target = work_dir.join(path);
+        if target.is_file() {
+            std::fs::remove_file(&target)
+                .map_err(|err| format!("删除重命名目标 {path} 失败: {err}"))?;
         }
         return Ok(());
     }
@@ -726,5 +753,67 @@ mod tests {
         assert!(add_worktree(dir, "-b").await.is_err());
         assert!(add_worktree(dir, "feat\nline2").await.is_err());
         assert!(add_worktree(dir, "a..b").await.is_err());
+    }
+
+    fn git_cli(dir: &Path, args: &[&str]) -> std::process::Output {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git must be installed to run this test")
+    }
+
+    #[tokio::test]
+    async fn discard_file_undoes_a_staged_rename() {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return; // git unavailable on this machine — nothing to verify
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert!(git_cli(dir, &["init", "-q"]).status.success());
+        assert!(
+            git_cli(dir, &["config", "user.email", "test@example.com"])
+                .status
+                .success()
+        );
+        assert!(
+            git_cli(dir, &["config", "user.name", "Test"])
+                .status
+                .success()
+        );
+        std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+        assert!(git_cli(dir, &["add", "a.txt"]).status.success());
+        let commit = git_cli(
+            dir,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"],
+        );
+        assert!(
+            commit.status.success(),
+            "commit failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&commit.stdout),
+            String::from_utf8_lossy(&commit.stderr)
+        );
+        assert!(git_cli(dir, &["mv", "a.txt", "b.txt"]).status.success());
+
+        discard_file(dir, "b.txt", Some("a.txt"), false)
+            .await
+            .expect("discard staged rename");
+
+        let status = git_cli(dir, &["status", "--porcelain"]);
+        assert!(
+            String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+            "working tree must be clean after discarding the rename"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "alpha\n"
+        );
+        assert!(!dir.join("b.txt").exists());
     }
 }
