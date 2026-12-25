@@ -130,6 +130,16 @@ impl Tool for GrepTool {
         super::path_arg_match(arguments, "path", pattern)
     }
 
+    fn matches_rule_for_decision_in(
+        &self,
+        arguments: &serde_json::Value,
+        pattern: &str,
+        is_allow: bool,
+        cwd: &Path,
+    ) -> bool {
+        super::path_arg_match_in(arguments, "path", pattern, is_allow, Some(cwd), true)
+    }
+
     fn declared_file_accesses(
         &self,
         arguments: &serde_json::Value,

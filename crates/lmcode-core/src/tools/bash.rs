@@ -185,37 +185,47 @@ impl Tool for BashTool {
             pid: if has_job_guard { None } else { pid },
         };
 
+        struct AbortOnDrop(Option<tokio::task::JoinHandle<Vec<u8>>>);
+        impl AbortOnDrop {
+            fn take(&mut self) -> Option<tokio::task::JoinHandle<Vec<u8>>> {
+                self.0.take()
+            }
+        }
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                if let Some(handle) = self.0.take() {
+                    handle.abort();
+                }
+            }
+        }
+
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let wait_fut = async {
-            let (out_bytes, err_bytes, status) = tokio::join!(
-                read_bounded_stream(stdout, MAX_OUTPUT_BYTES * 4),
-                read_bounded_stream(stderr, MAX_OUTPUT_BYTES * 4),
-                child.wait(),
-            );
-            let status = status?;
-            Ok::<_, std::io::Error>((out_bytes, err_bytes, status))
-        };
+        let mut out_guard = AbortOnDrop(Some(tokio::spawn(read_bounded_stream(
+            stdout,
+            MAX_OUTPUT_BYTES * 4,
+        ))));
+        let mut err_guard = AbortOnDrop(Some(tokio::spawn(read_bounded_stream(
+            stderr,
+            MAX_OUTPUT_BYTES * 4,
+        ))));
 
-        let (out_bytes, err_bytes, status) =
-            match tokio::time::timeout(Duration::from_millis(timeout_ms), wait_fut).await {
-                Ok(Ok(res)) => {
-                    // On Unix, sweep any backgrounded grandchildren still in
-                    // the shell's process group before returning.
+        let status =
+            match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await {
+                Ok(Ok(status)) => {
+                    // Immediately terminate any backgrounded grandchildren holding
+                    // inherited stdout/stderr pipes so reader tasks hit EOF promptly
+                    // instead of stalling until `timeout_ms`.
+                    tree_guard.disarm();
                     #[cfg(unix)]
                     if let Some(pid) = pid {
-                        tree_guard.disarm();
                         unsafe {
                             libc_kill(-(pid as i32), 9);
                         }
                     }
-                    #[cfg(not(unix))]
-                    {
-                        tree_guard.disarm();
-                        #[cfg(windows)]
-                        drop(job_guard);
-                    }
-                    res
+                    #[cfg(windows)]
+                    drop(job_guard);
+                    status
                 }
                 Ok(Err(error)) => {
                     tree_guard.disarm();
@@ -236,6 +246,30 @@ impl Tool for BashTool {
                     return Err(format!("command timed out after {timeout_ms} ms"));
                 }
             };
+
+        const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+        let out_bytes = match out_guard.take() {
+            Some(mut handle) => match tokio::time::timeout(DRAIN_TIMEOUT, &mut handle).await {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(_)) => Vec::new(),
+                Err(_) => {
+                    handle.abort();
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        let err_bytes = match err_guard.take() {
+            Some(mut handle) => match tokio::time::timeout(DRAIN_TIMEOUT, &mut handle).await {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(_)) => Vec::new(),
+                Err(_) => {
+                    handle.abort();
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
 
         let mut combined = String::new();
         let stdout = String::from_utf8_lossy(&out_bytes);

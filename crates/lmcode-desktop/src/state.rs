@@ -294,6 +294,7 @@ pub struct BackgroundSessionBuffer {
     pub snapshot: SessionSnapshot,
     pub messages: Vec<ChatEntry>,
     pub turn_running: bool,
+    pub turn_start_len: Option<usize>,
     pub step_start_len: Option<usize>,
     pub retry_banner: Option<String>,
     pub pending_approval: Option<PendingApproval>,
@@ -398,6 +399,10 @@ pub enum ChatEntry {
         id: String,
         name: String,
         arguments: String,
+        /// Precomputed concise argument summary (computed once off the render hot path).
+        summary_preview: String,
+        /// Precomputed local file/dir path referenced by the tool arguments.
+        local_path: Option<PathBuf>,
         output: String,
         ok: Option<bool>,
         expanded: bool,
@@ -409,6 +414,29 @@ pub enum ChatEntry {
 }
 
 impl ChatEntry {
+    pub fn new_tool_call(
+        id: String,
+        name: String,
+        arguments: String,
+        output: String,
+        ok: Option<bool>,
+        work_dir: &Path,
+    ) -> Self {
+        let summary_preview = human_tool_summary(&name, &arguments);
+        let local_path =
+            crate::services::open_target::extract_tool_local_path(&name, &arguments, work_dir);
+        Self::ToolCall {
+            id,
+            name,
+            arguments,
+            summary_preview,
+            local_path,
+            output,
+            ok,
+            expanded: false,
+        }
+    }
+
     pub fn from_history(bubble: HistoryBubble, work_dir: &Path) -> Self {
         match bubble.role.as_str() {
             "user" => {
@@ -424,14 +452,14 @@ impl ChatEntry {
                     rolled_back: false,
                 }
             }
-            "tool" => Self::ToolCall {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: bubble.tool_name.unwrap_or_else(|| "Tool".to_string()),
-                arguments: bubble.tool_arguments.unwrap_or_default(),
-                output: bubble.text,
-                ok: bubble.tool_ok,
-                expanded: false,
-            },
+            "tool" => Self::new_tool_call(
+                uuid::Uuid::new_v4().to_string(),
+                bubble.tool_name.unwrap_or_else(|| "Tool".to_string()),
+                bubble.tool_arguments.unwrap_or_default(),
+                bubble.text,
+                bubble.tool_ok,
+                work_dir,
+            ),
             "notice" => Self::Notice {
                 text: bubble.text,
                 is_error: false,
@@ -488,6 +516,49 @@ impl ChatEntry {
             }
         }
     }
+}
+
+/// Compute a concise single-line preview of a tool's JSON arguments once on
+/// creation instead of re-parsing JSON on every Iced redraw frame.
+pub fn human_tool_summary(name: &str, arguments: &str) -> String {
+    let trimmed = arguments.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let pick_str = |keys: &[&str]| -> Option<String> {
+            for k in keys {
+                if let Some(s) = val.get(*k).and_then(|v| v.as_str())
+                    && !s.trim().is_empty()
+                {
+                    return Some(s.trim().to_string());
+                }
+            }
+            None
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("read") || lower.contains("edit") || lower.contains("write") {
+            if let Some(p) = pick_str(&["path", "file_path", "filePath", "target"]) {
+                let short = crate::views::short_dir_name(&p);
+                return crate::views::truncate_display_width(&short, 42);
+            }
+        } else if lower.contains("bash") || lower.contains("shell") || lower.contains("command") {
+            if let Some(cmd) = pick_str(&["command", "cmd", "script"]) {
+                return crate::views::truncate_chars(&cmd, 56);
+            }
+        } else if lower.contains("grep") || lower.contains("glob") || lower.contains("search") {
+            if let Some(pat) = pick_str(&["pattern", "query", "regex", "glob"]) {
+                return crate::views::truncate_chars(&pat, 52);
+            }
+        } else if lower.contains("fetch") || lower.contains("url") {
+            if let Some(u) = pick_str(&["url", "uri"]) {
+                return crate::views::truncate_chars(&u, 56);
+            }
+        } else if let Some(any) = pick_str(&["path", "query", "command", "prompt", "name", "url"]) {
+            return crate::views::truncate_chars(&any, 52);
+        }
+    }
+    crate::views::truncate_chars(trimmed, 56)
 }
 
 #[derive(Debug, Clone)]
@@ -850,6 +921,48 @@ pub enum Message {
     DownloadUpdate,
     UpdateDownloaded(Result<(String, PathBuf), String>),
     InstallUpdate,
+
+    // Text selection & right-click context menu
+    TextSelected(Option<String>),
+    ClearTextSelection,
+    CopySelectedText,
+    OpenTextContextMenu {
+        x: f32,
+        y: f32,
+        selected: Option<String>,
+        all: String,
+    },
+    OpenComposerContextMenu {
+        x: f32,
+        y: f32,
+    },
+    ContextMenuAction(ContextMenuAction),
+    CloseContextMenu,
+    ComposerMenuPaste(Result<String, String>),
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenuEntry {
+    pub label: String,
+    pub shortcut: &'static str,
+    pub action: ContextMenuAction,
+}
+
+#[derive(Debug, Clone)]
+pub enum ContextMenuAction {
+    Copy(String),
+    ComposerCopy,
+    ComposerCut,
+    ComposerPaste,
+    ComposerSelectAll,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub x: f32,
+    pub y: f32,
+    pub entries: Vec<ContextMenuEntry>,
+    pub width: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -880,6 +993,12 @@ pub struct App {
     pub toast: Option<(String, bool)>,
     pub toast_expires_at: Option<Instant>,
     pub copied_feedback: Option<(String, Instant)>,
+    /// Latest transcript selection text (copied by the global Ctrl+C shortcut).
+    pub selected_text: Option<String>,
+    /// Bumped whenever the app clears text selection (Esc, clicking the composer).
+    pub text_clear_seq: u64,
+    /// Transient right-click context menu overlay.
+    pub context_menu: Option<ContextMenuState>,
 
     // Runtime & OS bridges
     pub runtime: RuntimeHandles,
@@ -906,6 +1025,7 @@ pub struct App {
     pub pending_attachments: Vec<PendingAttachment>,
     pub turn_running: bool,
     pub switching_session: bool,
+    pub turn_start_len: Option<usize>,
     pub step_start_len: Option<usize>,
     pub retry_banner: Option<String>,
     pub pending_approval: Option<PendingApproval>,
@@ -1018,6 +1138,7 @@ pub struct App {
     pub config_load_error: Option<String>,
     pub raw_config_editor: text_editor::Content,
     pub raw_config_saved_text: String,
+    pub raw_config_dirty: bool,
     pub raw_config_save_error: Option<String>,
     pub provider_id_input: String,
     pub provider_type_input: String,

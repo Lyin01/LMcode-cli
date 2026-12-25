@@ -85,17 +85,16 @@ impl ChatProvider for ResponsesProvider {
         );
         let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
 
-        let mut request = self
-            .client
-            .post(&url)
-            .header("accept", "text/event-stream")
-            .json(&body);
+        let mut headers = reqwest::header::HeaderMap::new();
+        super::set_header(&mut headers, "accept", "text/event-stream");
         if let Some(api_key) = options.api_key.as_deref().or(self.api_key.as_deref()) {
-            request = request.bearer_auth(api_key);
+            super::set_header(&mut headers, "authorization", &format!("Bearer {api_key}"));
         }
-        for (name, value) in self.headers.iter().chain(options.headers.iter()) {
-            request = request.header(name, value);
-        }
+        super::apply_headers(
+            &mut headers,
+            self.headers.iter().chain(options.headers.iter()),
+        );
+        let request = self.client.post(&url).headers(headers).json(&body);
 
         let response = request.send().await?;
         let status = response.status();
@@ -120,9 +119,17 @@ struct StreamState {
     utf8: crate::sse::Utf8StreamDecoder,
     parser: SseParser,
     pending: VecDeque<Result<StreamedMessagePart, LlmError>>,
-    /// Output indices for which function_call arguments have already been emitted
+    /// Slots for which a `ToolCall` header has already been emitted via `.added`.
+    tool_calls_added: std::collections::HashSet<u64>,
+    /// Slots for which function_call arguments have already been emitted
     /// via `.added` or `.delta`, so `.done` only backfills missing arguments.
     tool_args_emitted: std::collections::HashSet<u64>,
+    /// `call_id` / `item_id` -> assigned slot (for gateways omitting `output_index`).
+    tool_call_id_to_slot: HashMap<String, u64>,
+    /// Most recent function_call slot when neither `output_index` nor id is present.
+    last_tool_slot: Option<u64>,
+    /// Synthetic slot counter used only when `output_index` is absent.
+    next_synthetic_slot: u64,
     finished: bool,
     summary: Arc<Mutex<StreamSummary>>,
 }
@@ -136,7 +143,11 @@ fn build_parts_stream(
         utf8: crate::sse::Utf8StreamDecoder::new(),
         parser: SseParser::new(),
         pending: VecDeque::new(),
+        tool_calls_added: std::collections::HashSet::new(),
         tool_args_emitted: std::collections::HashSet::new(),
+        tool_call_id_to_slot: HashMap::new(),
+        last_tool_slot: None,
+        next_synthetic_slot: 10_000,
         finished: false,
         summary,
     };
@@ -184,6 +195,57 @@ fn build_parts_stream(
     }))
 }
 
+fn alloc_responses_slot(
+    state: &mut StreamState,
+    output_index: Option<u64>,
+    call_id: Option<&str>,
+    item_id: Option<&str>,
+) -> u64 {
+    let slot = match output_index {
+        Some(idx) => idx,
+        None => {
+            while state.tool_calls_added.contains(&state.next_synthetic_slot)
+                || state.tool_args_emitted.contains(&state.next_synthetic_slot)
+            {
+                state.next_synthetic_slot = state.next_synthetic_slot.saturating_add(1);
+            }
+            let idx = state.next_synthetic_slot;
+            state.next_synthetic_slot = state.next_synthetic_slot.saturating_add(1);
+            idx
+        }
+    };
+    if let Some(cid) = call_id.filter(|s| !s.is_empty()) {
+        state.tool_call_id_to_slot.insert(cid.to_string(), slot);
+    }
+    if let Some(iid) = item_id.filter(|s| !s.is_empty()) {
+        state.tool_call_id_to_slot.insert(iid.to_string(), slot);
+    }
+    state.last_tool_slot = Some(slot);
+    slot
+}
+
+fn lookup_responses_slot(
+    state: &StreamState,
+    output_index: Option<u64>,
+    call_id: Option<&str>,
+    item_id: Option<&str>,
+) -> Option<u64> {
+    if let Some(idx) = output_index {
+        return Some(idx);
+    }
+    if let Some(cid) = call_id.filter(|s| !s.is_empty())
+        && let Some(&slot) = state.tool_call_id_to_slot.get(cid)
+    {
+        return Some(slot);
+    }
+    if let Some(iid) = item_id.filter(|s| !s.is_empty())
+        && let Some(&slot) = state.tool_call_id_to_slot.get(iid)
+    {
+        return Some(slot);
+    }
+    state.last_tool_slot
+}
+
 fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
     let data = event.data.trim();
     if data.is_empty() {
@@ -224,15 +286,19 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
         "response.output_item.added" => {
             let item = &value["item"];
             if item["type"] == "function_call" {
-                let output_index = value["output_index"].as_u64();
+                let slot = alloc_responses_slot(
+                    state,
+                    value["output_index"].as_u64(),
+                    item["call_id"].as_str(),
+                    item["id"].as_str(),
+                );
                 let initial_args = item["arguments"]
                     .as_str()
                     .filter(|arguments| !arguments.is_empty())
                     .map(str::to_string);
-                if initial_args.is_some()
-                    && let Some(idx) = output_index
-                {
-                    state.tool_args_emitted.insert(idx);
+                state.tool_calls_added.insert(slot);
+                if initial_args.is_some() {
+                    state.tool_args_emitted.insert(slot);
                 }
                 state
                     .pending
@@ -241,40 +307,49 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
                         name: item["name"].as_str().unwrap_or_default().to_string(),
                         arguments: initial_args,
                         thought_signature: None,
-                        // Parallel calls get distinct output indices; deltas
-                        // route by the same key.
-                        stream_index: output_index,
+                        // Parallel calls get distinct slots; deltas route by the same key.
+                        stream_index: Some(slot),
                     })));
             }
         }
         "response.function_call_arguments.delta" => {
             if let Some(delta) = value["delta"].as_str().filter(|delta| !delta.is_empty()) {
-                let output_index = value["output_index"].as_u64();
-                if let Some(idx) = output_index {
+                let slot = lookup_responses_slot(
+                    state,
+                    value["output_index"].as_u64(),
+                    value["call_id"].as_str(),
+                    value["item_id"].as_str(),
+                );
+                if let Some(idx) = slot {
                     state.tool_args_emitted.insert(idx);
                 }
                 state
                     .pending
                     .push_back(Ok(StreamedMessagePart::ToolCallDelta {
                         arguments_part: Some(delta.to_string()),
-                        index: output_index,
+                        index: slot,
                     }));
             }
         }
         "response.function_call_arguments.done" => {
-            let output_index = value["output_index"].as_u64();
-            let already = output_index.is_some_and(|idx| state.tool_args_emitted.contains(&idx));
+            let slot = lookup_responses_slot(
+                state,
+                value["output_index"].as_u64(),
+                value["call_id"].as_str(),
+                value["item_id"].as_str(),
+            );
+            let already = slot.is_some_and(|idx| state.tool_args_emitted.contains(&idx));
             if !already
                 && let Some(args) = value["arguments"].as_str().filter(|args| !args.is_empty())
             {
-                if let Some(idx) = output_index {
+                if let Some(idx) = slot {
                     state.tool_args_emitted.insert(idx);
                 }
                 state
                     .pending
                     .push_back(Ok(StreamedMessagePart::ToolCallDelta {
                         arguments_part: Some(args.to_string()),
-                        index: output_index,
+                        index: slot,
                     }));
             }
         }
@@ -295,20 +370,49 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
                         provider: Some("openai-responses".to_string()),
                     })));
             } else if item["type"] == "function_call" {
-                let output_index = value["output_index"].as_u64();
-                let already =
-                    output_index.is_some_and(|idx| state.tool_args_emitted.contains(&idx));
-                if !already
-                    && let Some(args) = item["arguments"].as_str().filter(|args| !args.is_empty())
-                {
-                    if let Some(idx) = output_index {
-                        state.tool_args_emitted.insert(idx);
+                let existing_slot = lookup_responses_slot(
+                    state,
+                    value["output_index"].as_u64(),
+                    item["call_id"].as_str(),
+                    item["id"].as_str(),
+                );
+                let was_added = existing_slot.is_some_and(|s| state.tool_calls_added.contains(&s));
+                let args = item["arguments"]
+                    .as_str()
+                    .filter(|args| !args.is_empty())
+                    .map(str::to_string);
+                if !was_added {
+                    // Gateway skipped `response.output_item.added` and materialized
+                    // the call only in `.done`: emit a full ToolCall header+args.
+                    let slot = alloc_responses_slot(
+                        state,
+                        value["output_index"].as_u64(),
+                        item["call_id"].as_str(),
+                        item["id"].as_str(),
+                    );
+                    state.tool_calls_added.insert(slot);
+                    if args.is_some() {
+                        state.tool_args_emitted.insert(slot);
                     }
                     state
                         .pending
+                        .push_back(Ok(StreamedMessagePart::ToolCall(ToolCall {
+                            id: item["call_id"].as_str().unwrap_or_default().to_string(),
+                            name: item["name"].as_str().unwrap_or_default().to_string(),
+                            arguments: args,
+                            thought_signature: None,
+                            stream_index: Some(slot),
+                        })));
+                } else if let Some(slot) = existing_slot
+                    && !state.tool_args_emitted.contains(&slot)
+                    && let Some(args) = args
+                {
+                    state.tool_args_emitted.insert(slot);
+                    state
+                        .pending
                         .push_back(Ok(StreamedMessagePart::ToolCallDelta {
-                            arguments_part: Some(args.to_string()),
-                            index: output_index,
+                            arguments_part: Some(args),
+                            index: Some(slot),
                         }));
                 }
             }
@@ -691,5 +795,48 @@ mod tests {
         );
         assert!(gpt4o.get("reasoning").is_none());
         assert!(gpt4o.get("include").is_none());
+    }
+
+    #[test]
+    fn missing_output_index_does_not_duplicate_args_and_done_only_call_is_emitted() {
+        let mut state = StreamState {
+            byte_stream: Box::pin(futures_util::stream::empty()),
+            utf8: crate::sse::Utf8StreamDecoder::new(),
+            parser: SseParser::new(),
+            pending: VecDeque::new(),
+            tool_calls_added: std::collections::HashSet::new(),
+            tool_args_emitted: std::collections::HashSet::new(),
+            tool_call_id_to_slot: HashMap::new(),
+            last_tool_slot: None,
+            next_synthetic_slot: 10_000,
+            finished: false,
+            summary: Arc::new(Mutex::new(StreamSummary::default())),
+        };
+        let events = [
+            // Call 1 omits `output_index`, streams delta + `.done` + `output_item.done`.
+            r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"item_1","call_id":"call_1","name":"Read","arguments":""}}"#,
+            r#"{"type":"response.function_call_arguments.delta","item_id":"item_1","delta":"{\"path\":\"a.rs\"}"}"#,
+            r#"{"type":"response.function_call_arguments.done","item_id":"item_1","arguments":"{\"path\":\"a.rs\"}"}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"item_1","call_id":"call_1","name":"Read","arguments":"{\"path\":\"a.rs\"}"}}"#,
+            // Call 2 skips `.added` completely and only appears in `output_item.done`.
+            r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"item_2","call_id":"call_2","name":"Bash","arguments":"{\"command\":\"ls\"}"}}"#,
+        ];
+        for data in events {
+            handle_sse_event(
+                &mut state,
+                &SseEvent {
+                    event: None,
+                    data: data.to_string(),
+                },
+            );
+        }
+        let parts: Vec<_> = state.pending.drain(..).map(Result::unwrap).collect();
+        let (_, calls) = crate::generate::assemble_parts(parts);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].arguments.as_deref(), Some("{\"path\":\"a.rs\"}"));
+        assert_eq!(calls[1].id, "call_2");
+        assert_eq!(calls[1].name, "Bash");
+        assert_eq!(calls[1].arguments.as_deref(), Some("{\"command\":\"ls\"}"));
     }
 }

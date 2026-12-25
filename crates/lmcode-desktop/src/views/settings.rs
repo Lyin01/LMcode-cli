@@ -2370,7 +2370,7 @@ fn view_raw_config(app: &App) -> Element<'_, Message> {
     let mode = app.theme_mode;
     let t = theme::tokens(mode);
     let cfg_path = default_config_path();
-    let is_dirty = app.raw_config_editor.text() != app.raw_config_saved_text;
+    let is_dirty = app.raw_config_dirty;
 
     let mut top_row = row![
         icons::icon(icons::FILE_CODE, 14.5, t.text_muted),

@@ -321,6 +321,14 @@ fn mcp_tool_policy_allow_or_ask(
     }
 }
 
+fn is_active_plan_file(access_path: &str, state: &PermissionState) -> bool {
+    state.plan_active
+        && state
+            .plan_file
+            .as_deref()
+            .is_some_and(|plan| paths_equal(access_path, plan, state))
+}
+
 fn file_sandbox(
     request: &PermissionRequest<'_>,
     state: &PermissionState,
@@ -351,6 +359,9 @@ fn file_sandbox(
     }
     let base = crate::permission::canonicalize_for_containment(&state.cwd);
     let outside = writes.iter().any(|access| {
+        if is_active_plan_file(&access.path, state) {
+            return false;
+        }
         let resolved = resolve_against(&access.path, &state.cwd);
         let candidate = crate::permission::canonicalize_for_containment(&resolved);
         !is_within_directory(&candidate, &base, state.windows_paths)
@@ -413,6 +424,9 @@ fn cwd_outside_write_ask(
     }
     let base = crate::permission::canonicalize_for_containment(&state.cwd);
     let outside = write_accesses(request).iter().any(|access| {
+        if is_active_plan_file(&access.path, state) {
+            return false;
+        }
         let resolved = resolve_against(&access.path, &state.cwd);
         let canonical = crate::permission::canonicalize_for_containment(&resolved);
         !is_within_directory(&canonical, &base, state.windows_paths)
@@ -591,11 +605,16 @@ fn write_accesses<'a>(request: &'a PermissionRequest<'a>) -> Vec<&'a FileAccess>
 }
 
 fn paths_equal(access: &str, plan: &str, state: &PermissionState) -> bool {
-    if access == plan {
-        return true;
-    }
-    let left = lexical_normalize(&resolve_against(access, &state.cwd), state.windows_paths);
-    let right = lexical_normalize(&resolve_against(plan, &state.cwd), state.windows_paths);
+    let left_resolved = resolve_against(access, &state.cwd);
+    let right_resolved = resolve_against(plan, &state.cwd);
+    let left = lexical_normalize(
+        &crate::permission::canonicalize_for_containment(&left_resolved),
+        state.windows_paths,
+    );
+    let right = lexical_normalize(
+        &crate::permission::canonicalize_for_containment(&right_resolved),
+        state.windows_paths,
+    );
     left == right
 }
 
@@ -1146,6 +1165,53 @@ mod tests {
             )
             .kind,
             PermissionOutcome::Approve
+        );
+    }
+
+    #[test]
+    fn windows_drive_relative_paths_still_trigger_sensitive_and_git_guards() {
+        assert!(crate::permission::is_sensitive_file("C:.env"));
+        assert!(crate::permission::is_sensitive_file("E:.env.local::$DATA"));
+        assert!(crate::permission::is_sensitive_file("D:id_rsa"));
+        assert!(crate::permission::is_sensitive_path(
+            "E:.git/hooks/pre-commit"
+        ));
+        assert!(has_git_segment("E:.git/hooks/pre-commit"));
+        assert!(has_git_segment(r"C:.git\config"));
+        assert!(!has_git_segment("C:/repo/src/main.rs"));
+    }
+
+    #[test]
+    fn plan_mode_allows_plan_file_under_workspace_write_sandbox_but_not_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let plan_dir = tmp.path().join("plans");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&plan_dir).unwrap();
+        let plan_file = plan_dir.join("plan-1.md");
+
+        let accesses = vec![FileAccess::new(
+            plan_file.to_string_lossy().into_owned(),
+            FileOperation::Write,
+        )];
+        let req = request("Write", &accesses, false);
+
+        let mut ws_state = state(PermissionMode::Manual, FileSandboxMode::WorkspaceWrite);
+        ws_state.cwd = workspace.to_string_lossy().into_owned();
+        ws_state.plan_active = true;
+        ws_state.plan_file = Some(plan_file.to_string_lossy().into_owned());
+        assert_eq!(
+            decide(&req, &ws_state).kind,
+            PermissionOutcome::Approve,
+            "WorkspaceWrite sandbox must allow writing the active plan file"
+        );
+
+        let mut ro_state = ws_state;
+        ro_state.sandbox = FileSandboxMode::ReadOnly;
+        assert_eq!(
+            decide(&req, &ro_state).kind,
+            PermissionOutcome::Deny,
+            "ReadOnly sandbox must remain strict even in plan mode"
         );
     }
 }

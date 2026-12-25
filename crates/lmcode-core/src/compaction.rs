@@ -246,6 +246,15 @@ impl CompactionPipeline {
         used + self.estimate_turn_growth() >= self.max_context_tokens
     }
 
+    /// Clamp `micro_cutoff` whenever history shrinks (e.g. turn rollback or undo)
+    /// so freshly produced tool results are never immediately wiped by a stale
+    /// high-water cutoff.
+    pub fn on_history_truncated(&mut self, new_len: usize) {
+        self.micro_cutoff = self
+            .micro_cutoff
+            .min(new_len.saturating_sub(MICRO_KEEP_RECENT));
+    }
+
     /// Project the message list for the model: advance the micro cutoff when
     /// the trigger fires (with hysteresis batching to preserve KV prompt cache
     /// prefixes across consecutive turns), then replace old tool results with
@@ -256,6 +265,7 @@ impl CompactionPipeline {
         const CUTOFF_STEP_BATCH: usize = 16;
         const CUTOFF_MIN_SAVINGS_TOKENS: u64 = 20_000;
 
+        self.on_history_truncated(messages.len());
         let used = estimate_tokens_for_messages(messages);
         if self.should_micro(used) {
             let candidate = messages.len().saturating_sub(MICRO_KEEP_RECENT);
@@ -629,5 +639,32 @@ mod tests {
             Message::assistant(vec![], vec![]),
         ];
         assert_eq!(CompactionPipeline::plan_manual_split(&two_turns), Some(4));
+    }
+
+    #[test]
+    fn micro_cutoff_clamps_after_rollback_so_fresh_tool_results_survive() {
+        let mut pipeline = CompactionPipeline::new(2_000, 100);
+        let big_tool_body = "x".repeat(800);
+        let mut long_history = Vec::new();
+        for i in 0..45 {
+            long_history.push(Message::tool_result(
+                format!("call-{i}"),
+                big_tool_body.clone(),
+            ));
+        }
+        let _ = pipeline.apply_micro(&long_history);
+        assert!(pipeline.micro_cutoff() >= 25);
+
+        // Simulate a turn rollback shrinking history to 22 messages, then appending a fresh tool result.
+        let mut shorter: Vec<Message> = long_history.into_iter().take(21).collect();
+        let fresh_body = format!("FRESH_RESULT_{}", "y".repeat(600));
+        shorter.push(Message::tool_result("fresh", fresh_body.clone()));
+        pipeline.on_history_truncated(shorter.len());
+        let projected = pipeline.apply_micro(&shorter);
+        assert_eq!(
+            projected.last().unwrap().text(),
+            fresh_body,
+            "fresh tool output after rollback must never be cleared by stale micro_cutoff"
+        );
     }
 }

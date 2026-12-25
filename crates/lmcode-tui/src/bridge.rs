@@ -498,15 +498,18 @@ pub fn spawn_agent_worker_with_config(
                     emit_mcp_status(&events, &mcp);
                 }
                 AgentCommand::McpToggle(name) => {
-                    let prefix = format!("mcp__{name}__");
-                    let connected = agent
-                        .tool_names()
-                        .iter()
-                        .any(|tool| tool.starts_with(&prefix));
+                    let connected = mcp.statuses().iter().any(|s| {
+                        s.name == name && s.status == lmcode_core::mcp_manager::McpStatus::Connected
+                    });
                     let outcome = if connected {
+                        let registered_names: Vec<String> = mcp
+                            .tools_for(&name)
+                            .into_iter()
+                            .map(|tool| tool.name().to_string())
+                            .collect();
                         match mcp.disable(&name).await {
                             Ok(()) => {
-                                agent.remove_tools_by_prefix(&prefix);
+                                agent.remove_tools_by_names(&registered_names);
                                 Ok(format!("{name} disabled"))
                             }
                             Err(error) => Err(error.to_string()),
@@ -515,6 +518,9 @@ pub fn spawn_agent_worker_with_config(
                         match mcp.enable(&name).await {
                             Ok(tools) => {
                                 let count = tools.len();
+                                let new_names: Vec<String> =
+                                    tools.iter().map(|t| t.name().to_string()).collect();
+                                agent.remove_tools_by_names(&new_names);
                                 agent.extend_tools(tools);
                                 Ok(format!("{name} enabled · {count} tool(s)"))
                             }
@@ -537,10 +543,14 @@ pub fn spawn_agent_worker_with_config(
                     let _ = events.send(AgentEvent::McpUpdated { servers });
                 }
                 AgentCommand::McpUninstall(name) => {
-                    let prefix = format!("mcp__{name}__");
+                    let registered_names: Vec<String> = mcp
+                        .tools_for(&name)
+                        .into_iter()
+                        .map(|tool| tool.name().to_string())
+                        .collect();
                     match mcp.uninstall(&name).await {
                         Ok(path) => {
-                            agent.remove_tools_by_prefix(&prefix);
+                            agent.remove_tools_by_names(&registered_names);
                             let _ = events.send(AgentEvent::Notice(format!(
                                 "uninstalled {name} from {}",
                                 path.display()

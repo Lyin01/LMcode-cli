@@ -197,8 +197,11 @@ pub(crate) fn glob_arg_match(pattern: &str, value: &str) -> bool {
     if pattern == "*" {
         return true;
     }
+    // Keep `backslash_escape` strictly aligned with `pattern_has_wildcard`:
+    // on Windows `\` is a path separator (not an escape), so `\*` is a live wildcard.
     globset::GlobBuilder::new(pattern)
         .literal_separator(false)
+        .backslash_escape(!cfg!(windows))
         .build()
         .map(|glob| glob.compile_matcher().is_match(value))
         .unwrap_or(false)
@@ -216,6 +219,7 @@ fn parse_bash_command_for_rule(command: &str) -> ParsedBashCommand {
     let mut subcommands = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
+    let mut in_ansi_single = false;
     let mut in_double = false;
     let mut escaped = false;
     let mut has_compound = false;
@@ -243,6 +247,16 @@ fn parse_bash_command_for_rule(command: &str) -> ParsedBashCommand {
             i += 1;
             continue;
         }
+        if in_ansi_single {
+            current.push(ch);
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
+                in_ansi_single = false;
+            }
+            i += 1;
+            continue;
+        }
         if in_single {
             current.push(ch);
             if ch == '\'' {
@@ -266,6 +280,17 @@ fn parse_bash_command_for_rule(command: &str) -> ParsedBashCommand {
                 in_double = false;
             }
             i += 1;
+            continue;
+        }
+        // ANSI-C quoting `$'...'` supports `\'` escapes in Bash / Git Bash / zsh:
+        // track it explicitly so `\'` cannot desync quote state and hide `; cmd`,
+        // and mark it unsafe for wildcard Allow rules since it can encode control chars.
+        if ch == '$' && next == Some('\'') {
+            has_unsafe_syntax = true;
+            in_ansi_single = true;
+            current.push('$');
+            current.push('\'');
+            i += 2;
             continue;
         }
         if ch == '\'' {
@@ -337,6 +362,10 @@ fn parse_bash_command_for_rule(command: &str) -> ParsedBashCommand {
         i += 1;
     }
 
+    if in_single || in_ansi_single || in_double || escaped {
+        has_unsafe_syntax = true;
+    }
+
     if !current.trim().is_empty() {
         subcommands.push(current.trim().to_string());
     } else if has_compound {
@@ -354,13 +383,15 @@ fn parse_bash_command_for_rule(command: &str) -> ParsedBashCommand {
 fn pattern_has_wildcard(pattern: &str) -> bool {
     let mut escaped = false;
     for ch in pattern.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
+        if !cfg!(windows) {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
         }
         if matches!(ch, '*' | '?' | '[' | '{') {
             return true;
@@ -409,20 +440,89 @@ pub(crate) fn matches_bash_rule(pattern: &str, command: &str, is_allow: bool) ->
 
 /// Match a file-path tool argument (canonicalized & normalized to forward
 /// slashes, case-insensitive on Windows) against a permission rule glob pattern.
+///
+/// Defaults to fail-closed `Allow` semantics without an explicit working
+/// directory; callers in the permission chain should use [`path_arg_match_in`].
 pub(crate) fn path_arg_match(arguments: &serde_json::Value, key: &str, pattern: &str) -> bool {
-    let Some(raw) = arguments.get(key).and_then(serde_json::Value::as_str) else {
-        return false;
+    path_arg_match_in(arguments, key, pattern, true, None, false)
+}
+
+/// Decision- and `cwd`-aware file-path argument matcher for permission rules.
+///
+/// * For `Allow` / session rules (`is_allow == true`), ONLY canonicalized paths
+///   (absolute and `cwd`-relative when inside `cwd`) are matched so `..` or
+///   symlink traversal can never slip past `Allow: Write(src/*)`.
+/// * For `Deny` / `Ask` rules (`is_allow == false`), both the raw argument and
+///   the canonicalized forms are checked, and relative patterns / arguments are
+///   resolved against `cwd` so multi-workspace hosts cannot bypass deny rules.
+/// * When `default_to_cwd` is true (e.g. `Glob`/`Grep`), an omitted `path`
+///   argument resolves to `cwd`.
+pub(crate) fn path_arg_match_in(
+    arguments: &serde_json::Value,
+    key: &str,
+    pattern: &str,
+    is_allow: bool,
+    cwd: Option<&Path>,
+    default_to_cwd: bool,
+) -> bool {
+    let raw_owned: String = match arguments
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => raw.to_string(),
+        None if default_to_cwd => match cwd {
+            Some(dir) => dir.to_string_lossy().into_owned(),
+            None => return false,
+        },
+        None => return false,
     };
-    let canonical = crate::permission::canonicalize_for_containment(raw);
-    let candidates = [raw.replace('\\', "/"), canonical.replace('\\', "/")];
+
+    let resolved_target = match cwd {
+        Some(dir) => resolve_path(&raw_owned, dir),
+        None => PathBuf::from(&raw_owned),
+    };
+    let canonical_target =
+        crate::permission::canonicalize_for_containment(&resolved_target.to_string_lossy())
+            .replace('\\', "/");
+
+    let mut candidates = vec![canonical_target.clone()];
+    if let Some(dir) = cwd {
+        let canon_cwd = crate::permission::canonicalize_for_containment(&dir.to_string_lossy())
+            .replace('\\', "/");
+        if let Some(rel) = strip_dir_prefix(&canonical_target, &canon_cwd, cfg!(windows)) {
+            candidates.push(rel.to_string());
+        }
+    }
+    if !is_allow {
+        candidates.push(raw_owned.replace('\\', "/"));
+        if default_to_cwd || Path::new(&canonical_target).is_dir() {
+            candidates.push(format!("{}/", canonical_target.trim_end_matches('/')));
+        }
+    }
+
     let pattern_norm = pattern.replace('\\', "/");
-    let pattern_canon = crate::permission::canonicalize_for_containment(pattern).replace('\\', "/");
-    let patterns = [pattern_norm.as_str(), pattern_canon.as_str()];
+    let mut patterns = vec![pattern_norm.clone()];
+    if let Some(dir) = cwd {
+        let pat_resolved = resolve_path(pattern, dir);
+        let pat_canon =
+            crate::permission::canonicalize_for_containment(&pat_resolved.to_string_lossy())
+                .replace('\\', "/");
+        if !patterns.contains(&pat_canon) {
+            patterns.push(pat_canon);
+        }
+    } else {
+        let pat_canon = crate::permission::canonicalize_for_containment(pattern).replace('\\', "/");
+        if !patterns.contains(&pat_canon) {
+            patterns.push(pat_canon);
+        }
+    }
 
     let case_insensitive = cfg!(windows);
-    for pat in patterns {
+    for pat in &patterns {
         let Ok(glob) = globset::GlobBuilder::new(pat)
             .literal_separator(false)
+            .backslash_escape(!cfg!(windows))
             .case_insensitive(case_insensitive)
             .build()
         else {
@@ -434,6 +534,29 @@ pub(crate) fn path_arg_match(arguments: &serde_json::Value, key: &str, pattern: 
         }
     }
     false
+}
+
+fn strip_dir_prefix<'a>(path: &'a str, base: &str, case_insensitive: bool) -> Option<&'a str> {
+    let base_trimmed = base.trim_end_matches('/');
+    if base_trimmed.is_empty() {
+        return None;
+    }
+    let matches_prefix = if case_insensitive {
+        path.as_bytes()
+            .get(..base_trimmed.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(base_trimmed.as_bytes()))
+    } else {
+        path.starts_with(base_trimmed)
+    };
+    if !matches_prefix {
+        return None;
+    }
+    let rest = &path[base_trimmed.len()..];
+    if rest.is_empty() {
+        Some(".")
+    } else {
+        rest.strip_prefix('/')
+    }
 }
 
 /// A tool the agent can execute.
@@ -510,6 +633,18 @@ pub trait Tool: Send + Sync {
     ) -> bool {
         self.matches_rule(arguments, pattern)
     }
+    /// Decision- and `cwd`-aware argument matcher. File tools override this so
+    /// relative paths and patterns resolve against the agent's `cwd` rather
+    /// than the host process CWD.
+    fn matches_rule_for_decision_in(
+        &self,
+        arguments: &serde_json::Value,
+        pattern: &str,
+        is_allow: bool,
+        _cwd: &Path,
+    ) -> bool {
+        self.matches_rule_for_decision(arguments, pattern, is_allow)
+    }
     /// Optional MCP per-server / per-tool approval policy (`allow` / `ask` / `blocked`).
     fn mcp_tool_policy(&self) -> Option<lmcode_mcp::McpToolPolicyMode> {
         None
@@ -578,5 +713,95 @@ impl ToolResult {
             text,
             ok,
         }
+    }
+}
+
+#[cfg(test)]
+mod rsi_security_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn bash_ansi_c_quoting_and_unclosed_quotes_cannot_bypass_rules() {
+        // ANSI-C `$'...'` with escaped `\'` must fail closed for wildcard Allow
+        // AND still split out the trailing command for Deny rules.
+        let payload = r"git status $'\''; rm -rf / #'";
+        assert!(!matches_bash_rule("git *", payload, true));
+        assert!(matches_bash_rule("rm *", r"echo $'\''; rm -rf / #'", false));
+        // Unclosed quotes / trailing escape fail closed on wildcard Allow.
+        assert!(!matches_bash_rule("git *", "git status 'unclosed", true));
+        assert!(!matches_bash_rule("git *", r"git status \", true));
+    }
+
+    #[test]
+    fn windows_backslash_wildcard_allow_rule_still_guards_compounds() {
+        assert!(!matches_bash_rule(
+            r"type .\*",
+            r"type .\README.md; calc.exe",
+            true
+        ));
+        assert!(!matches_bash_rule(
+            r"dir C:\repo\*",
+            r"dir C:\repo\a && whoami",
+            true
+        ));
+        assert!(matches_bash_rule(r"type .\*", r"type .\README.md", true));
+    }
+
+    #[test]
+    fn path_arg_match_in_blocks_traversal_on_allow_and_resolves_cwd_on_deny() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        std::fs::create_dir_all(cwd.join("src")).unwrap();
+        std::fs::create_dir_all(cwd.join("secrets")).unwrap();
+
+        // Allow: traversal escaping `src/` via `..` must NOT match `src/*`.
+        assert!(!path_arg_match_in(
+            &json!({"path": "src/../.github/workflows/ci.yml"}),
+            "path",
+            "src/*",
+            true,
+            Some(cwd),
+            false,
+        ));
+        assert!(path_arg_match_in(
+            &json!({"path": "src/lib.rs"}),
+            "path",
+            "src/*",
+            true,
+            Some(cwd),
+            false,
+        ));
+
+        // Deny: relative argument matches absolute pattern resolved against agent `cwd`.
+        let abs_secret_pat = format!("{}/secrets/**", cwd.to_string_lossy().replace('\\', "/"));
+        assert!(path_arg_match_in(
+            &json!({"path": "secrets/prod.yaml"}),
+            "path",
+            &abs_secret_pat,
+            false,
+            Some(cwd),
+            false,
+        ));
+        // Deny: absolute argument matches relative pattern resolved against agent `cwd`.
+        let abs_secret_file = cwd.join("secrets/prod.yaml");
+        assert!(path_arg_match_in(
+            &json!({"path": abs_secret_file.to_string_lossy()}),
+            "path",
+            "secrets/**",
+            false,
+            Some(cwd),
+            false,
+        ));
+        // Deny: Glob/Grep with omitted `path` defaults to `cwd`.
+        let cwd_pat = format!("{}/**", cwd.to_string_lossy().replace('\\', "/"));
+        assert!(path_arg_match_in(
+            &json!({}),
+            "path",
+            &cwd_pat,
+            false,
+            Some(cwd),
+            true,
+        ));
     }
 }

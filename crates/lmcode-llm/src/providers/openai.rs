@@ -91,17 +91,16 @@ impl ChatProvider for OpenAiChatProvider {
         );
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
 
-        let mut request = self
-            .client
-            .post(&url)
-            .header("accept", "text/event-stream")
-            .json(&body);
+        let mut headers = reqwest::header::HeaderMap::new();
+        super::set_header(&mut headers, "accept", "text/event-stream");
         if let Some(api_key) = options.api_key.as_deref().or(self.api_key.as_deref()) {
-            request = request.bearer_auth(api_key);
+            super::set_header(&mut headers, "authorization", &format!("Bearer {api_key}"));
         }
-        for (name, value) in self.headers.iter().chain(options.headers.iter()) {
-            request = request.header(name, value);
-        }
+        super::apply_headers(
+            &mut headers,
+            self.headers.iter().chain(options.headers.iter()),
+        );
+        let request = self.client.post(&url).headers(headers).json(&body);
 
         let response = request.send().await?;
         let status = response.status();
@@ -141,6 +140,12 @@ struct StreamState {
     /// Emitted slot index -> emitted tool call ID (used to detect distinct
     /// parallel calls when OpenAI-compatible gateways omit or reuse `index`).
     emitted_tool_calls: HashMap<u64, String>,
+    /// Wire `delta.index` -> latest active internal slot (so continuations
+    /// without `id` keep routing to a remapped synthetic slot).
+    wire_index_map: HashMap<u64, u64>,
+    /// Non-empty tool call `id` -> assigned internal slot (so continuations
+    /// that repeat `id` on a collided wire index never spawn phantom calls).
+    id_to_slot: HashMap<String, u64>,
     /// Most recently active slot for providers that omit `delta.index` on continuations.
     last_tool_index: Option<u64>,
     /// Monotonic counter for synthetic slot indices when wire indices collide or are absent.
@@ -170,6 +175,8 @@ pub(crate) fn build_parts_stream_with_key(
         pending: VecDeque::new(),
         pending_tool_calls: HashMap::new(),
         emitted_tool_calls: HashMap::new(),
+        wire_index_map: HashMap::new(),
+        id_to_slot: HashMap::new(),
         last_tool_index: None,
         next_synthetic_index: 1,
         finished: false,
@@ -239,7 +246,32 @@ fn handle_sse_data(state: &mut StreamState, data: &str) {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| error.to_string());
-        state.pending.push_back(Err(LlmError::Stream(message)));
+        let code_num = error
+            .get("code")
+            .and_then(Value::as_u64)
+            .or_else(|| error.get("status").and_then(Value::as_u64))
+            .and_then(|v| u16::try_from(v).ok());
+        let code_str = error
+            .get("code")
+            .and_then(Value::as_str)
+            .or_else(|| error.get("type").and_then(Value::as_str))
+            .map(|s| s.to_ascii_lowercase());
+        let mapped_status = code_num.or(match code_str.as_deref() {
+            Some("rate_limit_exceeded" | "rate_limit_error" | "too_many_requests") => Some(429),
+            Some("overloaded" | "overloaded_error" | "service_unavailable") => Some(503),
+            Some("server_error" | "internal_error" | "api_error") => Some(500),
+            Some("context_length_exceeded" | "invalid_request_error") => Some(400),
+            _ => None,
+        });
+        let err = match mapped_status {
+            Some(status) => LlmError::Api {
+                status,
+                message,
+                retry_after_ms: None,
+            },
+            None => LlmError::Stream(message),
+        };
+        state.pending.push_back(Err(err));
         state.finished = true;
         return;
     }
@@ -350,51 +382,40 @@ fn handle_tool_call_delta(state: &mut StreamState, delta: ChunkToolCall) {
         .filter(|arguments| !arguments.is_empty());
     let id = delta.id.filter(|id| !id.is_empty());
 
-    let index = match delta.index {
-        Some(wire_idx) => {
-            if let Some(emitted_id) = state.emitted_tool_calls.get(&wire_idx) {
-                if let Some(ref incoming_id) = id
-                    && !emitted_id.is_empty()
-                    && incoming_id != emitted_id
-                {
-                    alloc_synthetic_tool_index(state)
-                } else {
-                    wire_idx
-                }
-            } else if let Some(pending) = state.pending_tool_calls.get(&wire_idx)
-                && let Some(ref incoming_id) = id
-                && !pending.id.is_empty()
-                && incoming_id != &pending.id
-            {
-                alloc_synthetic_tool_index(state)
-            } else {
-                wire_idx
+    let can_reuse_slot = |state: &StreamState, slot: u64| -> bool {
+        let emitted_conflict = state
+            .emitted_tool_calls
+            .get(&slot)
+            .is_some_and(|eid| !eid.is_empty());
+        let pending_conflict = state
+            .pending_tool_calls
+            .get(&slot)
+            .is_some_and(|p| !p.id.is_empty());
+        !emitted_conflict && !pending_conflict
+    };
+
+    let index = if let Some(ref incoming_id) = id {
+        if let Some(&existing) = state.id_to_slot.get(incoming_id) {
+            if let Some(wire_idx) = delta.index {
+                state.wire_index_map.insert(wire_idx, existing);
             }
+            existing
+        } else {
+            let slot = match delta.index {
+                Some(wire_idx) if can_reuse_slot(state, wire_idx) => wire_idx,
+                None if can_reuse_slot(state, 0) => 0,
+                _ => alloc_synthetic_tool_index(state),
+            };
+            state.id_to_slot.insert(incoming_id.clone(), slot);
+            if let Some(wire_idx) = delta.index {
+                state.wire_index_map.insert(wire_idx, slot);
+            }
+            slot
         }
-        None => {
-            if let Some(ref incoming_id) = id {
-                if let Some((&existing, _)) = state
-                    .emitted_tool_calls
-                    .iter()
-                    .find(|(_, eid)| *eid == incoming_id)
-                {
-                    existing
-                } else if let Some((&existing, _)) = state
-                    .pending_tool_calls
-                    .iter()
-                    .find(|(_, p)| p.id == *incoming_id)
-                {
-                    existing
-                } else if !state.emitted_tool_calls.contains_key(&0)
-                    && !state.pending_tool_calls.contains_key(&0)
-                {
-                    0
-                } else {
-                    alloc_synthetic_tool_index(state)
-                }
-            } else {
-                state.last_tool_index.unwrap_or(0)
-            }
+    } else {
+        match delta.index {
+            Some(wire_idx) => *state.wire_index_map.get(&wire_idx).unwrap_or(&wire_idx),
+            None => state.last_tool_index.unwrap_or(0),
         }
     };
     state.last_tool_index = Some(index);
@@ -492,14 +513,13 @@ pub(crate) fn build_request_body_with_options(
     });
     if let Some(max_out) = max_output_size.filter(|&v| v > 0) {
         let lower = model.to_ascii_lowercase();
-        let uses_max_completion = lower == "o1"
-            || lower.starts_with("o1-")
-            || lower == "o3"
-            || lower.starts_with("o3-")
-            || lower == "o4"
-            || lower.starts_with("o4-")
-            || lower == "gpt-5"
-            || lower.starts_with("gpt-5-");
+        let leaf = lower.rsplit('/').next().unwrap_or(&lower);
+        let uses_max_completion = matches!(leaf, "o1" | "o3" | "o4" | "gpt-5")
+            || leaf.starts_with("o1-")
+            || leaf.starts_with("o3-")
+            || leaf.starts_with("o4-")
+            || leaf.starts_with("gpt-5-")
+            || leaf.starts_with("gpt-5.");
         if uses_max_completion {
             body["max_completion_tokens"] = json!(max_out);
         } else {
@@ -1235,6 +1255,8 @@ mod tests {
             pending: VecDeque::new(),
             pending_tool_calls: HashMap::new(),
             emitted_tool_calls: HashMap::new(),
+            wire_index_map: HashMap::new(),
+            id_to_slot: HashMap::new(),
             last_tool_index: None,
             next_synthetic_index: 1,
             finished: false,
@@ -1283,5 +1305,131 @@ mod tests {
         assert_eq!(calls[0].arguments.as_deref(), Some("{\"path\":\"a.rs\"}"));
         assert_eq!(calls[1].id, "call_b");
         assert_eq!(calls[1].arguments.as_deref(), Some("{\"path\":\"b.rs\"}"));
+    }
+
+    #[test]
+    fn reused_wire_index_routes_both_idless_and_repeated_id_continuations_cleanly() {
+        let mut state = StreamState {
+            byte_stream: Box::pin(stream::empty()),
+            utf8: crate::sse::Utf8StreamDecoder::new(),
+            parser: SseParser::new(),
+            pending: VecDeque::new(),
+            pending_tool_calls: HashMap::new(),
+            emitted_tool_calls: HashMap::new(),
+            wire_index_map: HashMap::new(),
+            id_to_slot: HashMap::new(),
+            last_tool_index: None,
+            next_synthetic_index: 1,
+            finished: false,
+            summary: Arc::new(Mutex::new(StreamSummary::default())),
+            reasoning_key: None,
+        };
+        // Call 1 binds wire index 0.
+        handle_tool_call_delta(
+            &mut state,
+            ChunkToolCall {
+                index: Some(0),
+                id: Some("call_1".to_string()),
+                function: Some(ChunkFunction {
+                    name: Some("Read".to_string()),
+                    arguments: Some("{\"path\":\"a.rs\"}".to_string()),
+                }),
+            },
+        );
+        // Call 2 ALSO arrives with wire index 0, remapped to synthetic slot 1.
+        handle_tool_call_delta(
+            &mut state,
+            ChunkToolCall {
+                index: Some(0),
+                id: Some("call_2".to_string()),
+                function: Some(ChunkFunction {
+                    name: Some("Bash".to_string()),
+                    arguments: Some("{\"command\":".to_string()),
+                }),
+            },
+        );
+        // Continuation WITHOUT id on wire index 0 must route to Call 2 (not Call 1).
+        handle_tool_call_delta(
+            &mut state,
+            ChunkToolCall {
+                index: Some(0),
+                id: None,
+                function: Some(ChunkFunction {
+                    name: None,
+                    arguments: Some("\"ls".to_string()),
+                }),
+            },
+        );
+        // Continuation REPEATING id="call_2" on wire index 0 must also route to Call 2 (no phantom call).
+        handle_tool_call_delta(
+            &mut state,
+            ChunkToolCall {
+                index: Some(0),
+                id: Some("call_2".to_string()),
+                function: Some(ChunkFunction {
+                    name: None,
+                    arguments: Some("\"}".to_string()),
+                }),
+            },
+        );
+        flush_pending_tool_calls(&mut state);
+        let parts: Vec<StreamedMessagePart> =
+            state.pending.into_iter().map(Result::unwrap).collect();
+        let (_, calls) = crate::generate::assemble_parts(parts);
+        assert_eq!(calls.len(), 2, "must emit exactly 2 calls with no phantom");
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].arguments.as_deref(), Some("{\"path\":\"a.rs\"}"));
+        assert_eq!(calls[1].id, "call_2");
+        assert_eq!(calls[1].arguments.as_deref(), Some("{\"command\":\"ls\"}"));
+    }
+
+    #[test]
+    fn mid_stream_sse_error_maps_status_and_dot_gpt5_uses_max_completion_tokens() {
+        let mut state = StreamState {
+            byte_stream: Box::pin(stream::empty()),
+            utf8: crate::sse::Utf8StreamDecoder::new(),
+            parser: SseParser::new(),
+            pending: VecDeque::new(),
+            pending_tool_calls: HashMap::new(),
+            emitted_tool_calls: HashMap::new(),
+            wire_index_map: HashMap::new(),
+            id_to_slot: HashMap::new(),
+            last_tool_index: None,
+            next_synthetic_index: 1,
+            finished: false,
+            summary: Arc::new(Mutex::new(StreamSummary::default())),
+            reasoning_key: None,
+        };
+        handle_sse_data(
+            &mut state,
+            r#"{"error":{"code":429,"message":"Rate limit exceeded"}}"#,
+        );
+        let err = state.pending.pop_front().unwrap().unwrap_err();
+        assert!(matches!(err, LlmError::Api { status: 429, .. }));
+
+        let body_dot = build_request_body_with_options(
+            "gpt-5.2",
+            "https://api.openai.com/v1",
+            "",
+            &[],
+            &[Message::user("hi")],
+            Some(4096),
+            None,
+            None,
+        );
+        assert_eq!(body_dot["max_completion_tokens"], 4096);
+        assert!(body_dot.get("max_tokens").is_none());
+
+        let body_routed = build_request_body_with_options(
+            "openai/o3",
+            "https://openrouter.ai/api/v1",
+            "",
+            &[],
+            &[Message::user("hi")],
+            Some(2048),
+            None,
+            None,
+        );
+        assert_eq!(body_routed["max_completion_tokens"], 2048);
     }
 }

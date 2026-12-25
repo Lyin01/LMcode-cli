@@ -88,9 +88,12 @@ impl CronExpression {
     /// unsatisfiable dates (e.g. Feb 31) finish in <100 steps and valid
     /// leap-day schedules (Feb 29) are found cleanly.
     pub fn next_after(&self, from: &DateTime<Local>) -> Option<DateTime<Local>> {
-        let mut candidate = (*from + Duration::minutes(1))
+        // Truncate seconds/nanoseconds in UTC so autumn DST fallback ambiguous
+        // local hours never fail `DateTime<Local>::with_second(0)`.
+        let next_utc = (from.with_timezone(&chrono::Utc) + Duration::minutes(1))
             .with_second(0)?
             .with_nanosecond(0)?;
+        let mut candidate = next_utc.with_timezone(&Local);
         let horizon = *from + Duration::days(5 * 366);
         let mut guard = 0usize;
         while candidate <= horizon && guard < 10_000 {
@@ -125,11 +128,14 @@ impl CronExpression {
                 continue;
             }
             if !self.hours.matches(candidate.hour()) {
-                // Jump to the next hour at :00.
-                candidate = (candidate + Duration::hours(1))
-                    .with_minute(0)?
-                    .with_second(0)?
-                    .with_nanosecond(0)?;
+                // Jump to the next local hour at :00 in UTC so stepping into an
+                // ambiguous autumn DST hour never aborts with `None`.
+                let mins_to_next_hour = 60 - i64::from(candidate.minute());
+                let next_utc = (candidate.with_timezone(&chrono::Utc)
+                    + Duration::minutes(mins_to_next_hour))
+                .with_second(0)?
+                .with_nanosecond(0)?;
+                candidate = next_utc.with_timezone(&Local);
                 continue;
             }
             if !self.minutes.matches(candidate.minute()) {
@@ -176,7 +182,7 @@ fn parse_field(field: &str, min: u32, max: u32) -> Result<FieldSet, CronParseErr
     let any = field == "*";
     let mut values = vec![false; (max + 1) as usize];
     for part in field.split(',') {
-        let (range, step) = match part.split_once('/') {
+        let (range, step, has_step) = match part.split_once('/') {
             Some((range, step)) => {
                 let step: u32 = step
                     .parse()
@@ -184,9 +190,9 @@ fn parse_field(field: &str, min: u32, max: u32) -> Result<FieldSet, CronParseErr
                 if step == 0 {
                     return Err(CronParseError(format!("zero step in `{part}`")));
                 }
-                (range, step)
+                (range, step, true)
             }
-            None => (part, 1),
+            None => (part, 1, false),
         };
         let (start, end) = if range == "*" {
             (min, max)
@@ -202,7 +208,11 @@ fn parse_field(field: &str, min: u32, max: u32) -> Result<FieldSet, CronParseErr
             let value: u32 = range
                 .parse()
                 .map_err(|_| CronParseError(format!("bad value in `{part}`")))?;
-            (value, value)
+            if has_step {
+                (value, max)
+            } else {
+                (value, value)
+            }
         };
         if start < min || end > max || start > end {
             return Err(CronParseError(format!("`{part}` out of range {min}-{max}")));
@@ -210,7 +220,10 @@ fn parse_field(field: &str, min: u32, max: u32) -> Result<FieldSet, CronParseErr
         let mut value = start;
         while value <= end {
             values[value as usize] = true;
-            value += step;
+            let Some(next) = value.checked_add(step) else {
+                break;
+            };
+            value = next;
         }
     }
     Ok(FieldSet { values, any })
@@ -282,5 +295,20 @@ mod tests {
         let from = local(2026, 10, 8, 10, 0);
         let next = daily.next_after(&from).unwrap();
         assert_eq!((next.day(), next.hour(), next.minute()), (9, 8, 57));
+    }
+
+    #[test]
+    fn parse_field_handles_huge_step_without_overflow_and_supports_start_step_ranges() {
+        let huge = CronExpression::parse("5-10/4294967295 * * * *").unwrap();
+        assert!(huge.matches(&local(2026, 10, 8, 10, 5)));
+        assert!(!huge.matches(&local(2026, 10, 8, 10, 0)));
+        assert!(!huge.matches(&local(2026, 10, 8, 10, 4)));
+
+        let start_step = CronExpression::parse("5/15 * * * *").unwrap();
+        assert!(start_step.matches(&local(2026, 10, 8, 10, 5)));
+        assert!(start_step.matches(&local(2026, 10, 8, 10, 20)));
+        assert!(start_step.matches(&local(2026, 10, 8, 10, 35)));
+        assert!(start_step.matches(&local(2026, 10, 8, 10, 50)));
+        assert!(!start_step.matches(&local(2026, 10, 8, 10, 0)));
     }
 }

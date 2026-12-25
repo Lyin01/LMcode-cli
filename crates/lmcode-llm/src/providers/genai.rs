@@ -83,23 +83,24 @@ impl ChatProvider for GenaiProvider {
             self.max_output_size,
             options.thinking_effort.as_deref(),
         );
-        let url = format!(
-            "{}/{API_VERSION}/models/{}:streamGenerateContent?alt=sse",
-            self.base_url.trim_end_matches('/'),
-            self.model
-        );
+        let base = self.base_url.trim_end_matches('/');
+        let model = self.model.strip_prefix("models/").unwrap_or(&self.model);
+        let url = if base.ends_with("/v1beta") || base.ends_with("/v1") {
+            format!("{base}/models/{model}:streamGenerateContent?alt=sse")
+        } else {
+            format!("{base}/{API_VERSION}/models/{model}:streamGenerateContent?alt=sse")
+        };
 
-        let mut request = self
-            .client
-            .post(&url)
-            .header("accept", "text/event-stream")
-            .json(&body);
+        let mut headers = reqwest::header::HeaderMap::new();
+        super::set_header(&mut headers, "accept", "text/event-stream");
         if let Some(api_key) = options.api_key.as_deref().or(self.api_key.as_deref()) {
-            request = request.header("x-goog-api-key", api_key);
+            super::set_header(&mut headers, "x-goog-api-key", api_key);
         }
-        for (name, value) in self.headers.iter().chain(options.headers.iter()) {
-            request = request.header(name, value);
-        }
+        super::apply_headers(
+            &mut headers,
+            self.headers.iter().chain(options.headers.iter()),
+        );
+        let request = self.client.post(&url).headers(headers).json(&body);
 
         let response = request.send().await?;
         let status = response.status();
@@ -353,7 +354,9 @@ pub(crate) fn build_request_body_with_options(
     }
     if let Some(raw_effort) = thinking_effort.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = raw_effort.to_ascii_lowercase();
-        let is_gemini_3 = model.to_ascii_lowercase().contains("gemini-3");
+        let lower_model = model.to_ascii_lowercase();
+        let is_gemini_3 = lower_model.contains("gemini-3");
+        let is_gemini_25_pro = lower_model.contains("gemini-2.5-pro");
         let thinking_cfg = if is_gemini_3 {
             match lower.as_str() {
                 "off" | "none" => {
@@ -370,7 +373,11 @@ pub(crate) fn build_request_body_with_options(
             }
         } else {
             match lower.as_str() {
-                "off" | "none" => Some(json!({ "thinkingBudget": 0, "includeThoughts": false })),
+                "off" | "none" => {
+                    // Gemini 2.5 Pro rejects thinkingBudget: 0 (minimum is 128).
+                    let budget = if is_gemini_25_pro { 128 } else { 0 };
+                    Some(json!({ "thinkingBudget": budget, "includeThoughts": false }))
+                }
                 "low" => Some(json!({ "thinkingBudget": 1024, "includeThoughts": true })),
                 "medium" | "med" => {
                     Some(json!({ "thinkingBudget": 4096, "includeThoughts": true }))
@@ -479,7 +486,8 @@ fn build_contents(history: &[Message]) -> Vec<Value> {
                     let args: Value = call
                         .arguments
                         .as_deref()
-                        .and_then(|arguments| serde_json::from_str(arguments).ok())
+                        .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok())
+                        .filter(Value::is_object)
                         .unwrap_or_else(|| json!({}));
                     let mut part_obj =
                         json!({ "functionCall": { "name": call.name, "args": args } });
@@ -777,5 +785,28 @@ mod tests {
         let id2 = next_genai_call_id();
         assert_ne!(id1, id2);
         assert!(id1.starts_with("call_"));
+    }
+
+    #[test]
+    fn gemini_25_pro_off_clamps_budget_and_non_object_args_normalize_to_object() {
+        let body = build_request_body_with_options(
+            "gemini-2.5-pro",
+            "",
+            &[],
+            &[
+                Message::user("go"),
+                Message::assistant(vec![], vec![ToolCall::new("c1", "Read", Some("[]".into()))]),
+            ],
+            None,
+            Some("off"),
+        );
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            128
+        );
+        assert_eq!(
+            body["contents"][1]["parts"][0]["functionCall"]["args"],
+            json!({})
+        );
     }
 }

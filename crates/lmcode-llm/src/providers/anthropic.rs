@@ -147,23 +147,27 @@ impl ChatProvider for AnthropicProvider {
             self.max_output_size,
             options.thinking_effort.as_deref(),
         );
-        let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
+        let base = self.base_url.trim_end_matches('/');
+        let url = if base.ends_with("/v1") {
+            format!("{base}/messages")
+        } else {
+            format!("{base}/v1/messages")
+        };
 
-        let mut request = self
-            .client
-            .post(&url)
-            .header("accept", "text/event-stream")
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .json(&body);
+        let mut headers = reqwest::header::HeaderMap::new();
+        super::set_header(&mut headers, "accept", "text/event-stream");
+        super::set_header(&mut headers, "anthropic-version", ANTHROPIC_VERSION);
         if should_send_interleaved_beta(&self.model, options.thinking_effort.as_deref()) {
-            request = request.header("anthropic-beta", INTERLEAVED_THINKING_BETA);
+            super::set_header(&mut headers, "anthropic-beta", INTERLEAVED_THINKING_BETA);
         }
         if let Some(api_key) = options.api_key.as_deref().or(self.api_key.as_deref()) {
-            request = request.header("x-api-key", api_key);
+            super::set_header(&mut headers, "x-api-key", api_key);
         }
-        for (name, value) in self.headers.iter().chain(options.headers.iter()) {
-            request = request.header(name, value);
-        }
+        super::apply_headers(
+            &mut headers,
+            self.headers.iter().chain(options.headers.iter()),
+        );
+        let request = self.client.post(&url).headers(headers).json(&body);
 
         let response = request.send().await?;
         let status = response.status();
@@ -276,12 +280,17 @@ fn handle_sse_event(state: &mut StreamState, event: &SseEvent) {
         "content_block_start" => {
             let block = &value["content_block"];
             if block["type"] == "tool_use" {
+                let initial_args = block
+                    .get("input")
+                    .and_then(Value::as_object)
+                    .filter(|obj| !obj.is_empty())
+                    .and_then(|_| serde_json::to_string(&block["input"]).ok());
                 state
                     .pending
                     .push_back(Ok(StreamedMessagePart::ToolCall(ToolCall {
                         id: block["id"].as_str().unwrap_or_default().to_string(),
                         name: block["name"].as_str().unwrap_or_default().to_string(),
-                        arguments: None,
+                        arguments: initial_args,
                         thought_signature: None,
                         stream_index: value["index"].as_u64(),
                     })));
@@ -720,7 +729,8 @@ fn assistant_blocks(message: &Message) -> Vec<Value> {
         let input: Value = call
             .arguments
             .as_deref()
-            .and_then(|arguments| serde_json::from_str(arguments).ok())
+            .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok())
+            .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
         blocks.push(json!({
             "type": "tool_use",
@@ -965,5 +975,23 @@ mod tests {
         assert_eq!(budget["thinking"]["type"], "enabled");
         assert_eq!(budget["thinking"]["budget_tokens"], 4096);
         assert!(should_send_interleaved_beta("qwen4-max", Some("medium")));
+    }
+
+    #[test]
+    fn non_object_tool_arguments_normalize_to_empty_object_on_replay() {
+        let hist = vec![
+            Message::user("go"),
+            Message::assistant(
+                vec![],
+                vec![
+                    ToolCall::new("c1", "Read", Some("[]".into())),
+                    ToolCall::new("c2", "Bash", Some("null".into())),
+                ],
+            ),
+        ];
+        let body = build_request_body("claude-sonnet-4-5", "", &[], &hist);
+        let content = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(content[0]["input"], json!({}));
+        assert_eq!(content[1]["input"], json!({}));
     }
 }

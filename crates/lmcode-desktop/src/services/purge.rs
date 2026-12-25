@@ -173,6 +173,7 @@ impl PurgeService {
     }
 
     pub fn save_prompt(&self, text: &str) -> Result<(), String> {
+        validate_no_purge_markers(text, "覆盖段正文")?;
         let path = self.override_prompt_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
@@ -218,6 +219,7 @@ impl PurgeService {
 
     pub fn save_rule(&self, id: &str, body: &str) -> Result<(), String> {
         validate_rule_id(id)?;
+        validate_no_purge_markers(body, &format!("规则「{id}」"))?;
         std::fs::create_dir_all(self.rules_dir()).map_err(|err| err.to_string())?;
         let disabled_path = self.rules_dir().join(format!("{id}.md.disabled"));
         let enabled_path = self.rules_dir().join(format!("{id}.md"));
@@ -262,6 +264,10 @@ impl PurgeService {
 
         if prompt.trim().is_empty() && enabled_rules.is_empty() {
             return Err("覆盖段正文与已启用规则均为空，请先输入正文或套用预设".to_string());
+        }
+        validate_no_purge_markers(&prompt, "覆盖段正文")?;
+        for rule in &enabled_rules {
+            validate_no_purge_markers(&rule.body, &format!("已启用规则「{}」", rule.id))?;
         }
 
         let mut payload = String::new();
@@ -536,6 +542,15 @@ fn validate_skill_dir_name(name: &str) -> Result<(), String> {
             .any(|c| matches!(c, '/' | '\\' | ':' | '\0') || c.is_control())
     {
         return Err(format!("无效技能目录名: {name}"));
+    }
+    Ok(())
+}
+
+fn validate_no_purge_markers(text: &str, label: &str) -> Result<(), String> {
+    if text.contains(PURGE_BEGIN) || text.contains(PURGE_END) {
+        return Err(format!(
+            "{label}不能包含保留标记 `{PURGE_BEGIN}` 或 `{PURGE_END}`（否则会破坏 AGENTS.md 的块边界并导致无法还原）"
+        ));
     }
     Ok(())
 }
@@ -853,5 +868,20 @@ mod tests {
         std::fs::write(fresh.join("SKILL.md"), "bar").unwrap();
         assert_eq!(svc.import_skill_dir(&fresh).unwrap(), "bar");
         assert!(skills_dir.join("bar").join("SKILL.md").is_file());
+    }
+
+    #[test]
+    fn purge_rejects_embedded_markers_in_prompt_and_rules_before_corrupting_agents_md() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = PurgeService::with_dirs(tmp.path().join("home"), tmp.path().join("skills"), None);
+        assert!(svc.save_prompt(&format!("hello {PURGE_BEGIN}")).is_err());
+        assert!(svc.save_prompt(&format!("hello {PURGE_END}")).is_err());
+        assert!(svc.save_rule("r1", &format!("rule {PURGE_BEGIN}")).is_err());
+
+        // Even if a marker was hand-edited onto disk, `apply()` refuses to write it.
+        std::fs::create_dir_all(svc.override_prompt_path().parent().unwrap()).unwrap();
+        std::fs::write(svc.override_prompt_path(), format!("bad {PURGE_END} body")).unwrap();
+        assert!(svc.apply().is_err());
+        assert!(!svc.agents_md_path().exists());
     }
 }

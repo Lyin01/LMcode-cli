@@ -17,8 +17,7 @@ use crate::services::window_state::normalize_project_key;
 use crate::state::{App, Message, RightPanel, SessionActivity, SidebarTab};
 use crate::theme::{self, ThemeMode};
 use crate::views::{
-    icon_tooltip, icons, relative_time_label, short_dir_name, status_pill, tab_chip,
-    truncate_display_width,
+    icon_tooltip, icons, short_dir_name, status_pill, tab_chip, truncate_display_width,
 };
 
 const MAX_RECENT_VISIBLE: usize = 80;
@@ -162,7 +161,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .padding([2, 4])
     .align_y(Alignment::Center);
 
-    // 5. Filtered sessions list
+    // 5. Filtered sessions list — capture clock once per render pass to avoid
+    // calling `Local::now()` / `Utc::now()` for every visible session row.
+    let today_local = chrono::Local::now().date_naive();
+    let now_utc = chrono::Utc::now();
     let query = app.sidebar_search.trim().to_ascii_lowercase();
     let filtered: Vec<&SessionState> = app
         .sessions
@@ -171,11 +173,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
             if query.is_empty() {
                 return true;
             }
-            let title = s.title.as_deref().unwrap_or("新对话").to_ascii_lowercase();
-            let dir = s.work_dir.to_ascii_lowercase();
-            title.contains(&query)
-                || dir.contains(&query)
-                || s.id.to_ascii_lowercase().contains(&query)
+            let title = s.title.as_deref().unwrap_or("新对话");
+            contains_ascii_case_insensitive(title, &query)
+                || contains_ascii_case_insensitive(&s.work_dir, &query)
+                || contains_ascii_case_insensitive(&s.id, &query)
         })
         .collect();
 
@@ -206,19 +207,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
             sessions_col = sessions_col
                 .push(container(text("置顶").size(11).color(t.text_muted)).padding([4, 6]));
             for s in pinned {
-                sessions_col = sessions_col.push(session_row(app, s, true));
+                sessions_col = sessions_col.push(session_row(app, s, true, now_utc));
             }
         }
         let total_normal = normal.len();
         let mut last_bucket: Option<&'static str> = None;
         for s in normal.into_iter().take(MAX_RECENT_VISIBLE) {
-            let bucket = time_bucket_label(&s.updated_at);
+            let bucket = time_bucket_label(&s.updated_at, today_local);
             if last_bucket != Some(bucket) {
                 last_bucket = Some(bucket);
                 sessions_col = sessions_col
                     .push(container(text(bucket).size(11).color(t.text_muted)).padding([6, 6]));
             }
-            sessions_col = sessions_col.push(session_row(app, s, false));
+            sessions_col = sessions_col.push(session_row(app, s, false, now_utc));
         }
         if total_normal > MAX_RECENT_VISIBLE {
             sessions_col = sessions_col.push(
@@ -300,7 +301,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 };
                 for s in items.iter().take(shown_limit) {
                     let is_pinned = app.persisted.is_pinned(&s.id);
-                    sessions_col = sessions_col.push(session_row(app, s, is_pinned));
+                    sessions_col = sessions_col.push(session_row(app, s, is_pinned, now_utc));
                 }
                 if items.len() > shown_limit {
                     sessions_col = sessions_col.push(
@@ -509,12 +510,23 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .into()
 }
 
-fn time_bucket_label(iso: &str) -> &'static str {
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+fn time_bucket_label(iso: &str, today: chrono::NaiveDate) -> &'static str {
     let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(iso) else {
         return "更早";
     };
     let local_dt = parsed.with_timezone(&chrono::Local);
-    let today = chrono::Local::now().date_naive();
     let days = today
         .signed_duration_since(local_dt.date_naive())
         .num_days();
@@ -531,7 +543,12 @@ fn time_bucket_label(iso: &str) -> &'static str {
     }
 }
 
-fn session_row<'a>(app: &'a App, s: &'a SessionState, pinned: bool) -> Element<'a, Message> {
+fn session_row<'a>(
+    app: &'a App,
+    s: &'a SessionState,
+    pinned: bool,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> Element<'a, Message> {
     let mode = app.theme_mode;
     let t = theme::tokens(mode);
     let active = s.id == app.snapshot.session_id;
@@ -568,7 +585,7 @@ fn session_row<'a>(app: &'a App, s: &'a SessionState, pinned: bool) -> Element<'
         .filter(|v| !v.trim().is_empty())
         .unwrap_or("新对话");
     let display_title = truncate_display_width(raw_title, 18);
-    let ts = relative_time_label(&s.updated_at);
+    let ts = crate::views::relative_time_label_at(&s.updated_at, now_utc);
 
     let activity = app.session_activity(&s.id);
     let icon_color = match activity {

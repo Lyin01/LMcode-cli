@@ -35,7 +35,7 @@ use crate::services::remote::RemoteService;
 use crate::services::rsi::RsiService;
 use crate::services::system::{
     NativeOsHandles, copy_to_clipboard, open_external_url, open_in_vscode, open_local_path,
-    reveal_in_file_manager, spawn_new_window,
+    read_clipboard_text, reveal_in_file_manager, spawn_new_window,
 };
 use crate::services::terminal::ProjectTerminal;
 use crate::services::updater::{self, UpdateStatus};
@@ -43,11 +43,42 @@ use crate::services::usage;
 use crate::services::window_state::{DesktopState, normalize_project_key};
 use crate::state::{
     App, BackgroundSessionBuffer, CHAT_SEARCH_INPUT_ID, CMD_PALETTE_INPUT_ID,
-    CMD_PALETTE_SCROLL_ID, ChatEntry, ExtensionsTab, GitTab, INLINE_TITLE_INPUT_ID, Message,
-    PaletteAction, PendingApproval, PendingQuestionState, PurgeTab, RightPanel, SLASH_COMMANDS,
-    SLASH_PALETTE_SCROLL_ID, SessionActivity, SettingsTab, ShortcutAction, SidebarTab, TasksTab,
-    git_hunk_confirm_key,
+    CMD_PALETTE_SCROLL_ID, ChatEntry, ContextMenuAction, ContextMenuEntry, ContextMenuState,
+    ExtensionsTab, GitTab, INLINE_TITLE_INPUT_ID, Message, PaletteAction, PendingApproval,
+    PendingQuestionState, PurgeTab, RightPanel, SLASH_COMMANDS, SLASH_PALETTE_SCROLL_ID,
+    SessionActivity, SettingsTab, ShortcutAction, SidebarTab, TasksTab, git_hunk_confirm_key,
 };
+
+/// Latest window-space cursor position, updated by a non-capturing event
+/// subscription. `SelectableRich` sits inside a `Scrollable` and receives
+/// content-space cursor coordinates; the context menu needs the real window
+/// position to open at the pointer.
+static WINDOW_CURSOR: std::sync::Mutex<Option<iced::Point>> = std::sync::Mutex::new(None);
+
+/// Context menu geometry shared by the composer and transcript menus: keeps the
+/// card inside the window and converts list length into a predictable height
+/// (used by the view for the overlay padding).
+fn build_context_menu(
+    app: &App,
+    x: f32,
+    y: f32,
+    entries: Vec<ContextMenuEntry>,
+) -> ContextMenuState {
+    const WIDTH: f32 = 208.0;
+    const PADDING: f32 = 14.0;
+    const ITEM_HEIGHT: f32 = 29.0;
+    let height = PADDING + ITEM_HEIGHT * entries.len() as f32;
+    let max_w = app.persisted.window_width.max(360.0);
+    let max_h = app.persisted.window_height.max(260.0);
+    let x = x.clamp(4.0, (max_w - WIDTH - 4.0).max(4.0));
+    let y = y.clamp(4.0, (max_h - height - 4.0).max(4.0));
+    ContextMenuState {
+        x,
+        y,
+        entries,
+        width: WIDTH,
+    }
+}
 
 pub fn boot_with_args(
     work_dir_override: Option<PathBuf>,
@@ -220,6 +251,9 @@ pub fn boot_with_args(
         toast: None,
         toast_expires_at: None,
         copied_feedback: None,
+        selected_text: None,
+        text_clear_seq: 0,
+        context_menu: None,
         runtime,
         runtime_rx: std::sync::Arc::new(tokio::sync::Mutex::new(rx)),
         event_window_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
@@ -251,6 +285,7 @@ pub fn boot_with_args(
         pending_attachments: Vec::new(),
         turn_running: false,
         switching_session: false,
+        turn_start_len: None,
         step_start_len: None,
         retry_banner: None,
         pending_approval: None,
@@ -335,6 +370,7 @@ pub fn boot_with_args(
         config_load_error,
         raw_config_editor: text_editor::Content::with_text(&raw_text),
         raw_config_saved_text: raw_text,
+        raw_config_dirty: false,
         raw_config_save_error: None,
         provider_id_input: String::new(),
         provider_type_input: "openai".to_string(),
@@ -513,6 +549,38 @@ pub fn subscription(app: &App) -> Subscription<Message> {
         _ => None,
     });
 
+    // Window-space cursor tracker + unhandled Ctrl+C handler for transcript selection.
+    // Recording the raw window cursor lets scrolled widgets open context menus at the
+    // exact pointer position without causing re-renders on mouse move; listening with
+    // `Status::Ignored` for Ctrl+C ensures focused `text_editor` / `text_input` widgets
+    // never get their clipboard copy overwritten by stale transcript selections.
+    let cursor_sub = iced::event::listen_with(|event, status, _window| match event {
+        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+            if let Ok(mut guard) = WINDOW_CURSOR.lock() {
+                *guard = Some(position);
+            }
+            None
+        }
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key,
+            physical_key,
+            modifiers,
+            repeat: false,
+            ..
+        }) if status == iced::event::Status::Ignored
+            && modifiers.command()
+            && !modifiers.alt()
+            && !modifiers.shift() =>
+        {
+            use iced::keyboard::key::{Code, Physical};
+            let use_phys = matches!(key.as_ref(), iced::keyboard::Key::Unidentified)
+                || matches!(key.as_ref(), iced::keyboard::Key::Character(s) if !s.is_ascii());
+            let is_c = matches!(key.as_ref(), iced::keyboard::Key::Character("c" | "C"))
+                || (use_phys && matches!(physical_key, Physical::Code(Code::KeyC)));
+            is_c.then_some(Message::CopySelectedText)
+        }
+        _ => None,
+    });
     let mut subs = vec![
         runtime_sub,
         terminal_sub,
@@ -543,6 +611,7 @@ pub fn subscription(app: &App) -> Subscription<Message> {
         }));
     }
 
+    subs.push(cursor_sub);
     Subscription::batch(subs)
 }
 
@@ -595,6 +664,7 @@ fn stash_active_session_to_bg(app: &mut App) {
         snapshot: app.snapshot.clone(),
         messages: std::mem::take(&mut app.messages),
         turn_running: app.turn_running,
+        turn_start_len: app.turn_start_len.take(),
         step_start_len: app.step_start_len.take(),
         retry_banner: app.retry_banner.take(),
         pending_approval: app.pending_approval.take(),
@@ -646,6 +716,7 @@ fn ensure_bg_session<'a>(app: &'a mut App, session_id: &str) -> &'a mut Backgrou
             },
             messages: Vec::new(),
             turn_running: false,
+            turn_start_len: None,
             step_start_len: None,
             retry_banner: None,
             pending_approval: None,
@@ -694,6 +765,7 @@ fn coalesce_runtime_events(events: Vec<RuntimeEvent>) -> Vec<RuntimeEvent> {
 fn apply_transcript_event(
     messages: &mut Vec<ChatEntry>,
     turn_running: &mut bool,
+    turn_start_len: &mut Option<usize>,
     step_start_len: &mut Option<usize>,
     retry_banner: &mut Option<String>,
     pending_approval: &mut Option<PendingApproval>,
@@ -703,6 +775,9 @@ fn apply_transcript_event(
 ) -> bool {
     match ev {
         RuntimeEvent::UserMessage { text, images, .. } => {
+            if !*turn_running && turn_start_len.is_none() {
+                *turn_start_len = Some(messages.len());
+            }
             let (mut labels, clean) = crate::services::attachments::extract_attachment_blocks(text);
             if !images.is_empty() {
                 labels.push(format!("{} 张图片", images.len()));
@@ -721,6 +796,12 @@ fn apply_transcript_event(
         }
         RuntimeEvent::TurnStarted { .. } => {
             *turn_running = true;
+            if turn_start_len.is_none() {
+                let last_user_idx = messages
+                    .iter()
+                    .rposition(|e| matches!(e, ChatEntry::User { .. }));
+                *turn_start_len = Some(last_user_idx.unwrap_or(messages.len()));
+            }
             *step_start_len = Some(messages.len());
             *retry_banner = None;
             true
@@ -823,14 +904,14 @@ fn apply_transcript_event(
                 last.finalize_thinking();
                 last.refresh_markdown_links(&snapshot.work_dir);
             }
-            messages.push(ChatEntry::ToolCall {
-                id: id.clone(),
-                name: name.clone(),
-                arguments: arguments.clone(),
-                output: String::new(),
-                ok: None,
-                expanded: false,
-            });
+            messages.push(ChatEntry::new_tool_call(
+                id.clone(),
+                name.clone(),
+                arguments.clone(),
+                String::new(),
+                None,
+                &snapshot.work_dir,
+            ));
             true
         }
         RuntimeEvent::ToolEnd {
@@ -850,14 +931,14 @@ fn apply_transcript_event(
                 *output = result.clone();
                 *status = Some(*ok);
             } else {
-                messages.push(ChatEntry::ToolCall {
-                    id: id.clone(),
-                    name: name.clone(),
-                    arguments: String::new(),
-                    output: result.clone(),
-                    ok: Some(*ok),
-                    expanded: false,
-                });
+                messages.push(ChatEntry::new_tool_call(
+                    id.clone(),
+                    name.clone(),
+                    String::new(),
+                    result.clone(),
+                    Some(*ok),
+                    &snapshot.work_dir,
+                ));
             }
             *step_start_len = Some(messages.len());
             true
@@ -878,6 +959,7 @@ fn apply_transcript_event(
                 entry.refresh_markdown_links(&snapshot.work_dir);
             }
             *turn_running = false;
+            let turn_origin = turn_start_len.take();
             *step_start_len = None;
             *pending_approval = None;
             *pending_question = None;
@@ -886,14 +968,28 @@ fn apply_transcript_event(
                 messages.last(),
                 Some(ChatEntry::Notice { is_error: true, .. })
             );
-            if *interrupted
-                && *steps == 0
-                && let Some(ChatEntry::User { rolled_back, .. }) = messages
-                    .iter_mut()
-                    .rev()
-                    .find(|e| matches!(e, ChatEntry::User { .. }))
-            {
-                *rolled_back = true;
+            // `lmcode-core` rolls back the ENTIRE active turn (initial prompt +
+            // mid-turn steers + tool steps) on every `interrupted: true` return,
+            // even when `steps >= 1`. Mark every `User` bubble from this turn as
+            // rolled back so Edit & Resend / Regenerate never over-undo prior turns.
+            if *interrupted {
+                let mut marked = false;
+                if let Some(origin) = turn_origin.map(|o| o.min(messages.len())) {
+                    for entry in &mut messages[origin..] {
+                        if let ChatEntry::User { rolled_back, .. } = entry {
+                            *rolled_back = true;
+                            marked = true;
+                        }
+                    }
+                }
+                if !marked
+                    && let Some(ChatEntry::User { rolled_back, .. }) = messages
+                        .iter_mut()
+                        .rev()
+                        .find(|e| matches!(e, ChatEntry::User { .. }))
+                {
+                    *rolled_back = true;
+                }
             }
             if *interrupted && !(*steps == 0 && ended_with_error) {
                 messages.push(ChatEntry::Notice {
@@ -1123,6 +1219,7 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
                             }
                             app.messages = bg.messages;
                             app.turn_running = bg.turn_running || turn_running;
+                            app.turn_start_len = bg.turn_start_len;
                             app.step_start_len = bg.step_start_len;
                             app.retry_banner = bg.retry_banner;
                             app.pending_approval = bg.pending_approval;
@@ -1137,6 +1234,7 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
                                 .map(|b| ChatEntry::from_history(b, &wd))
                                 .collect();
                             app.turn_running = turn_running;
+                            app.turn_start_len = None;
                             app.step_start_len = None;
                             app.pending_approval = None;
                             app.pending_question = None;
@@ -1160,6 +1258,11 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
                         app.chat_stick_to_bottom = true;
                         app.chat_history_expanded = false;
                         app.last_chat_scroll_y = 0.0;
+                        if switching {
+                            app.selected_text = None;
+                            app.text_clear_seq = app.text_clear_seq.wrapping_add(1);
+                            app.context_menu = None;
+                        }
                         follow_tasks.push(reset_session_ui_state(
                             app,
                             dir_changed,
@@ -1195,6 +1298,7 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
                                 .map(|b| ChatEntry::from_history(b, &wd))
                                 .collect();
                             bg.turn_running = false;
+                            bg.turn_start_len = None;
                             bg.step_start_len = None;
                         }
                     }
@@ -1264,6 +1368,7 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
                             let wants_scroll = apply_transcript_event(
                                 &mut app.messages,
                                 &mut app.turn_running,
+                                &mut app.turn_start_len,
                                 &mut app.step_start_len,
                                 &mut app.retry_banner,
                                 &mut app.pending_approval,
@@ -1285,6 +1390,7 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
                                 let _ = apply_transcript_event(
                                     &mut bg.messages,
                                     &mut bg.turn_running,
+                                    &mut bg.turn_start_len,
                                     &mut bg.step_start_len,
                                     &mut bg.retry_banner,
                                     &mut bg.pending_approval,
@@ -1582,6 +1688,13 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
                 }
             }
             ShortcutAction::CancelOrClose => {
+                if app.context_menu.take().is_some() {
+                    return Task::none();
+                }
+                if app.selected_text.take().is_some() {
+                    app.text_clear_seq = app.text_clear_seq.wrapping_add(1);
+                    return Task::none();
+                }
                 if app.cmd_palette_open {
                     app.cmd_palette_open = false;
                     App::focus_composer()
@@ -1760,6 +1873,171 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
             }
             Task::none()
         }
+        // ── Transcript text selection & right-click context menu ──
+        Message::TextSelected(text) => {
+            app.selected_text = text.filter(|t| !t.is_empty());
+            Task::none()
+        }
+        Message::ClearTextSelection => {
+            app.selected_text = None;
+            app.text_clear_seq = app.text_clear_seq.wrapping_add(1);
+            Task::none()
+        }
+        Message::CopySelectedText => {
+            if app.composer.selection().is_some_and(|s| !s.is_empty()) {
+                return Task::none();
+            }
+            let Some(text) = app.selected_text.clone().filter(|t| !t.is_empty()) else {
+                return Task::none();
+            };
+            match copy_to_clipboard(&text) {
+                Ok(()) => {
+                    let n = text.chars().count();
+                    app.set_toast(format!("已复制 {n} 个字符"), false);
+                }
+                Err(err) => app.set_toast(err, true),
+            }
+            Task::none()
+        }
+        Message::OpenTextContextMenu {
+            x,
+            y,
+            selected,
+            all,
+        } => {
+            // `x`/`y` from the widget are content-space inside the transcript
+            // scroll view. Use the window-space cursor when it has been tracked,
+            // so the menu opens exactly at the pointer.
+            let (x, y) = WINDOW_CURSOR
+                .lock()
+                .ok()
+                .and_then(|pos| *pos)
+                .map_or((x, y), |p| (p.x, p.y));
+            let mut entries = Vec::new();
+            if let Some(sel) = selected.filter(|s| !s.is_empty()) {
+                entries.push(ContextMenuEntry {
+                    label: "复制选中内容".to_string(),
+                    shortcut: "Ctrl+C",
+                    action: ContextMenuAction::Copy(sel),
+                });
+            }
+            if !all.is_empty() {
+                entries.push(ContextMenuEntry {
+                    label: "复制全部文本".to_string(),
+                    shortcut: "",
+                    action: ContextMenuAction::Copy(all),
+                });
+            }
+            if !entries.is_empty() {
+                app.context_menu = Some(build_context_menu(app, x, y, entries));
+            }
+            Task::none()
+        }
+        Message::OpenComposerContextMenu { x, y } => {
+            let (x, y) = WINDOW_CURSOR
+                .lock()
+                .ok()
+                .and_then(|pos| *pos)
+                .map_or((x, y), |p| (p.x, p.y));
+            let entries = vec![
+                ContextMenuEntry {
+                    label: "剪切".to_string(),
+                    shortcut: "Ctrl+X",
+                    action: ContextMenuAction::ComposerCut,
+                },
+                ContextMenuEntry {
+                    label: "复制".to_string(),
+                    shortcut: "Ctrl+C",
+                    action: ContextMenuAction::ComposerCopy,
+                },
+                ContextMenuEntry {
+                    label: "粘贴".to_string(),
+                    shortcut: "Ctrl+V",
+                    action: ContextMenuAction::ComposerPaste,
+                },
+                ContextMenuEntry {
+                    label: "全选".to_string(),
+                    shortcut: "Ctrl+A",
+                    action: ContextMenuAction::ComposerSelectAll,
+                },
+            ];
+            app.context_menu = Some(build_context_menu(app, x, y, entries));
+            Task::none()
+        }
+        Message::CloseContextMenu => {
+            app.context_menu = None;
+            Task::none()
+        }
+        Message::ContextMenuAction(action) => {
+            app.context_menu = None;
+            match action {
+                ContextMenuAction::Copy(text) => {
+                    if text.is_empty() {
+                        return Task::none();
+                    }
+                    match copy_to_clipboard(&text) {
+                        Ok(()) => {
+                            let n = text.chars().count();
+                            app.set_toast(format!("已复制 {n} 个字符"), false);
+                        }
+                        Err(err) => app.set_toast(err, true),
+                    }
+                    Task::none()
+                }
+                ContextMenuAction::ComposerCopy => {
+                    if let Some(text) = app.composer.selection().filter(|s| !s.is_empty()) {
+                        match copy_to_clipboard(&text) {
+                            Ok(()) => {
+                                let n = text.chars().count();
+                                app.set_toast(format!("已复制 {n} 个字符"), false);
+                            }
+                            Err(err) => app.set_toast(err, true),
+                        }
+                    }
+                    Task::none()
+                }
+                ContextMenuAction::ComposerCut => {
+                    if let Some(text) = app.composer.selection().filter(|s| !s.is_empty()) {
+                        match copy_to_clipboard(&text) {
+                            Ok(()) => {
+                                app.composer
+                                    .perform(text_editor::Action::Edit(text_editor::Edit::Delete));
+                                let n = text.chars().count();
+                                app.set_toast(format!("已剪切 {n} 个字符"), false);
+                            }
+                            Err(err) => app.set_toast(err, true),
+                        }
+                    }
+                    App::focus_composer()
+                }
+                ContextMenuAction::ComposerPaste => Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(read_clipboard_text)
+                            .await
+                            .unwrap_or_else(|err| Err(format!("读取剪贴板失败: {err}")))
+                    },
+                    Message::ComposerMenuPaste,
+                ),
+                ContextMenuAction::ComposerSelectAll => {
+                    app.composer.perform(text_editor::Action::SelectAll);
+                    App::focus_composer()
+                }
+            }
+        }
+        Message::ComposerMenuPaste(result) => match result {
+            Ok(text) if !text.is_empty() => {
+                app.composer
+                    .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                        std::sync::Arc::new(text),
+                    )));
+                App::focus_composer()
+            }
+            Ok(_) => Task::none(),
+            Err(err) => {
+                app.set_toast(err, true);
+                Task::none()
+            }
+        },
         Message::CopyWithKey(key, text) => {
             match copy_to_clipboard(&text) {
                 Ok(()) => {
@@ -1954,6 +2232,15 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
             if app.persisted.pinned_sessions.len() != before_pins {
                 app.persisted.save();
             }
+            if session_id == app.snapshot.session_id {
+                // Prevent prompts from racing into a tombstoned session before the
+                // replacement `SessionReady` arrives.
+                app.switching_session = true;
+                app.snapshot.session_id.clear();
+                app.turn_running = false;
+                app.turn_start_len = None;
+                app.step_start_len = None;
+            }
             let _ = app.runtime.cmd_tx.send(RuntimeCommand::DeleteSession {
                 work_dir,
                 session_id,
@@ -1966,6 +2253,9 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
             Task::none()
         }
         Message::StartRenameSession(work_dir, session_id, current_title) => {
+            if app.selected_text.take().is_some() {
+                app.text_clear_seq = app.text_clear_seq.wrapping_add(1);
+            }
             app.renaming_session = Some((work_dir, session_id, current_title));
             Task::none()
         }
@@ -2062,6 +2352,9 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
             App::scroll_chat_to_bottom()
         }
         Message::ComposerAction(action) => {
+            if app.selected_text.take().is_some() {
+                app.text_clear_seq = app.text_clear_seq.wrapping_add(1);
+            }
             let is_edit = matches!(action, text_editor::Action::Edit(_));
             app.composer.perform(action);
             if is_edit {
@@ -2250,6 +2543,9 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
             app.slash_palette_open = false;
             app.slash_selected_idx = 0;
             app.chat_stick_to_bottom = true;
+            if !app.turn_running {
+                app.turn_start_len = Some(app.messages.len());
+            }
             app.messages.push(ChatEntry::User {
                 text: if trimmed.is_empty() {
                     "(附带文件/图片)".to_string()
@@ -2648,6 +2944,7 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
                         });
                     } else {
                         app.turn_running = true;
+                        app.turn_start_len = Some(app.messages.len().saturating_sub(1));
                         app.step_start_len = Some(app.messages.len());
                         let _ = app.runtime.cmd_tx.send(RuntimeCommand::SendPrompt {
                             session_id: sid,
@@ -3382,6 +3679,9 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
             Task::none()
         }
         Message::PurgePromptAction(action) => {
+            if app.selected_text.take().is_some() {
+                app.text_clear_seq = app.text_clear_seq.wrapping_add(1);
+            }
             app.purge_prompt_editor.perform(action);
             Task::none()
         }
@@ -3955,6 +4255,7 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
             }
             app.raw_config_editor = text_editor::Content::with_text(&raw_text);
             app.raw_config_saved_text = raw_text;
+            app.raw_config_dirty = false;
             app.raw_config_save_error = None;
             Task::none()
         }
@@ -4658,10 +4959,14 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
             persist_and_reload_config(app, "已保存循环与上下文控制参数")
         }
         Message::RawConfigAction(action) => {
+            if app.selected_text.take().is_some() {
+                app.text_clear_seq = app.text_clear_seq.wrapping_add(1);
+            }
             let is_edit = matches!(action, text_editor::Action::Edit(_));
             app.raw_config_editor.perform(action);
             if is_edit {
                 app.raw_config_save_error = None;
+                app.raw_config_dirty = app.raw_config_editor.text() != app.raw_config_saved_text;
             }
             Task::none()
         }
@@ -4687,6 +4992,7 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
                         app.raw_config = parsed;
                         app.config_load_error = None;
                         app.raw_config_saved_text = text;
+                        app.raw_config_dirty = false;
                         app.raw_config_save_error = None;
                         app.available_models = build_model_choices(&app.raw_config);
                         app.set_toast("config.toml 校验通过并已保存", false);
@@ -5019,6 +5325,7 @@ fn persist_and_reload_config(app: &mut App, success_msg: &str) -> Task<Message> 
             if let Ok(raw) = std::fs::read_to_string(&path) {
                 app.raw_config_editor = text_editor::Content::with_text(&raw);
                 app.raw_config_saved_text = raw;
+                app.raw_config_dirty = false;
             }
             app.raw_config_save_error = None;
             app.available_models = build_model_choices(&app.raw_config);
@@ -5066,6 +5373,9 @@ mod tests {
             toast: None,
             toast_expires_at: None,
             copied_feedback: None,
+            selected_text: None,
+            text_clear_seq: 0,
+            context_menu: None,
             runtime: RuntimeHandles {
                 cmd_tx,
                 remote_events_tx,
@@ -5105,6 +5415,7 @@ mod tests {
             pending_attachments: Vec::new(),
             turn_running: false,
             switching_session: false,
+            turn_start_len: None,
             step_start_len: None,
             retry_banner: None,
             pending_approval: None,
@@ -5189,6 +5500,7 @@ mod tests {
             config_load_error: None,
             raw_config_editor: text_editor::Content::new(),
             raw_config_saved_text: String::new(),
+            raw_config_dirty: false,
             raw_config_save_error: None,
             provider_id_input: String::new(),
             provider_type_input: "openai".to_string(),
@@ -6580,18 +6892,18 @@ mod tests {
                         thinking_duration_ms: Some(1200),
                     });
                 } else {
-                    app.messages.push(ChatEntry::ToolCall {
-                        id: format!("tool-{i}"),
-                        name: if i % 4 == 2 {
+                    app.messages.push(ChatEntry::new_tool_call(
+                        format!("tool-{i}"),
+                        if i % 4 == 2 {
                             "Bash".to_string()
                         } else {
                             "Read".to_string()
                         },
-                        arguments: "{\"command\":\"cargo test --workspace\"}".to_string(),
-                        output: "ok\n".repeat(20),
-                        ok: Some(true),
-                        expanded: false,
-                    });
+                        "{\"command\":\"cargo test --workspace\"}".to_string(),
+                        "ok\n".repeat(20),
+                        Some(true),
+                        &app.snapshot.work_dir,
+                    ));
                 }
                 i += 1;
             }
@@ -6670,5 +6982,224 @@ mod tests {
         // First click never performs the destructive action: `ghost` was not
         // removed (there is no such rule/skill) and no success toast fired.
         assert!(app.toast.is_none());
+    }
+
+    #[test]
+    fn text_selection_messages_track_and_clear_the_selected_text() {
+        let (mut app, _rx) = test_app();
+        let _ = update(
+            &mut app,
+            Message::TextSelected(Some("hello 世界".to_string())),
+        );
+        assert_eq!(app.selected_text.as_deref(), Some("hello 世界"));
+        // Empty selections are normalised to `None`.
+        let _ = update(&mut app, Message::TextSelected(Some(String::new())));
+        assert!(app.selected_text.is_none());
+
+        let _ = update(&mut app, Message::TextSelected(Some("abc".to_string())));
+        let before = app.text_clear_seq;
+        let _ = update(&mut app, Message::ClearTextSelection);
+        assert!(app.selected_text.is_none());
+        assert_eq!(app.text_clear_seq, before.wrapping_add(1));
+    }
+
+    static WINDOW_CURSOR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn text_context_menu_entries_and_clamping() {
+        let _guard = WINDOW_CURSOR_TEST_LOCK.lock().unwrap();
+        *WINDOW_CURSOR.lock().unwrap() = None;
+        let (mut app, _rx) = test_app();
+        let _ = update(
+            &mut app,
+            Message::OpenTextContextMenu {
+                x: 99999.0,
+                y: -30.0,
+                selected: Some("selected".to_string()),
+                all: "selected and more".to_string(),
+            },
+        );
+        let menu = app.context_menu.clone().expect("menu opens");
+        assert_eq!(menu.entries.len(), 2);
+        assert_eq!(menu.entries[0].label, "复制选中内容");
+        match &menu.entries[0].action {
+            ContextMenuAction::Copy(text) => assert_eq!(text, "selected"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match &menu.entries[1].action {
+            ContextMenuAction::Copy(text) => assert_eq!(text, "selected and more"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        // Clamped inside the window on both axes.
+        assert!(menu.x >= 4.0 && menu.x <= app.persisted.window_width - menu.width);
+        assert!(menu.y >= 4.0);
+
+        // No selected text: only the "copy all" entry remains.
+        let _ = update(
+            &mut app,
+            Message::OpenTextContextMenu {
+                x: 10.0,
+                y: 20.0,
+                selected: None,
+                all: "whole".to_string(),
+            },
+        );
+        let menu = app.context_menu.clone().expect("menu opens");
+        assert_eq!(menu.entries.len(), 1);
+        assert_eq!(menu.entries[0].label, "复制全部文本");
+
+        let _ = update(
+            &mut app,
+            Message::OpenComposerContextMenu { x: 40.0, y: 50.0 },
+        );
+        let menu = app.context_menu.clone().expect("composer menu opens");
+        let labels: Vec<&str> = menu.entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, vec!["剪切", "复制", "粘贴", "全选"]);
+
+        let _ = update(&mut app, Message::CloseContextMenu);
+        assert!(app.context_menu.is_none());
+    }
+
+    #[test]
+    fn text_context_menu_uses_window_space_cursor_over_scroll_space_coords() {
+        let _guard = WINDOW_CURSOR_TEST_LOCK.lock().unwrap();
+        let (mut app, _rx) = test_app();
+        *WINDOW_CURSOR.lock().unwrap() = Some(iced::Point::new(300.0, 200.0));
+        let _ = update(
+            &mut app,
+            Message::OpenTextContextMenu {
+                x: 716.0,
+                y: 516.0,
+                selected: Some("hi".to_string()),
+                all: "hi there".to_string(),
+            },
+        );
+        let menu = app.context_menu.as_ref().expect("menu opens");
+        assert_eq!((menu.x, menu.y), (300.0, 200.0));
+        assert_eq!(menu.entries.len(), 2);
+
+        // Without a tracked cursor yet, the widget coordinates are kept.
+        *WINDOW_CURSOR.lock().unwrap() = None;
+        let _ = update(
+            &mut app,
+            Message::OpenTextContextMenu {
+                x: 40.0,
+                y: 60.0,
+                selected: None,
+                all: "abc".to_string(),
+            },
+        );
+        let menu = app.context_menu.as_ref().expect("menu opens");
+        assert_eq!((menu.x, menu.y), (40.0, 60.0));
+        assert_eq!(menu.entries.len(), 1);
+    }
+
+    #[test]
+    fn multi_step_interrupted_turn_marks_user_rolled_back_for_edit_resend() {
+        let (mut app, mut rx) = test_app();
+        app.snapshot.session_id = "s-1".to_string();
+        // Existing completed healthy turn at index 0.
+        app.messages.push(ChatEntry::User {
+            text: "healthy turn 1".to_string(),
+            attachment_labels: Vec::new(),
+            image_handles: Vec::new(),
+            rolled_back: false,
+        });
+        app.messages.push(ChatEntry::Assistant {
+            raw_text: "answer 1".to_string(),
+            markdown: Box::new(markdown::Content::parse("answer 1")),
+            referenced_paths: Vec::new(),
+            thinking: String::new(),
+            thinking_expanded: false,
+            thinking_user_toggled: false,
+            thinking_started_at: None,
+            thinking_duration_ms: None,
+        });
+
+        // Start turn 2, execute a tool step, steer mid-turn, then interrupt at steps = 2.
+        app.composer = text_editor::Content::with_text("turn 2 prompt");
+        let _ = update(&mut app, Message::SendOrSteer);
+        let _ = rx.try_recv(); // SendPrompt
+        let turn2_idx = app.messages.len() - 1;
+
+        let snap = app.snapshot.clone();
+        let _ = update(
+            &mut app,
+            Message::RuntimeBatch(vec![
+                RuntimeEvent::ToolStart {
+                    session_id: "s-1".to_string(),
+                    id: "call-1".to_string(),
+                    name: "Bash".to_string(),
+                    arguments: r#"{"command":"sleep 10"}"#.to_string(),
+                },
+                RuntimeEvent::ToolEnd {
+                    session_id: "s-1".to_string(),
+                    id: "call-1".to_string(),
+                    name: "Bash".to_string(),
+                    ok: true,
+                    result: "ok".to_string(),
+                },
+                RuntimeEvent::TurnFinished {
+                    session_id: "s-1".to_string(),
+                    steps: 2,
+                    interrupted: true,
+                    hit_step_limit: false,
+                    snapshot: snap,
+                },
+            ]),
+        );
+
+        assert!(matches!(
+            app.messages[0],
+            ChatEntry::User {
+                rolled_back: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            app.messages[turn2_idx],
+            ChatEntry::User {
+                rolled_back: true,
+                ..
+            }
+        ));
+
+        // Edit & Resend on interrupted turn 2 must send `undo_count = 0` so turn 1 survives.
+        let _ = update(&mut app, Message::StartEditUserMsg(turn2_idx));
+        let _ = update(
+            &mut app,
+            Message::EditUserDraftChanged("turn 2 fixed".to_string()),
+        );
+        let _ = update(&mut app, Message::ConfirmEditResend);
+        match rx.try_recv().expect("EditResend sent") {
+            RuntimeCommand::EditResend {
+                undo_count, text, ..
+            } => {
+                assert_eq!(undo_count, 0);
+                assert_eq!(text, "turn 2 fixed");
+            }
+            other => panic!("expected EditResend, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deleting_active_session_guards_switching_and_composer_clears_stale_selection() {
+        let (mut app, _rx) = test_app();
+        app.snapshot.session_id = "active-1".to_string();
+        let _ = update(&mut app, Message::TextSelected(Some("transcript".into())));
+        let seq_before = app.text_clear_seq;
+        let _ = update(
+            &mut app,
+            Message::ComposerAction(text_editor::Action::Edit(text_editor::Edit::Insert('a'))),
+        );
+        assert!(app.selected_text.is_none());
+        assert_eq!(app.text_clear_seq, seq_before.wrapping_add(1));
+
+        let _ = update(
+            &mut app,
+            Message::DeleteSession(PathBuf::from("."), "active-1".to_string()),
+        );
+        assert!(app.switching_session);
+        assert!(app.snapshot.session_id.is_empty());
     }
 }

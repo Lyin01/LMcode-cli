@@ -14,6 +14,11 @@ pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 pub const MAX_DOCUMENT_BYTES: u64 = 25 * 1024 * 1024;
 pub const MAX_EXTRACTED_TEXT_BYTES: usize = 200 * 1024;
 const MAX_XML_ENTRY_DECOMPRESSED: u64 = 16 * 1024 * 1024;
+/// Cumulative decompressed XML budget across all entries in a single OOXML archive.
+const MAX_OOXML_TOTAL_DECOMPRESSED: u64 = 32 * 1024 * 1024;
+/// Hard extracted-text budget during OOXML parsing so repeated XLSX sharedStrings
+/// cannot amplify a tiny archive into gigabytes before final UTF-8 clipping.
+const OOXML_EXTRACTED_TEXT_CAP: usize = MAX_EXTRACTED_TEXT_BYTES + 4096;
 
 #[derive(Debug, Clone)]
 pub enum AttachmentKind {
@@ -383,14 +388,20 @@ fn clip_utf8(text: &str, max_bytes: usize) -> (String, bool) {
 fn read_zip_entry_bounded(
     archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     name: &str,
+    remaining_xml_budget: &mut u64,
 ) -> Option<String> {
+    if *remaining_xml_budget == 0 {
+        return None;
+    }
     let entry = archive.by_name(name).ok()?;
-    let mut limited = entry.take(MAX_XML_ENTRY_DECOMPRESSED + 1);
+    let cap = MAX_XML_ENTRY_DECOMPRESSED.min(*remaining_xml_budget);
+    let mut limited = entry.take(cap.saturating_add(1));
     let mut buf = Vec::new();
     limited.read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > MAX_XML_ENTRY_DECOMPRESSED {
-        buf.truncate(MAX_XML_ENTRY_DECOMPRESSED as usize);
+    if buf.len() as u64 > cap {
+        buf.truncate(cap as usize);
     }
+    *remaining_xml_budget = remaining_xml_budget.saturating_sub(buf.len() as u64);
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -405,11 +416,13 @@ fn extract_ooxml_text(bytes: &[u8], ext: &str) -> Result<String, String> {
     let cursor = std::io::Cursor::new(bytes);
     let mut archive =
         zip::ZipArchive::new(cursor).map_err(|err| format!("无法打开 OOXML 压缩包: {err}"))?;
+    let mut xml_budget = MAX_OOXML_TOTAL_DECOMPRESSED;
 
     if ext == "xlsx" {
-        let shared_strings = read_zip_entry_bounded(&mut archive, "xl/sharedStrings.xml")
-            .map(|xml| parse_xlsx_shared_strings(&xml))
-            .unwrap_or_default();
+        let shared_strings =
+            read_zip_entry_bounded(&mut archive, "xl/sharedStrings.xml", &mut xml_budget)
+                .map(|xml| parse_xlsx_shared_strings(&xml))
+                .unwrap_or_default();
         let mut sheets: Vec<String> = Vec::new();
         for i in 0..archive.len() {
             if let Ok(entry) = archive.by_index(i) {
@@ -423,10 +436,15 @@ fn extract_ooxml_text(bytes: &[u8], ext: &str) -> Result<String, String> {
 
         let mut out = String::new();
         for (idx, sheet_name) in sheets.iter().enumerate() {
-            let Some(xml) = read_zip_entry_bounded(&mut archive, sheet_name) else {
+            if out.len() >= OOXML_EXTRACTED_TEXT_CAP {
+                break;
+            }
+            let Some(xml) = read_zip_entry_bounded(&mut archive, sheet_name, &mut xml_budget)
+            else {
                 continue;
             };
-            let table = parse_xlsx_sheet(&xml, &shared_strings);
+            let remaining = OOXML_EXTRACTED_TEXT_CAP.saturating_sub(out.len());
+            let table = parse_xlsx_sheet_bounded(&xml, &shared_strings, remaining);
             if !table.trim().is_empty() {
                 if !out.is_empty() {
                     out.push_str("\n\n");
@@ -465,10 +483,14 @@ fn extract_ooxml_text(bytes: &[u8], ext: &str) -> Result<String, String> {
 
     let mut out = String::new();
     for entry_name in targets {
-        let Some(xml) = read_zip_entry_bounded(&mut archive, &entry_name) else {
+        if out.len() >= OOXML_EXTRACTED_TEXT_CAP {
+            break;
+        }
+        let Some(xml) = read_zip_entry_bounded(&mut archive, &entry_name, &mut xml_budget) else {
             continue;
         };
-        let extracted = extract_xml_text_nodes(&xml);
+        let remaining = OOXML_EXTRACTED_TEXT_CAP.saturating_sub(out.len());
+        let extracted = extract_xml_text_nodes_bounded(&xml, remaining);
         if !extracted.trim().is_empty() {
             if !out.is_empty() {
                 out.push_str("\n\n");
@@ -558,21 +580,48 @@ fn parse_xlsx_shared_strings(xml: &str) -> Vec<String> {
     strings
 }
 
+fn push_capped(dst: &mut String, src: &str, max_bytes: usize) -> bool {
+    let remaining = max_bytes.saturating_sub(dst.len());
+    if remaining == 0 {
+        return true;
+    }
+    if src.len() <= remaining {
+        dst.push_str(src);
+        dst.len() >= max_bytes
+    } else {
+        let (clipped, _) = clip_utf8(src, remaining);
+        dst.push_str(&clipped);
+        true
+    }
+}
+
+#[cfg(test)]
 fn parse_xlsx_sheet(xml: &str, shared_strings: &[String]) -> String {
+    parse_xlsx_sheet_bounded(xml, shared_strings, OOXML_EXTRACTED_TEXT_CAP)
+}
+
+fn parse_xlsx_sheet_bounded(xml: &str, shared_strings: &[String], max_bytes: usize) -> String {
     let mut reader = Reader::from_str(xml);
     let mut out = String::new();
     let mut row_cells: Vec<String> = Vec::new();
+    let mut row_bytes: usize = 0;
     let mut cell_is_shared = false;
     let mut cell_text = String::new();
     let mut in_value = false;
     let mut buf = Vec::new();
 
     loop {
+        if out.len() >= max_bytes {
+            break;
+        }
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let local = e.local_name();
                 match local.as_ref() {
-                    "row" => row_cells.clear(),
+                    "row" => {
+                        row_cells.clear();
+                        row_bytes = 0;
+                    }
                     "c" => {
                         cell_text.clear();
                         cell_is_shared = e
@@ -585,40 +634,57 @@ fn parse_xlsx_sheet(xml: &str, shared_strings: &[String]) -> String {
                 }
             }
             Ok(Event::Text(e)) if in_value => {
-                cell_text.push_str(e.as_ref());
+                let rem = max_bytes.saturating_sub(out.len().saturating_add(row_bytes));
+                let _ = push_capped(&mut cell_text, e.as_ref(), rem.max(64));
             }
             Ok(Event::CData(e)) if in_value => {
-                cell_text.push_str(e.as_ref());
+                let rem = max_bytes.saturating_sub(out.len().saturating_add(row_bytes));
+                let _ = push_capped(&mut cell_text, e.as_ref(), rem.max(64));
             }
             Ok(Event::GeneralRef(e)) if in_value => {
-                cell_text.push_str(&decode_xml_entity(e.as_ref()));
+                let rem = max_bytes.saturating_sub(out.len().saturating_add(row_bytes));
+                let _ = push_capped(&mut cell_text, &decode_xml_entity(e.as_ref()), rem.max(64));
             }
             Ok(Event::End(e)) => {
                 let local = e.local_name();
                 match local.as_ref() {
                     "v" | "t" => in_value = false,
                     "c" => {
+                        let rem = max_bytes.saturating_sub(out.len().saturating_add(row_bytes));
                         let resolved = if cell_is_shared {
-                            cell_text
+                            let s = cell_text
                                 .trim()
                                 .parse::<usize>()
                                 .ok()
                                 .and_then(|idx| shared_strings.get(idx))
-                                .cloned()
-                                .unwrap_or_else(|| cell_text.clone())
+                                .map(String::as_str)
+                                .unwrap_or(cell_text.as_str());
+                            let (clipped, _) = clip_utf8(s, rem);
+                            clipped
                         } else {
-                            cell_text.clone()
+                            let (clipped, _) = clip_utf8(&cell_text, rem);
+                            clipped
                         };
+                        row_bytes = row_bytes.saturating_add(resolved.len() + 1);
                         row_cells.push(resolved);
                         cell_text.clear();
                         cell_is_shared = false;
+                        if out.len().saturating_add(row_bytes) >= max_bytes {
+                            if row_cells.iter().any(|c| !c.trim().is_empty()) {
+                                let _ = push_capped(&mut out, &row_cells.join("\t"), max_bytes);
+                            }
+                            break;
+                        }
                     }
                     "row" => {
                         if row_cells.iter().any(|c| !c.trim().is_empty()) {
-                            out.push_str(&row_cells.join("\t"));
-                            out.push('\n');
+                            let hit_cap = push_capped(&mut out, &row_cells.join("\t"), max_bytes);
+                            if !hit_cap {
+                                let _ = push_capped(&mut out, "\n", max_bytes);
+                            }
                         }
                         row_cells.clear();
+                        row_bytes = 0;
                     }
                     _ => {}
                 }
@@ -631,23 +697,35 @@ fn parse_xlsx_sheet(xml: &str, shared_strings: &[String]) -> String {
     out
 }
 
+#[cfg(test)]
 fn extract_xml_text_nodes(xml: &str) -> String {
+    extract_xml_text_nodes_bounded(xml, OOXML_EXTRACTED_TEXT_CAP)
+}
+
+fn extract_xml_text_nodes_bounded(xml: &str, max_bytes: usize) -> String {
     let mut reader = Reader::from_str(xml);
     let mut out = String::new();
     let mut buf = Vec::new();
     loop {
+        if out.len() >= max_bytes {
+            break;
+        }
         match reader.read_event_into(&mut buf) {
             Ok(Event::Text(e)) => {
                 let s: &str = e.as_ref();
-                if !s.is_empty() {
-                    out.push_str(s);
+                if !s.is_empty() && push_capped(&mut out, s, max_bytes) {
+                    break;
                 }
             }
             Ok(Event::CData(e)) => {
-                out.push_str(e.as_ref());
+                if push_capped(&mut out, e.as_ref(), max_bytes) {
+                    break;
+                }
             }
             Ok(Event::GeneralRef(e)) => {
-                out.push_str(&decode_xml_entity(e.as_ref()));
+                if push_capped(&mut out, &decode_xml_entity(e.as_ref()), max_bytes) {
+                    break;
+                }
             }
             Ok(Event::End(e)) => {
                 let name = e.name();
@@ -658,9 +736,13 @@ fn extract_xml_text_nodes(xml: &str) -> String {
                     || local == "row"
                     || local == "si"
                 {
-                    out.push('\n');
-                } else if local.ends_with(":tc") || local == "c" {
-                    out.push('\t');
+                    if push_capped(&mut out, "\n", max_bytes) {
+                        break;
+                    }
+                } else if (local.ends_with(":tc") || local == "c")
+                    && push_capped(&mut out, "\t", max_bytes)
+                {
+                    break;
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
@@ -713,5 +795,23 @@ mod tests {
         let sheet = r#"<worksheet><sheetData><row><c t="s"><v>0</v></c><c t="s"><v>1</v></c><c t="s"><v>2</v></c></row></sheetData></worksheet>"#;
         let table = parse_xlsx_sheet(sheet, &strings);
         assert_eq!(table.trim(), "A\t\tC");
+    }
+
+    #[test]
+    fn xlsx_shared_string_bomb_is_hard_capped_during_parsing() {
+        let huge_str = "A".repeat(32_768);
+        let shared = vec![huge_str];
+        let mut sheet = String::from("<worksheet><sheetData>");
+        for _ in 0..200 {
+            sheet.push_str(r#"<row><c t="s"><v>0</v></c></row>"#);
+        }
+        sheet.push_str("</sheetData></worksheet>");
+        let out = parse_xlsx_sheet_bounded(&sheet, &shared, 4096);
+        assert!(
+            out.len() <= 4096,
+            "output must never exceed max_bytes (got {})",
+            out.len()
+        );
+        assert!(!out.is_empty());
     }
 }

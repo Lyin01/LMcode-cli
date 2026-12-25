@@ -41,43 +41,66 @@ pub struct RemoteStatusSnapshot {
     pub work_dir: String,
 }
 
-struct AuthLimiter {
+struct IpFailureBucket {
     failures: u32,
     window_start: Instant,
+}
+
+const MAX_TRACKED_AUTH_IPS: usize = 256;
+
+struct AuthLimiter {
+    by_ip: std::collections::HashMap<std::net::IpAddr, IpFailureBucket>,
 }
 
 impl AuthLimiter {
     fn new() -> Self {
         Self {
-            failures: 0,
-            window_start: Instant::now(),
+            by_ip: std::collections::HashMap::new(),
         }
     }
 
-    fn is_locked(&mut self) -> bool {
-        if self.window_start.elapsed() >= AUTH_LOCKOUT_WINDOW {
-            self.failures = 0;
-            self.window_start = Instant::now();
+    fn is_locked(&mut self, ip: std::net::IpAddr) -> bool {
+        let Some(bucket) = self.by_ip.get_mut(&ip) else {
+            return false;
+        };
+        if bucket.window_start.elapsed() >= AUTH_LOCKOUT_WINDOW {
+            self.by_ip.remove(&ip);
             return false;
         }
-        self.failures >= MAX_AUTH_FAILURES
+        bucket.failures >= MAX_AUTH_FAILURES
     }
 
-    fn record_failure(&mut self) {
-        if self.window_start.elapsed() >= AUTH_LOCKOUT_WINDOW {
-            self.failures = 0;
-            self.window_start = Instant::now();
+    fn record_failure(&mut self, ip: std::net::IpAddr) {
+        if self.by_ip.len() >= MAX_TRACKED_AUTH_IPS && !self.by_ip.contains_key(&ip) {
+            self.by_ip
+                .retain(|_, b| b.window_start.elapsed() < AUTH_LOCKOUT_WINDOW);
+            if self.by_ip.len() >= MAX_TRACKED_AUTH_IPS
+                && let Some(oldest_key) = self
+                    .by_ip
+                    .iter()
+                    .min_by_key(|(_, b)| b.window_start)
+                    .map(|(k, _)| *k)
+            {
+                self.by_ip.remove(&oldest_key);
+            }
         }
-        self.failures = self.failures.saturating_add(1);
+        let bucket = self.by_ip.entry(ip).or_insert_with(|| IpFailureBucket {
+            failures: 0,
+            window_start: Instant::now(),
+        });
+        if bucket.window_start.elapsed() >= AUTH_LOCKOUT_WINDOW {
+            bucket.failures = 0;
+            bucket.window_start = Instant::now();
+        }
+        bucket.failures = bucket.failures.saturating_add(1);
     }
 
-    fn record_success(&mut self) {
-        self.failures = 0;
+    fn record_success(&mut self, ip: std::net::IpAddr) {
+        self.by_ip.remove(&ip);
     }
 
     fn reset(&mut self) {
-        self.failures = 0;
-        self.window_start = Instant::now();
+        self.by_ip.clear();
     }
 }
 
@@ -145,11 +168,14 @@ impl RemoteService {
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = shutdown_rx.await;
-                })
-                .await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
         });
 
         let lan_urls = discover_lan_urls(port);
@@ -244,12 +270,13 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 
 fn check_auth(
     ctx: &RemoteContext,
+    peer_ip: std::net::IpAddr,
     headers: &HeaderMap,
     query_token: Option<&str>,
 ) -> Result<(), StatusCode> {
     {
         let mut limiter = ctx.auth_limiter.lock().unwrap_or_else(|e| e.into_inner());
-        if limiter.is_locked() {
+        if limiter.is_locked(peer_ip) {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
     }
@@ -261,12 +288,12 @@ fn check_auth(
     let expected = ctx.token.read().map(|g| g.clone()).unwrap_or_default();
     if !expected.is_empty() && constant_time_eq(provided, &expected) {
         if let Ok(mut limiter) = ctx.auth_limiter.lock() {
-            limiter.record_success();
+            limiter.record_success(peer_ip);
         }
         Ok(())
     } else {
         if let Ok(mut limiter) = ctx.auth_limiter.lock() {
-            limiter.record_failure();
+            limiter.record_failure(peer_ip);
         }
         Err(StatusCode::UNAUTHORIZED)
     }
@@ -295,10 +322,11 @@ async fn remote_page() -> Html<&'static str> {
 
 async fn api_state(
     State(ctx): State<Arc<RemoteContext>>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> impl IntoResponse {
-    if let Err(code) = check_auth(&ctx, &headers, q.token.as_deref()) {
+    if let Err(code) = check_auth(&ctx, addr.ip(), &headers, q.token.as_deref()) {
         return (code, "unauthorized").into_response();
     }
     let snap = ctx.status.read().map(|g| g.clone()).unwrap_or_default();
@@ -307,10 +335,11 @@ async fn api_state(
 
 async fn api_events(
     State(ctx): State<Arc<RemoteContext>>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> impl IntoResponse {
-    if let Err(code) = check_auth(&ctx, &headers, q.token.as_deref()) {
+    if let Err(code) = check_auth(&ctx, addr.ip(), &headers, q.token.as_deref()) {
         return (code, "unauthorized").into_response();
     }
     let mut rx = ctx.events.subscribe();
@@ -345,11 +374,12 @@ async fn api_events(
 
 async fn api_message(
     State(ctx): State<Arc<RemoteContext>>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
     axum::Json(body): axum::Json<MessageBody>,
 ) -> StatusCode {
-    if let Err(code) = check_auth(&ctx, &headers, q.token.as_deref()) {
+    if let Err(code) = check_auth(&ctx, addr.ip(), &headers, q.token.as_deref()) {
         return code;
     }
     let text = body.text.trim().to_string();
@@ -362,11 +392,12 @@ async fn api_message(
 
 async fn api_approve(
     State(ctx): State<Arc<RemoteContext>>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
     axum::Json(body): axum::Json<ApproveBody>,
 ) -> StatusCode {
-    if let Err(code) = check_auth(&ctx, &headers, q.token.as_deref()) {
+    if let Err(code) = check_auth(&ctx, addr.ip(), &headers, q.token.as_deref()) {
         return code;
     }
     let sid = body.session_id.or_else(|| {
@@ -456,11 +487,11 @@ const log = document.getElementById('log');
 let cur = null;
 let pendingApprovalSid = null;
 function add(text, cls='msg'){ const d=document.createElement('div'); d.className=cls; d.textContent=text; log.appendChild(d); log.scrollTop=log.scrollHeight; return d; }
-function loadState(){ fetch('/api/state', { headers: authHeaders }).then(r=>r.ok?r.json():Promise.reject(r.status)).then(s=>{ document.getElementById('meta').textContent=(s.model||'')+' · '+(s.sessionId||''); }).catch(()=>{ document.getElementById('meta').textContent='未认证（请扫码访问）'; }); }
-loadState();
+function loadState(){ fetch('/api/state', { headers: authHeaders }).then(r=>{ if(r.status===401||r.status===429){ es.close(); } return r.ok?r.json():Promise.reject(r.status); }).then(s=>{ document.getElementById('meta').textContent=(s.model||'')+' · '+(s.sessionId||''); }).catch(()=>{ document.getElementById('meta').textContent='未认证（请重新扫码访问）'; }); }
 const es = new EventSource('/api/events?token='+encodeURIComponent(token));
+loadState();
 es.onopen = ()=>{ loadState(); };
-es.onerror = ()=>{ document.getElementById('meta').textContent='连接已断开（请检查网络或重新扫码）'; };
+es.onerror = ()=>{ document.getElementById('meta').textContent='连接已断开（请检查网络或重新扫码）'; fetch('/api/state', { headers: authHeaders }).then(r=>{ if(r.status===401||r.status===429){ es.close(); document.getElementById('meta').textContent='配对口令已失效，请重新扫码连接'; } }).catch(()=>{}); };
 es.onmessage = (e)=>{
   try {
     const ev = JSON.parse(e.data);

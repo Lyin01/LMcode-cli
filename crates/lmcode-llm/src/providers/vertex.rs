@@ -87,7 +87,13 @@ impl VertexProvider {
         let base_url = config
             .base_url
             .filter(|url| !url.trim().is_empty())
-            .unwrap_or_else(|| format!("https://{location}-aiplatform.googleapis.com"));
+            .unwrap_or_else(|| {
+                if location.eq_ignore_ascii_case("global") {
+                    "https://aiplatform.googleapis.com".to_string()
+                } else {
+                    format!("https://{location}-aiplatform.googleapis.com")
+                }
+            });
         Ok(Self {
             name: config.name,
             model: config.model,
@@ -158,20 +164,19 @@ impl ChatProvider for VertexProvider {
             self.model
         );
 
-        let mut request = self
-            .client
-            .post(&url)
-            .header("accept", "text/event-stream")
-            .json(&body);
+        let mut headers = reqwest::header::HeaderMap::new();
+        super::set_header(&mut headers, "accept", "text/event-stream");
         if let Some(api_key) = options.api_key.as_deref().or(self.api_key.as_deref()) {
-            request = request.header("x-goog-api-key", api_key);
+            super::set_header(&mut headers, "x-goog-api-key", api_key);
         } else {
             let token = self.access_token().await?;
-            request = request.header("authorization", format!("Bearer {token}"));
+            super::set_header(&mut headers, "authorization", &format!("Bearer {token}"));
         }
-        for (name, value) in self.headers.iter().chain(options.headers.iter()) {
-            request = request.header(name, value);
-        }
+        super::apply_headers(
+            &mut headers,
+            self.headers.iter().chain(options.headers.iter()),
+        );
+        let request = self.client.post(&url).headers(headers).json(&body);
 
         let response = request.send().await?;
         let status = response.status();
@@ -417,6 +422,14 @@ AwIDAQAB
         assert_eq!(
             provider.base_url,
             "https://europe-west4-aiplatform.googleapis.com"
+        );
+
+        let mut global_cfg = base_config(Some("p"), Some("k"), None);
+        global_cfg.location = Some("global".to_string());
+        let global_provider = VertexProvider::new(global_cfg).unwrap();
+        assert_eq!(
+            global_provider.base_url,
+            "https://aiplatform.googleapis.com"
         );
     }
 }

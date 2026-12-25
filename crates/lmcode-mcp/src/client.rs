@@ -297,7 +297,28 @@ impl StdioMcpClient {
                         .map(|p| p + 1)
                         .unwrap_or(buf.len());
                     if self.read_buf.len().saturating_add(take) > MAX_STDIO_LINE_BYTES {
+                        let saw_newline = buf[..take].ends_with(b"\n");
+                        self.stdout.consume(take);
                         self.read_buf.clear();
+                        // Discard the rest of this oversized frame through the next `\n`
+                        // so subsequent JSON-RPC responses stay synchronized.
+                        if !saw_newline {
+                            loop {
+                                match tokio::time::timeout_at(deadline, self.stdout.fill_buf())
+                                    .await
+                                {
+                                    Ok(Ok(rest)) if !rest.is_empty() => {
+                                        if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                                            self.stdout.consume(nl + 1);
+                                            break;
+                                        }
+                                        let len = rest.len();
+                                        self.stdout.consume(len);
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
                         return Err(McpError::Protocol(format!(
                             "stdio frame from `{}` exceeded {MAX_STDIO_LINE_BYTES} bytes limit",
                             self.server_name

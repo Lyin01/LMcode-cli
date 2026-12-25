@@ -16,7 +16,13 @@ use lmcode_core::config::PermissionMode;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
-type PendingApprovals = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
+#[derive(Default)]
+struct PendingApprovalState {
+    closed: bool,
+    waiters: HashMap<String, oneshot::Sender<bool>>,
+}
+
+type PendingApprovals = Arc<Mutex<PendingApprovalState>>;
 
 const ALLOWED_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
 const MAX_STDIN_IMAGE_BYTES: usize = 20 * 1024 * 1024;
@@ -204,8 +210,14 @@ impl TurnUi for StreamJsonUi {
             let input: serde_json::Value =
                 serde_json::from_str(arguments).unwrap_or(serde_json::Value::Null);
             let (tx, rx) = oneshot::channel();
-            if let Ok(mut guard) = pending.lock() {
-                guard.insert(request_id.clone(), tx);
+            {
+                let Ok(mut guard) = pending.lock() else {
+                    return false;
+                };
+                if guard.closed {
+                    return false;
+                }
+                guard.waiters.insert(request_id.clone(), tx);
             }
             write_line(&json!({
                 "type": "control_request",
@@ -403,7 +415,7 @@ pub async fn run_stream_json(command: StreamJsonCommand) -> anyhow::Result<()> {
             .enter(&lmcode_core::config::lmcode_home(), true);
     }
 
-    let pending_approvals: PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
+    let pending_approvals: PendingApprovals = Arc::new(Mutex::new(PendingApprovalState::default()));
     let mut ui = StreamJsonUi::new(agent.session_id())
         .with_headless_approval(allow_headless_approve)
         .with_pending_approvals(Arc::clone(&pending_approvals));
@@ -460,7 +472,7 @@ pub async fn run_stream_json(command: StreamJsonCommand) -> anyhow::Result<()> {
                 if let Some(request_id) = value["response"]["request_id"].as_str() {
                     let allow = value["response"]["response"]["behavior"].as_str() == Some("allow");
                     if let Ok(mut guard) = pending_approvals.lock()
-                        && let Some(responder) = guard.remove(request_id)
+                        && let Some(responder) = guard.waiters.remove(request_id)
                     {
                         let _ = responder.send(allow);
                     }
@@ -477,10 +489,12 @@ pub async fn run_stream_json(command: StreamJsonCommand) -> anyhow::Result<()> {
         }
     }
 
-    // Stdin closed: reject any pending approvals before joining the worker so
-    // shutdown never deadlocks waiting for a response that can never arrive.
+    // Stdin closed: mark closed and reject any pending approvals before joining
+    // the worker so shutdown never deadlocks even if the worker asks for approval
+    // after EOF.
     if let Ok(mut guard) = pending_approvals.lock() {
-        for (_, responder) in guard.drain() {
+        guard.closed = true;
+        for (_, responder) in guard.waiters.drain() {
             let _ = responder.send(false);
         }
     }
@@ -630,5 +644,29 @@ mod tests {
             req_counter: 0,
         };
         assert!(yolo_ui.approve("Bash", r#"{"command":"echo ok"}"#).await);
+    }
+
+    #[tokio::test]
+    async fn approval_after_stdin_eof_returns_false_without_deadlocking() {
+        let pending: PendingApprovals = Arc::new(Mutex::new(PendingApprovalState {
+            closed: true,
+            waiters: HashMap::new(),
+        }));
+        let mut ui = StreamJsonUi {
+            session_id: None,
+            pending_text: String::new(),
+            pending_thinking: String::new(),
+            allow_headless_approve: false,
+            pending_approvals: Some(Arc::clone(&pending)),
+            req_counter: 0,
+        };
+        let approved = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            ui.approve("Bash", r#"{"command":"ls"}"#),
+        )
+        .await
+        .expect("approve after EOF must not deadlock");
+        assert!(!approved);
+        assert!(pending.lock().unwrap().waiters.is_empty());
     }
 }

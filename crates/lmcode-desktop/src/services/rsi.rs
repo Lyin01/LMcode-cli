@@ -179,10 +179,35 @@ impl RsiService {
             .unwrap_or_default()
     }
 
-    fn save_state(&self, state: &RsiState) -> Result<(), String> {
+    fn write_atomic(&self, target: PathBuf, raw: &str, label: &str) -> Result<(), String> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         std::fs::create_dir_all(&self.root).map_err(|err| format!("创建 RSI 目录失败: {err}"))?;
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("rsi.json");
+        let tmp = self
+            .root
+            .join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        if let Err(err) = std::fs::write(&tmp, raw) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("写入{label}失败: {err}"));
+        }
+        #[cfg(windows)]
+        if target.exists() {
+            let _ = std::fs::remove_file(&target);
+        }
+        if let Err(err) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("写入{label}失败: {err}"));
+        }
+        Ok(())
+    }
+
+    fn save_state(&self, state: &RsiState) -> Result<(), String> {
         let raw = serde_json::to_string_pretty(state).map_err(|err| err.to_string())?;
-        std::fs::write(self.state_path(), raw).map_err(|err| format!("写入 RSI 状态失败: {err}"))
+        self.write_atomic(self.state_path(), &raw, " RSI 状态")
     }
 
     fn load_deltas(&self) -> Vec<RsiDelta> {
@@ -193,9 +218,8 @@ impl RsiService {
     }
 
     fn save_deltas(&self, deltas: &[RsiDelta]) -> Result<(), String> {
-        std::fs::create_dir_all(&self.root).map_err(|err| format!("创建 RSI 目录失败: {err}"))?;
         let raw = serde_json::to_string_pretty(deltas).map_err(|err| err.to_string())?;
-        std::fs::write(self.deltas_path(), raw).map_err(|err| format!("写入 RSI 增量失败: {err}"))
+        self.write_atomic(self.deltas_path(), &raw, " RSI 增量")
     }
 
     pub fn load_probes(&self) -> Vec<RsiProbeResult> {
@@ -206,9 +230,8 @@ impl RsiService {
     }
 
     pub fn save_probe_results(&self, results: &[RsiProbeResult]) -> Result<(), String> {
-        std::fs::create_dir_all(&self.root).map_err(|err| format!("创建 RSI 目录失败: {err}"))?;
         let raw = serde_json::to_string_pretty(results).map_err(|err| err.to_string())?;
-        std::fs::write(self.probes_path(), raw).map_err(|err| format!("写入探针结果失败: {err}"))
+        self.write_atomic(self.probes_path(), &raw, "探针结果")
     }
 
     pub fn status(&self) -> RsiStatus {
@@ -248,10 +271,13 @@ impl RsiService {
     /// `Ok(None)` = nothing written (RSI disabled, duplicate body, or empty).
     /// `Ok(Some(total))` = written; `total` is the number of stored deltas.
     pub fn append_delta_if_enabled(&self, body: &str) -> Result<Option<usize>, String> {
-        let body = collapse_whitespace(body);
-        if body.is_empty() {
+        let collapsed = collapse_whitespace(body);
+        if collapsed.is_empty() {
             return Ok(None);
         }
+        // Clamp BEFORE duplicate check so repeated long (>MAX_DELTA_CHARS)
+        // deltas match their stored clamped form instead of appending duplicates.
+        let body = clamp_chars(&collapsed, MAX_DELTA_CHARS);
         let mut state = self.load_state();
         if !state.enabled {
             return Ok(None);
@@ -263,7 +289,7 @@ impl RsiService {
         let at = now_stamp();
         deltas.push(RsiDelta {
             at: at.clone(),
-            body: clamp_chars(&body, MAX_DELTA_CHARS),
+            body,
         });
         if deltas.len() > MAX_DELTAS {
             let overflow = deltas.len() - MAX_DELTAS;
@@ -378,10 +404,16 @@ pub async fn probe_all_models(config: &RawConfig) -> Vec<RsiProbeResult> {
         .collect();
     aliases.sort();
     let system = crate::runtime::harness_system_prompt_for_probe();
-    let mut results = Vec::with_capacity(aliases.len());
-    for alias in aliases {
-        results.push(probe_one_model(config, &alias, &system).await);
-    }
+    const PROBE_CONCURRENCY: usize = 4;
+    let mut results: Vec<RsiProbeResult> = futures_util::stream::iter(aliases)
+        .map(|alias| {
+            let system_ref = &system;
+            async move { probe_one_model(config, &alias, system_ref).await }
+        })
+        .buffer_unordered(PROBE_CONCURRENCY)
+        .collect()
+        .await;
+    results.sort_by(|a, b| a.alias.cmp(&b.alias));
     let _ = RsiService::new().save_probe_results(&results);
     results
 }
@@ -578,6 +610,12 @@ mod tests {
 
         svc.clear_deltas().unwrap();
         assert!(svc.status().deltas.is_empty());
+
+        // Long (>MAX_DELTA_CHARS) duplicate must also deduplicate against its clamped stored form.
+        let long_rule = "规".repeat(MAX_DELTA_CHARS + 30);
+        assert_eq!(svc.append_delta_if_enabled(&long_rule).unwrap(), Some(1));
+        assert_eq!(svc.append_delta_if_enabled(&long_rule).unwrap(), None);
+        assert_eq!(svc.status().deltas.len(), 1);
     }
 
     #[test]

@@ -78,7 +78,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 )
                 .padding([6, 10])
                 .style(theme::secondary_button(mode))
-                .on_press(Message::RsiProbeAll),
+                .on_press_maybe((!app.rsi_probing).then_some(Message::RsiProbeAll)),
                 button(text("清空增量").size(12))
                     .padding([6, 10])
                     .style(theme::danger_button(mode))

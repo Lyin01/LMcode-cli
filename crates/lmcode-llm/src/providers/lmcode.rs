@@ -231,17 +231,16 @@ impl ChatProvider for LmcodeProvider {
         }
 
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let mut request = self
-            .client
-            .post(&url)
-            .header("accept", "text/event-stream")
-            .json(&body);
+        let mut headers = reqwest::header::HeaderMap::new();
+        super::set_header(&mut headers, "accept", "text/event-stream");
         if let Some(api_key) = options.api_key.as_deref().or(self.api_key.as_deref()) {
-            request = request.bearer_auth(api_key);
+            super::set_header(&mut headers, "authorization", &format!("Bearer {api_key}"));
         }
-        for (name, value) in self.headers.iter().chain(options.headers.iter()) {
-            request = request.header(name, value);
-        }
+        super::apply_headers(
+            &mut headers,
+            self.headers.iter().chain(options.headers.iter()),
+        );
+        let request = self.client.post(&url).headers(headers).json(&body);
 
         let response = request.send().await?;
         let status = response.status();

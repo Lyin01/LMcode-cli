@@ -17,13 +17,26 @@ const SENSITIVE_NAMES: &[&str] = &[
     "id_ed25519",
 ];
 
+/// Strip a leading Windows drive prefix (`C:`, `E:`) from a path segment so
+/// drive-relative paths like `C:.env` or `E:.git/hooks/pre-commit` do not lose
+/// their filename when stripping NTFS Alternate Data Streams (`:stream`).
+fn strip_windows_drive_prefix(segment: &str) -> &str {
+    let b = segment.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        &segment[2..]
+    } else {
+        segment
+    }
+}
+
 /// Strip Windows NTFS Alternate Data Stream suffixes (`:stream` / `::$DATA`)
 /// when `:` appears after the first character, then trim trailing Windows
 /// ignored spaces and dots.
 pub(crate) fn canonical_segment(segment: &str) -> &str {
-    let without_ads = match segment.find(':') {
-        Some(idx) if idx > 0 => &segment[..idx],
-        _ => segment,
+    let after_drive = strip_windows_drive_prefix(segment);
+    let without_ads = match after_drive.find(':') {
+        Some(idx) if idx > 0 => &after_drive[..idx],
+        _ => after_drive,
     };
     without_ads.trim_end_matches([' ', '.'])
 }
@@ -277,7 +290,9 @@ pub fn is_sensitive_file(path: &str) -> bool {
         .join("/")
         .to_lowercase();
     for suffix in [".aws/credentials", ".gcp/credentials"] {
-        if comparable.ends_with(&format!("/{suffix}"))
+        if comparable == suffix
+            || comparable.starts_with(&format!("{suffix}/"))
+            || comparable.ends_with(&format!("/{suffix}"))
             || comparable.contains(&format!("/{suffix}/"))
         {
             return true;

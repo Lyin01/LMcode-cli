@@ -27,6 +27,29 @@ pub(crate) fn build_http_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+/// Insert (overriding any previous value) a single header into `headers`.
+/// Using `HeaderMap::insert` instead of `RequestBuilder::header` guarantees
+/// custom or per-request headers override defaults/auth instead of emitting
+/// duplicate HTTP headers on the wire.
+pub(crate) fn set_header(headers: &mut reqwest::header::HeaderMap, name: &str, value: &str) {
+    if let (Ok(header_name), Ok(header_value)) = (
+        reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+        reqwest::header::HeaderValue::from_str(value),
+    ) {
+        headers.insert(header_name, header_value);
+    }
+}
+
+/// Apply provider-level and per-request headers in override order.
+pub(crate) fn apply_headers<'a>(
+    headers: &mut reqwest::header::HeaderMap,
+    extra: impl IntoIterator<Item = (&'a String, &'a String)>,
+) {
+    for (name, value) in extra {
+        set_header(headers, name, value);
+    }
+}
+
 /// Provider backend type, mirroring `ProviderTypeSchema` in the TS config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProviderType {

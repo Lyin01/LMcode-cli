@@ -50,21 +50,19 @@ fn route_tool_call_delta(
     arguments_part: Option<String>,
     index: Option<u64>,
 ) {
-    if let Some(index) = index
-        && let Some(target) = merged.iter_mut().rfind(
-            |part| matches!(part, StreamedMessagePart::ToolCall(call) if call.stream_index == Some(index)),
-        )
-        && let StreamedMessagePart::ToolCall(call) = target
-    {
-        append_arguments(call, &arguments_part);
+    if let Some(index) = index {
+        if let Some(StreamedMessagePart::ToolCall(call)) = merged.iter_mut().rfind(|part| {
+            matches!(part, StreamedMessagePart::ToolCall(call) if call.stream_index == Some(index))
+        }) {
+            append_arguments(call, &arguments_part);
+        }
+        // Never fall through to an unrelated earlier tool call when an explicit
+        // stream index has no matching header (e.g., ignored `server_tool_use`).
         return;
     }
 
-    // Sequential fallback: merge into the most recent tool call.
-    if let Some(last) = merged.last_mut()
-        && matches!(last, StreamedMessagePart::ToolCall(_))
-        && let StreamedMessagePart::ToolCall(call) = last
-    {
+    // Sequential fallback: merge into the most recent tool call when index is absent.
+    if let Some(StreamedMessagePart::ToolCall(call)) = merged.last_mut() {
         append_arguments(call, &arguments_part);
     }
     // No pending tool call to route to — drop the delta.
@@ -190,6 +188,19 @@ mod tests {
         let parts = vec![call(0, "Read"), delta(None, "{}")];
         let (_, calls) = assemble_parts(parts);
         assert_eq!(calls[0].arguments.as_deref(), Some("{}"));
+    }
+
+    #[test]
+    fn drops_unmatched_indexed_tool_delta_without_corrupting_prior_call() {
+        let parts = vec![
+            call(1, "Read"),
+            delta(Some(1), "{\"path\":\"a.txt\"}"),
+            // Orphan indexed delta (e.g. from an ignored Anthropic `server_tool_use` block at index 2).
+            delta(Some(2), "{\"query\":\"orphan\"}"),
+        ];
+        let (_, calls) = assemble_parts(parts);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments.as_deref(), Some("{\"path\":\"a.txt\"}"));
     }
 
     #[test]

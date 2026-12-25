@@ -535,6 +535,14 @@ impl Agent {
                 }
             }
         }
+        let len = self.history.len();
+        self.pipeline.on_history_truncated(len);
+        self.computer_use_injector
+            .on_history_truncated(&self.history);
+        if self.preferences_injector.on_history_truncated(len) {
+            self.last_pref_store_version = None;
+        }
+        self.pending_injector.on_history_truncated(len);
         self.last_step_context_tokens = None;
     }
 
@@ -899,6 +907,16 @@ impl Agent {
         self.tools.retain(|tool| !tool.name().starts_with(prefix));
     }
 
+    /// Remove tools matching an exact list of registered tool names (safe for
+    /// sanitized or truncated MCP tool names where raw server prefixes do not match).
+    pub fn remove_tools_by_names(&mut self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        self.tools
+            .retain(|tool| !names.iter().any(|name| name == tool.name()));
+    }
+
     /// Append tools (used when an MCP server is re-enabled at runtime).
     pub fn extend_tools(&mut self, tools: Vec<Arc<dyn Tool>>) {
         self.tools.extend(tools);
@@ -1074,6 +1092,7 @@ impl Agent {
             self.history.pop();
         }
         let len = self.history.len();
+        self.pipeline.on_history_truncated(len);
         self.computer_use_injector
             .on_history_truncated(&self.history);
         if self.preferences_injector.on_history_truncated(len) {
@@ -1443,7 +1462,7 @@ impl Agent {
                     let accesses = tool.declared_file_accesses(&parsed);
                     let session_approved = self.approvals.is_approved(&call.name, &arguments);
                     let arg_matcher = |pattern: &str, is_allow: bool| {
-                        tool.matches_rule_for_decision(&parsed, pattern, is_allow)
+                        tool.matches_rule_for_decision_in(&parsed, pattern, is_allow, &self.cwd)
                     };
                     let decision = decide(
                         &PermissionRequest {
@@ -2027,7 +2046,7 @@ impl Agent {
             None
         };
         let arg_matcher = |pattern: &str, is_allow: bool| {
-            tool.matches_rule_for_decision(&parsed, pattern, is_allow)
+            tool.matches_rule_for_decision_in(&parsed, pattern, is_allow, &self.cwd)
         };
         let decision = decide(
             &PermissionRequest {

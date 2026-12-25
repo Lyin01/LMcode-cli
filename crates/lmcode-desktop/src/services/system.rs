@@ -165,45 +165,96 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
 }
 
 fn is_dangerous_executable(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
     #[cfg(windows)]
     {
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .is_some_and(|ext| {
-                matches!(
-                    ext.as_str(),
-                    "exe"
-                        | "bat"
-                        | "cmd"
-                        | "com"
-                        | "msi"
-                        | "msp"
-                        | "ps1"
-                        | "vbs"
-                        | "vbe"
-                        | "js"
-                        | "jse"
-                        | "wsf"
-                        | "wsh"
-                        | "hta"
-                        | "lnk"
-                        | "scr"
-                        | "pif"
-                        | "reg"
-                        | "cpl"
-                )
-            })
+        ext.is_some_and(|ext| {
+            matches!(
+                ext.as_str(),
+                "exe"
+                    | "bat"
+                    | "cmd"
+                    | "com"
+                    | "msi"
+                    | "msp"
+                    | "msix"
+                    | "appx"
+                    | "ps1"
+                    | "ps1xml"
+                    | "vbs"
+                    | "vbe"
+                    | "js"
+                    | "jse"
+                    | "wsf"
+                    | "wsh"
+                    | "hta"
+                    | "lnk"
+                    | "url"
+                    | "chm"
+                    | "jar"
+                    | "msc"
+                    | "inf"
+                    | "scf"
+                    | "sct"
+                    | "ocx"
+                    | "appref-ms"
+                    | "diagcab"
+                    | "scr"
+                    | "pif"
+                    | "reg"
+                    | "cpl"
+                    | "py"
+                    | "pyw"
+                    | "sh"
+                    | "iso"
+                    | "vhd"
+                    | "vhdx"
+            )
+        })
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
+        if ext.as_deref().is_some_and(|ext| {
+            matches!(
+                ext,
+                "command"
+                    | "sh"
+                    | "bash"
+                    | "zsh"
+                    | "app"
+                    | "workflow"
+                    | "applescript"
+                    | "scpt"
+                    | "desktop"
+                    | "appimage"
+                    | "jar"
+                    | "py"
+                    | "rb"
+                    | "pl"
+            )
+        }) {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(path)
+                && meta.is_file()
+                && (meta.permissions().mode() & 0o111 != 0)
+            {
+                return true;
+            }
+        }
         false
     }
 }
 
-/// Safely open a local file or directory. Executable/script files on Windows are
-/// revealed in Explorer instead of directly executed, returning `Ok(Some(notice))`.
+/// Safely open a local file or directory. Executable/script files (including
+/// symlinks targeting executables or UNC paths) are revealed in the OS file
+/// manager instead of directly executed, returning `Ok(Some(notice))`.
 pub fn open_local_path(path: &Path) -> Result<Option<String>, String> {
     if crate::services::open_target::is_unsafe_remote_or_unc(&path.to_string_lossy()) {
         return Err("已拦截不安全的远程/UNC 路径".to_string());
@@ -216,7 +267,22 @@ pub fn open_local_path(path: &Path) -> Result<Option<String>, String> {
     if !normalized.exists() {
         return Err(format!("路径不存在: {}", normalized.display()));
     }
-    if normalized.is_file() && is_dangerous_executable(&normalized) {
+    let resolved_target = std::fs::canonicalize(&normalized).ok();
+    if let Some(ref target) = resolved_target {
+        let raw_target = target.to_string_lossy();
+        let stripped = raw_target
+            .strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\\{rest}"))
+            .or_else(|| raw_target.strip_prefix(r"\\?\").map(str::to_string))
+            .unwrap_or_else(|| raw_target.into_owned());
+        if crate::services::open_target::is_unsafe_remote_or_unc(&stripped) {
+            return Err("已拦截指向不安全远程/UNC 路径的符号链接".to_string());
+        }
+    }
+    let target_is_dangerous = resolved_target
+        .as_deref()
+        .is_some_and(|t| t.is_file() && is_dangerous_executable(t));
+    if (normalized.is_file() && is_dangerous_executable(&normalized)) || target_is_dangerous {
         reveal_in_file_manager(&normalized)?;
         return Ok(Some(format!(
             "出于安全考虑，已在资源管理器中定位可执行文件：{}",
@@ -339,6 +405,14 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     let mut cb = arboard::Clipboard::new().map_err(|err| format!("剪贴板不可用: {err}"))?;
     cb.set_text(text.to_string())
         .map_err(|err| format!("复制失败: {err}"))
+}
+
+/// Read plain text from the OS clipboard (used by the composer context menu's
+/// Paste action, which must work even when the text editor is not focused).
+pub fn read_clipboard_text() -> Result<String, String> {
+    let mut cb = arboard::Clipboard::new().map_err(|err| format!("剪贴板不可用: {err}"))?;
+    cb.get_text()
+        .map_err(|err| format!("读取剪贴板失败: {err}"))
 }
 
 /// Spawn a clean independent LMCODE Native Desktop window (Claude Desktop / VS Code

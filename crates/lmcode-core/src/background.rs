@@ -185,36 +185,62 @@ impl BackgroundTaskManager {
 
         // Start readers before the waiter so the waiter can drain them to EOF
         // before marking the task terminal (never dropping trailing output).
-        let stdout_handle = stdout
-            .map(|stream| spawn_reader(Arc::clone(self), id.clone(), stream, output_path.clone()));
-        let stderr_handle =
-            stderr.map(|stream| spawn_reader(Arc::clone(self), id.clone(), stream, output_path));
+        // Pass Weak references so dropping the last external Arc<BackgroundTaskManager>
+        // still runs `Drop::drop` and terminates any running child processes.
+        let stdout_handle = stdout.map(|stream| {
+            spawn_reader(
+                Arc::downgrade(self),
+                id.clone(),
+                stream,
+                output_path.clone(),
+            )
+        });
+        let stderr_handle = stderr
+            .map(|stream| spawn_reader(Arc::downgrade(self), id.clone(), stream, output_path));
 
         // The waiter flips the status on exit; it must be started regardless
         // of reader setup so the task can never stay "running" forever.
-        let manager = Arc::clone(self);
+        let manager = Arc::downgrade(self);
         let wait_id = id.clone();
         tokio::spawn(async move {
             let exit = child.wait().await;
             #[cfg(windows)]
-            let finished_job = {
-                let mut tasks = manager.tasks.lock().expect("background tasks lock");
+            let finished_job = manager.upgrade().and_then(|mgr| {
+                let mut tasks = mgr.tasks.lock().expect("background tasks lock");
                 tasks.get_mut(&wait_id).and_then(|entry| entry.job.take())
-            };
+            });
             // Drop the Win32 Job Object immediately after the main shell exits
             // so leaked grandchildren (e.g. headless Chromium) release inherited
             // pipe handles and readers can reach EOF promptly.
             #[cfg(windows)]
             drop(finished_job);
+            #[cfg(not(windows))]
+            if let Some(pid) = pid {
+                let _ = tokio::task::spawn_blocking(move || {
+                    kill_process_tree(pid);
+                })
+                .await;
+            }
 
             const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-            if let Some(handle) = stdout_handle {
-                let _ = tokio::time::timeout(DRAIN_TIMEOUT, handle).await;
+            if let Some(mut handle) = stdout_handle
+                && tokio::time::timeout(DRAIN_TIMEOUT, &mut handle)
+                    .await
+                    .is_err()
+            {
+                handle.abort();
             }
-            if let Some(handle) = stderr_handle {
-                let _ = tokio::time::timeout(DRAIN_TIMEOUT, handle).await;
+            if let Some(mut handle) = stderr_handle
+                && tokio::time::timeout(DRAIN_TIMEOUT, &mut handle)
+                    .await
+                    .is_err()
+            {
+                handle.abort();
             }
 
+            let Some(manager) = manager.upgrade() else {
+                return;
+            };
             let mut tasks = manager.tasks.lock().expect("background tasks lock");
             if let Some(entry) = tasks.get_mut(&wait_id)
                 && entry.status == BackgroundStatus::Running
@@ -396,7 +422,7 @@ impl Drop for BackgroundTaskManager {
 /// Append a stream's bytes to the in-memory tail and the on-disk log. A
 /// failed log open degrades to memory-only capture (never fails the task).
 fn spawn_reader<R>(
-    manager: Arc<BackgroundTaskManager>,
+    manager: std::sync::Weak<BackgroundTaskManager>,
     id: String,
     mut stream: R,
     log_path: PathBuf,
@@ -418,16 +444,21 @@ where
                 Ok(0) | Err(_) => break,
                 Ok(read) => read,
             };
+            let Some(mgr) = manager.upgrade() else {
+                break;
+            };
             pending_utf8.extend_from_slice(&buffer[..read]);
             let chunk = drain_valid_utf8(&mut pending_utf8);
             if chunk.is_empty() {
                 continue;
             }
-            append_chunk(&manager, &id, &chunk, &mut file).await;
+            append_chunk(&mgr, &id, &chunk, &mut file).await;
         }
-        if !pending_utf8.is_empty() {
+        if !pending_utf8.is_empty()
+            && let Some(mgr) = manager.upgrade()
+        {
             let tail = String::from_utf8_lossy(&pending_utf8).into_owned();
-            append_chunk(&manager, &id, &tail, &mut file).await;
+            append_chunk(&mgr, &id, &tail, &mut file).await;
         }
         if let Some(file) = file.as_mut() {
             let _ = file.flush().await;

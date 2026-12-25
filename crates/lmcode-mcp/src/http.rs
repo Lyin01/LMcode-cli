@@ -229,18 +229,32 @@ impl HttpMcpClient {
         body: &Value,
         deadline: tokio::time::Instant,
     ) -> Result<reqwest::Response, McpError> {
-        let mut request = self
-            .client
-            .post(&self.url)
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .json(body);
-        if let Some(session) = &self.session_id {
-            request = request.header(SESSION_HEADER, session);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        if let Some(session) = &self.session_id
+            && let Ok(val) = reqwest::header::HeaderValue::from_str(session)
+        {
+            headers.insert(
+                reqwest::header::HeaderName::from_static(SESSION_HEADER),
+                val,
+            );
         }
         for (name, value) in &self.headers {
-            request = request.header(name, value);
+            if let (Ok(header_name), Ok(header_value)) = (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                reqwest::header::HeaderValue::from_str(value),
+            ) {
+                headers.insert(header_name, header_value);
+            }
         }
+        let request = self.client.post(&self.url).headers(headers).json(body);
 
         let response = match tokio::time::timeout_at(deadline, request.send()).await {
             Ok(Ok(response)) => response,

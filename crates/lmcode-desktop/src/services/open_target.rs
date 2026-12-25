@@ -765,7 +765,10 @@ fn is_safe_http_url(s: &str) -> bool {
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    {
         Some(&s[prefix.len()..])
     } else {
         None
@@ -1212,5 +1215,11 @@ mod tests {
             resolve_markdown_link("HTTPS://example.com", tmp.path()),
             LinkTarget::ExternalUrl("HTTPS://example.com".to_string())
         );
+
+        // Multi-byte UTF-8 paths whose characters span byte indices 10 / 14
+        // must never panic in `strip_prefix_ignore_ascii_case`.
+        let _ = resolve_markdown_link("中文文档路径测试.md", tmp.path());
+        let _ = resolve_markdown_link("doc/中文目录说明文档.md", tmp.path());
+        let _ = resolve_markdown_link("file://中文目录/测试文档.md", tmp.path());
     }
 }

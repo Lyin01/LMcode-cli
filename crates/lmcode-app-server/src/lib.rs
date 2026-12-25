@@ -44,7 +44,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 
-use export::export_session_archive;
+use export::export_session_archive_from_dir;
 use script::ScriptProvider;
 
 pub use export::export_session_archive as write_session_archive;
@@ -660,10 +660,11 @@ impl Server {
             let mut agent = active.agent.lock().await;
             agent.persist_model(&model).map_err(failed)?;
             agent.set_provider(provider);
-            let (window, max_output) = configured_context_limits(&model);
+            let (window, max_output, image_in) = configured_model_runtime(&model);
             if window > 0 {
                 agent.set_compaction_limits(window, max_output);
             }
+            agent.set_image_in(image_in);
             cwd
         };
         if let Some(active) = self.threads.get_mut(&id) {
@@ -680,8 +681,12 @@ impl Server {
             return Err(RpcError::params("Session thinking level cannot be empty"));
         }
         let level = level.to_string();
-        self.with_agent(&id, |agent| agent.persist_thinking(&level))
-            .await
+        self.with_agent(&id, |agent| {
+            agent.persist_thinking(&level)?;
+            agent.set_thinking_level(Some(level.clone()));
+            Ok(())
+        })
+        .await
     }
 
     async fn thread_set_permission(&mut self, params: &Value) -> Result<Value, RpcError> {
@@ -1153,8 +1158,15 @@ impl Server {
         {
             std::fs::create_dir_all(parent).map_err(failed)?;
         }
-        export_session_archive(&cwd, id, &session.messages, &output, false)
-            .map_err(RpcError::failed)?;
+        export_session_archive_from_dir(
+            &cwd,
+            session.directory(),
+            id,
+            &session.messages,
+            &output,
+            false,
+        )
+        .map_err(RpcError::failed)?;
         Ok(json!({"zipPath": output.display().to_string()}))
     }
 
@@ -1452,12 +1464,18 @@ async fn open_thread(
     let cron = Arc::new(Mutex::new(CronStore::with_dir(cron_dir)));
 
     let mut agent = Agent::new(provider, tools, "You are LMcode.", cwd.to_path_buf());
-    let (window, max_output) = configured_context_limits(model);
+    let (window, max_output, image_in) = configured_model_runtime(model);
     if window > 0 {
         agent.set_compaction_limits(window, max_output);
     }
+    agent.set_image_in(image_in);
     if let Ok(config) = load_config(None) {
         agent.apply_permission_config(&config);
+        agent.apply_loop_control_config(&config);
+    }
+    let thinking = session.state.thinking.trim();
+    if !thinking.is_empty() {
+        agent.set_thinking_level(Some(thinking.to_string()));
     }
     if let Some(mode) = session
         .state
@@ -2401,22 +2419,38 @@ fn require_bool(params: &Value, key: &str) -> Result<bool, RpcError> {
         .ok_or_else(|| RpcError::params(format!("missing `{key}`")))
 }
 
-fn configured_context_limits(model: &str) -> (u64, u64) {
+fn configured_model_runtime(model: &str) -> (u64, u64, bool) {
     load_config(None)
         .ok()
         .and_then(|config| {
-            config.models.get(model).map(|alias| {
-                (
-                    alias.max_context_size.unwrap_or(0),
-                    alias.max_output_size.unwrap_or(8192),
-                )
-            })
+            resolve_model(&config, Some(model))
+                .ok()
+                .map(|resolved| {
+                    (
+                        resolved.max_context_size.unwrap_or(0),
+                        resolved.max_output_size.unwrap_or(8192),
+                        resolved.image_in,
+                    )
+                })
+                .or_else(|| {
+                    config.models.get(model).map(|alias| {
+                        (
+                            alias.max_context_size.unwrap_or(0),
+                            alias.max_output_size.unwrap_or(8192),
+                            alias
+                                .capabilities
+                                .as_ref()
+                                .and_then(|c| c.image_in)
+                                .unwrap_or(true),
+                        )
+                    })
+                })
         })
-        .unwrap_or((0, 8192))
+        .unwrap_or((0, 8192, true))
 }
 
 fn configured_context_window(model: &str) -> u64 {
-    configured_context_limits(model).0
+    configured_model_runtime(model).0
 }
 
 fn image_urls(params: &Value) -> Vec<String> {

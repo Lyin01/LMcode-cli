@@ -7,12 +7,12 @@ pub mod panels;
 pub mod purge_panel;
 pub mod remote_panel;
 pub mod rsi_panel;
+pub mod selectable;
 pub mod settings;
 pub mod sidebar;
 pub mod topbar;
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::cell::Cell;
 use std::time::Duration;
 
 use iced::widget::{
@@ -23,7 +23,9 @@ use iced::{Alignment, Border, Color, Element, Length, Padding, Pixels};
 use lmcode_core::config::PermissionMode;
 
 use crate::services::window_state::normalize_project_key;
-use crate::state::{App, CMD_PALETTE_INPUT_ID, CMD_PALETTE_SCROLL_ID, Message, RightPanel};
+use crate::state::{
+    App, CMD_PALETTE_INPUT_ID, CMD_PALETTE_SCROLL_ID, ContextMenuState, Message, RightPanel,
+};
 use crate::theme::{self, ThemeMode};
 
 const SIDEBAR_WIDTH: f32 = 258.0;
@@ -273,7 +275,62 @@ pub fn view(app: &App) -> Element<'_, Message> {
         layers = layers.push(view_command_palette(app));
     }
 
+    // Right-click context menu (transcript copy / composer edit actions)
+    if let Some(menu) = &app.context_menu {
+        let backdrop = button(space())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::transparent_backdrop_button())
+            .on_press(Message::CloseContextMenu);
+        let menu_anchor = container(view_context_menu(app, menu))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Left)
+            .align_y(iced::alignment::Vertical::Top)
+            .padding(Padding {
+                top: menu.y,
+                right: 0.0,
+                bottom: 0.0,
+                left: menu.x,
+            });
+        layers = layers.push(backdrop).push(menu_anchor);
+    }
+
     layers.width(Length::Fill).height(Length::Fill).into()
+}
+
+fn view_context_menu<'a>(app: &'a App, menu: &'a ContextMenuState) -> Element<'a, Message> {
+    let mode = app.theme_mode;
+    let t = theme::tokens(mode);
+    let mut entries_col = column![].spacing(2).width(Length::Fill);
+    for entry in &menu.entries {
+        let mut r = row![
+            text(entry.label.clone()).size(12.5).color(t.text_primary),
+            space::horizontal(),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+        if !entry.shortcut.is_empty() {
+            r = r.push(
+                text(entry.shortcut)
+                    .size(11)
+                    .font(theme::mono_font())
+                    .color(t.text_muted),
+            );
+        }
+        entries_col = entries_col.push(
+            button(r)
+                .width(Length::Fill)
+                .padding([6, 10])
+                .style(theme::ghost_button(mode, false))
+                .on_press(Message::ContextMenuAction(entry.action.clone())),
+        );
+    }
+    container(entries_col)
+        .width(Length::Fixed(menu.width))
+        .padding(6)
+        .style(theme::popover_menu_card(mode))
+        .into()
 }
 
 fn view_topbar_more_menu(app: &App) -> Element<'_, Message> {
@@ -631,11 +688,28 @@ pub struct ChatMarkdownViewer<'a> {
     pub mode: ThemeMode,
     pub copied_key: Option<&'a str>,
     pub key_prefix: String,
+    /// Token bumped by the app to clear any in-widget text selection.
+    pub clear_seq: u64,
+    /// Ordinal counter for code blocks inside this message (avoids hashing
+    /// full code-block bodies on every redraw frame).
+    pub code_block_seq: Cell<usize>,
 }
 
 impl<'a> markdown::Viewer<'a, Message> for ChatMarkdownViewer<'a> {
     fn on_link_click(url: markdown::Uri) -> Message {
         Message::OpenUrl(url.to_string())
+    }
+
+    fn paragraph(
+        &self,
+        settings: markdown::Settings,
+        text: &markdown::Text,
+    ) -> Element<'a, Message> {
+        selectable::SelectableRich::new(text.spans(settings.style).to_vec())
+            .size(settings.text_size)
+            .on_link_click(Self::on_link_click)
+            .clear_seq(self.clear_seq)
+            .into()
     }
 
     fn heading(
@@ -658,10 +732,11 @@ impl<'a> markdown::Viewer<'a, Message> for ChatMarkdownViewer<'a> {
             ..settings.style.font
         };
         container(
-            rich_text(text_content.spans(settings.style))
+            selectable::SelectableRich::new(text_content.spans(settings.style).to_vec())
                 .on_link_click(Self::on_link_click)
                 .font(bold_font)
-                .size(size),
+                .size(size)
+                .clear_seq(self.clear_seq),
         )
         .padding(Padding {
             top: if index > 0 {
@@ -688,10 +763,9 @@ impl<'a> markdown::Viewer<'a, Message> for ChatMarkdownViewer<'a> {
         let label: Element<'a, Message> = if !title.trim().is_empty() {
             text(title).size(12.5).color(t.link).into()
         } else if !alt_spans.is_empty() {
-            rich_text(alt_spans)
-                .size(12.5)
-                .on_link_click(Self::on_link_click)
-                .into()
+            // Keep non-capturing `rich_text` inside the outer `button` so clicks
+            // on image chips with alt text are never swallowed by `SelectableRich`.
+            rich_text(alt_spans).size(12.5).into()
         } else {
             text(truncate_display_width(url, 48))
                 .size(12.5)
@@ -720,9 +794,9 @@ impl<'a> markdown::Viewer<'a, Message> for ChatMarkdownViewer<'a> {
         code: &'a str,
         lines: &'a [markdown::Text],
     ) -> Element<'a, Message> {
-        let mut hasher = DefaultHasher::new();
-        code.hash(&mut hasher);
-        let copy_key = format!("{}-cb-{:x}", self.key_prefix, hasher.finish());
+        let block_idx = self.code_block_seq.get();
+        self.code_block_seq.set(block_idx + 1);
+        let copy_key = format!("{}-cb-{block_idx}", self.key_prefix);
         let is_copied = self.copied_key.is_some_and(|k| k == copy_key);
         let lang_label = language
             .map(str::trim)
@@ -782,10 +856,11 @@ impl<'a> markdown::Viewer<'a, Message> for ChatMarkdownViewer<'a> {
                     .size(settings.code_size)
                     .into()
             } else {
-                rich_text(spans)
+                selectable::SelectableRich::new(spans.to_vec())
                     .on_link_click(Self::on_link_click)
                     .font(settings.style.code_block_font)
                     .size(settings.code_size)
+                    .clear_seq(self.clear_seq)
                     .into()
             }
         }))
@@ -857,6 +932,8 @@ pub fn render_markdown<'a>(
         mode: app.theme_mode,
         copied_key,
         key_prefix,
+        clear_seq: app.text_clear_seq,
+        code_block_seq: Cell::new(0),
     };
     markdown::view_with(
         content.items(),
@@ -958,10 +1035,13 @@ pub fn format_tokens(count: u64) -> String {
 }
 
 pub fn relative_time_label(iso: &str) -> String {
+    relative_time_label_at(iso, chrono::Utc::now())
+}
+
+pub fn relative_time_label_at(iso: &str, now: chrono::DateTime<chrono::Utc>) -> String {
     let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(iso) else {
         return iso.chars().take(10).collect();
     };
-    let now = chrono::Utc::now();
     let diff = now.signed_duration_since(parsed.with_timezone(&chrono::Utc));
     let mins = diff.num_minutes();
     if mins < 1 {

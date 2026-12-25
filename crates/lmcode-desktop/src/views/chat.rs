@@ -22,7 +22,7 @@ use crate::theme;
 use crate::views::{
     PermissionChoice, ProjectChoice, ThinkingChoice, center_pane_width, format_tokens,
     icon_tooltip, icons, relative_time_label, render_markdown, short_dir_name, status_pill,
-    truncate_chars, truncate_display_width, truncate_multiline,
+    truncate_display_width, truncate_multiline,
 };
 
 /// Number of newest transcript entries rendered by default. Older entries are
@@ -586,6 +586,8 @@ fn view_tool_group<'a>(app: &'a App, start: usize, end: usize) -> Element<'a, Me
             if let ChatEntry::ToolCall {
                 name,
                 arguments,
+                summary_preview,
+                local_path,
                 output,
                 ok,
                 expanded,
@@ -593,7 +595,15 @@ fn view_tool_group<'a>(app: &'a App, start: usize, end: usize) -> Element<'a, Me
             } = &app.messages[entry_idx]
             {
                 inner = inner.push(view_single_tool_row(
-                    app, entry_idx, name, arguments, output, *ok, *expanded,
+                    app,
+                    entry_idx,
+                    name,
+                    arguments,
+                    summary_preview,
+                    local_path.as_deref(),
+                    output,
+                    *ok,
+                    *expanded,
                 ));
             }
         }
@@ -612,52 +622,14 @@ fn view_tool_group<'a>(app: &'a App, start: usize, end: usize) -> Element<'a, Me
         .into()
 }
 
-fn human_tool_summary(name: &str, arguments: &str) -> String {
-    let trimmed = arguments.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        let pick_str = |keys: &[&str]| -> Option<String> {
-            for k in keys {
-                if let Some(s) = val.get(*k).and_then(|v| v.as_str())
-                    && !s.trim().is_empty()
-                {
-                    return Some(s.trim().to_string());
-                }
-            }
-            None
-        };
-        let lower = name.to_ascii_lowercase();
-        if lower.contains("read") || lower.contains("edit") || lower.contains("write") {
-            if let Some(p) = pick_str(&["path", "file_path", "filePath", "target"]) {
-                return truncate_display_width(&short_dir_name(&p), 42);
-            }
-        } else if lower.contains("bash") || lower.contains("shell") || lower.contains("command") {
-            if let Some(cmd) = pick_str(&["command", "cmd", "script"]) {
-                return truncate_chars(&cmd, 56);
-            }
-        } else if lower.contains("grep") || lower.contains("glob") || lower.contains("search") {
-            if let Some(pat) = pick_str(&["pattern", "query", "regex", "glob"]) {
-                return truncate_chars(&pat, 52);
-            }
-        } else if lower.contains("fetch") || lower.contains("url") {
-            if let Some(u) = pick_str(&["url", "uri"]) {
-                return truncate_chars(&u, 56);
-            }
-        } else if let Some(any) = pick_str(&["path", "query", "command", "prompt", "name", "url"]) {
-            return truncate_chars(&any, 52);
-        }
-    }
-    truncate_chars(trimmed, 56)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn view_single_tool_row<'a>(
     app: &'a App,
     idx: usize,
     name: &'a str,
     arguments: &'a str,
+    summary_preview: &'a str,
+    local_path: Option<&'a std::path::Path>,
     output: &'a str,
     ok: Option<bool>,
     expanded: bool,
@@ -679,12 +651,8 @@ fn view_single_tool_row<'a>(
     } else {
         48
     };
-    let preview_arg = truncate_display_width(&human_tool_summary(name, arguments), arg_cap);
-    let tool_local_path = crate::services::open_target::extract_tool_local_path(
-        name,
-        arguments,
-        &app.snapshot.work_dir,
-    );
+    let preview_arg = truncate_display_width(summary_preview, arg_cap);
+    let tool_local_path = local_path.map(std::path::Path::to_path_buf);
 
     let toggle_btn = button(
         row![
@@ -921,8 +889,11 @@ fn view_entry<'a>(
 
             let scale = app.persisted.font_scale.clamp(0.85, 1.25);
             if !body.trim().is_empty() {
-                bubble_col =
-                    bubble_col.push(text(body.as_str()).size(15.0 * scale).color(t.text_primary));
+                bubble_col = bubble_col.push(
+                    crate::views::selectable::selectable_text(body.clone(), app.text_clear_seq)
+                        .size(15.0 * scale)
+                        .color(t.text_primary),
+                );
             }
 
             let copy_key = format!("user-{idx}");
@@ -1090,11 +1061,18 @@ fn view_entry<'a>(
                 if *thinking_expanded {
                     think_col = think_col.push(
                         container(
-                            scrollable(text(thinking.as_str()).size(12.5).color(t.text_secondary))
-                                .direction(scrollable::Direction::Vertical(
-                                    scrollable::Scrollbar::new().width(4).scroller_width(4),
-                                ))
-                                .style(theme::subtle_scrollable(mode)),
+                            scrollable(
+                                crate::views::selectable::selectable_text(
+                                    thinking.clone(),
+                                    app.text_clear_seq,
+                                )
+                                .size(12.5)
+                                .color(t.text_secondary),
+                            )
+                            .direction(scrollable::Direction::Vertical(
+                                scrollable::Scrollbar::new().width(4).scroller_width(4),
+                            ))
+                            .style(theme::subtle_scrollable(mode)),
                         )
                         .width(Length::Fill)
                         .max_height(260.0)
@@ -1320,12 +1298,22 @@ fn view_entry<'a>(
         ChatEntry::ToolCall {
             name,
             arguments,
+            summary_preview,
+            local_path,
             output,
             ok,
             expanded,
             ..
         } => container(view_single_tool_row(
-            app, idx, name, arguments, output, *ok, *expanded,
+            app,
+            idx,
+            name,
+            arguments,
+            summary_preview,
+            local_path.as_deref(),
+            output,
+            *ok,
+            *expanded,
         ))
         .width(Length::Fill)
         .padding([3, 4])
@@ -1843,7 +1831,13 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
         .size(15.0 * scale)
         .style(theme::composer_editor_style(mode));
 
-    card_col = card_col.push(editor);
+    card_col = card_col.push(crate::views::selectable::RightClickArea::new(
+        editor,
+        |point| Message::OpenComposerContextMenu {
+            x: point.x,
+            y: point.y,
+        },
+    ));
 
     // Integrated bottom controls bar
     let center_w = center_pane_width(app);

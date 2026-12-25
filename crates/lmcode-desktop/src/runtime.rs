@@ -514,6 +514,9 @@ struct LiveSession {
     desired_thinking: Arc<std::sync::RwLock<String>>,
     /// Deferred thinking update requested while a turn is mid-flight (applied on turn end / next turn).
     pending_thinking: Option<String>,
+    /// Deferred `ReloadConfig` received while this session had a turn running;
+    /// applied on turn/compaction completion before any queued prompt starts.
+    pending_config_reload: bool,
     title: String,
     custom_title_pending: bool,
     is_blank: bool,
@@ -1006,6 +1009,114 @@ impl RuntimeWorker {
                     let _ = self.ev_tx.send(RuntimeEvent::SessionEvicted(id));
                 }
             }
+        }
+        self.reap_unused_mcp_pools();
+    }
+
+    /// Drop MCP pools (killing their stdio child servers) for projects that no
+    /// longer have any live session, preventing unbounded subprocess leaks when
+    /// users switch across many workspaces.
+    fn reap_unused_mcp_pools(&mut self) {
+        let active_keys: HashSet<String> = self
+            .live_sessions
+            .values()
+            .map(|s| s.work_dir_key.clone())
+            .collect();
+        self.mcp_pools.retain(|k, _| active_keys.contains(k));
+        self.mcp_statuses_cache
+            .retain(|k, _| active_keys.contains(k));
+        self.mcp_tools_cache.retain(|k, _| active_keys.contains(k));
+    }
+
+    /// Re-apply `self.raw_config` (permissions, sandbox, loop control, computer
+    /// use, skills, system prompt, provider/model) to a single idle `LiveSession`.
+    /// Returns the updated snapshot when this session is currently focused.
+    async fn apply_config_reload_to_slot(&mut self, sid: &str) -> Option<SessionSnapshot> {
+        let default_alias = self.default_model_alias();
+        let active_id = self.active_session_id.clone();
+        let (work_dir, model_alias) = {
+            let slot = self.live_sessions.get(sid)?;
+            if slot.is_turn_running() {
+                return None;
+            }
+            (slot.work_dir.clone(), slot.model_alias.clone())
+        };
+        let skills = discover_skills(&work_dir);
+        let prompt = self.build_system_prompt(&work_dir, &skills);
+        let current_alias_valid = self
+            .raw_config
+            .models
+            .get(&model_alias)
+            .and_then(|m| self.raw_config.providers.get(&m.provider))
+            .is_some_and(|p| p.enabled != Some(false));
+        let target_alias = if current_alias_valid {
+            model_alias
+        } else {
+            default_alias
+        };
+        let slot = self.live_sessions.get_mut(sid)?;
+        slot.pending_config_reload = false;
+        let Ok(mut agent) = slot.agent.try_lock() else {
+            slot.pending_config_reload = true;
+            return None;
+        };
+        let preserved_perm = slot
+            .has_session_permission_override
+            .then(|| agent.permission_mode());
+        agent.apply_permission_config(&self.raw_config);
+        if let Some(perm) = preserved_perm {
+            agent.set_permission_mode(perm);
+        } else if crate::services::rsi::RsiService::new().yolo_active() {
+            agent.set_permission_mode(PermissionMode::Yolo);
+            agent.set_file_sandbox(FileSandboxMode::FullAccess);
+        }
+        agent.apply_loop_control_config(&self.raw_config);
+        agent.set_computer_use_active(
+            self.raw_config
+                .computer_use
+                .as_ref()
+                .is_some_and(|c| c.enabled),
+        );
+        slot.skills = skills.clone();
+        agent.set_system_prompt(prompt);
+        agent.remove_tools_by_prefix("Skill");
+        agent.extend_tools(vec![Arc::new(SkillTool::new(skills))]);
+
+        let provider_res = resolve_model(&self.raw_config, Some(&target_alias)).and_then(|r| {
+            let max_ctx = r.max_context_size.unwrap_or(128_000);
+            let max_out = r.max_output_size.unwrap_or(8_192);
+            let image_in = r.image_in;
+            let video_in = r.video_in;
+            create_provider(r.into_provider_config())
+                .map(|p| (p, max_ctx, max_out, image_in, video_in))
+                .map_err(|e| lmcode_core::CoreError::Config(e.to_string()))
+        });
+        match provider_res {
+            Ok((provider, max_ctx, max_out, image_in, video_in)) => {
+                slot.model_alias = target_alias;
+                slot.agent_configured = true;
+                if let Ok(mut meta) = slot.cached_meta.write() {
+                    meta.max_context_tokens = max_ctx;
+                }
+                agent.set_provider(provider);
+                agent.set_compaction_limits(max_ctx, max_out);
+                agent.set_image_in(image_in);
+                agent.remove_tools_by_prefix("ReadMediaFile");
+                if let Some(media) = ReadMediaFileTool::new(image_in, video_in) {
+                    agent.extend_tools(vec![Arc::new(media)]);
+                }
+            }
+            Err(err) => {
+                // Purge revoked/disabled provider & secret key from memory immediately.
+                slot.model_alias = target_alias;
+                slot.agent_configured = false;
+                agent.set_provider(Arc::new(UnconfiguredProvider(err.to_string())));
+            }
+        }
+        if slot.session_id == active_id {
+            Some(slot.build_snapshot(&agent).await)
+        } else {
+            None
         }
     }
 
@@ -1614,6 +1725,7 @@ impl RuntimeWorker {
             thinking,
             desired_thinking,
             pending_thinking: None,
+            pending_config_reload: false,
             title,
             custom_title_pending: false,
             is_blank,
@@ -1734,6 +1846,16 @@ impl RuntimeWorker {
 
     async fn handle_mcp_connected(&mut self, outcome: McpConnectOutcome) {
         self.mcp_in_flight.remove(&outcome.work_dir_key);
+        let still_needed = self
+            .live_sessions
+            .values()
+            .any(|slot| slot.work_dir_key == outcome.work_dir_key);
+        if !still_needed {
+            // Project was evicted before connection finished: drop manager so
+            // stdio child processes exit instead of leaking in `mcp_pools`.
+            drop(outcome.manager);
+            return;
+        }
         for (ok, line) in &outcome.logs {
             if !ok {
                 let _ = self.ev_tx.send(RuntimeEvent::Notice(line.clone()));
@@ -1791,6 +1913,7 @@ impl RuntimeWorker {
                 is_blank_after,
                 failed_prompt,
             } => {
+                let mut pending_reload = false;
                 if let Some(slot) = self.live_sessions.get_mut(&session_id)
                     && !slot.deleted.load(Ordering::SeqCst)
                 {
@@ -1799,9 +1922,24 @@ impl RuntimeWorker {
                     slot.custom_title_pending = false;
                     slot.last_failed_prompt = failed_prompt;
                     slot.flush_pending_mcp_tools_if_idle().await;
+                    pending_reload = slot.pending_config_reload;
                 }
+                let final_snap = if pending_reload {
+                    if let Some(reloaded_snap) = self.apply_config_reload_to_slot(&session_id).await
+                    {
+                        let _ = self.ev_tx.send(RuntimeEvent::SnapshotUpdated {
+                            session_id: session_id.clone(),
+                            snapshot: reloaded_snap.clone(),
+                        });
+                        reloaded_snap
+                    } else {
+                        snapshot
+                    }
+                } else {
+                    snapshot
+                };
                 if session_id == self.active_session_id {
-                    self.update_remote_status(&snapshot);
+                    self.update_remote_status(&final_snap);
                 }
                 let sessions = self.merge_cached_sessions().await;
                 let _ = self.ev_tx.send(RuntimeEvent::SessionsUpdated(sessions));
@@ -1813,18 +1951,33 @@ impl RuntimeWorker {
                 snapshot,
                 history,
             } => {
-                let (skills, wk) = if let Some(slot) = self.live_sessions.get_mut(&session_id) {
-                    slot.title = snapshot.title.clone();
-                    slot.flush_pending_mcp_tools_if_idle().await;
-                    (slot.skills.clone(), slot.work_dir_key.clone())
+                let (skills, wk, pending_reload, queued_entries) =
+                    if let Some(slot) = self.live_sessions.get_mut(&session_id) {
+                        slot.title = snapshot.title.clone();
+                        slot.flush_pending_mcp_tools_if_idle().await;
+                        let queued_entries: Vec<(String, Vec<String>)> =
+                            slot.queued_prompts.iter().cloned().collect();
+                        (
+                            slot.skills.clone(),
+                            slot.work_dir_key.clone(),
+                            slot.pending_config_reload,
+                            queued_entries,
+                        )
+                    } else {
+                        (Vec::new(), String::new(), false, Vec::new())
+                    };
+                let final_snap = if pending_reload {
+                    self.apply_config_reload_to_slot(&session_id)
+                        .await
+                        .unwrap_or(snapshot)
                 } else {
-                    (Vec::new(), String::new())
+                    snapshot
                 };
                 let sessions = self.merge_cached_sessions().await;
                 if session_id == self.active_session_id {
-                    self.update_remote_status(&snapshot);
+                    self.update_remote_status(&final_snap);
                     let _ = self.ev_tx.send(RuntimeEvent::SessionReady {
-                        snapshot,
+                        snapshot: final_snap,
                         history,
                         sessions,
                         available_models: self.available_models(),
@@ -1836,16 +1989,37 @@ impl RuntimeWorker {
                 } else {
                     let _ = self.ev_tx.send(RuntimeEvent::SessionCompacted {
                         session_id: session_id.clone(),
-                        snapshot,
+                        snapshot: final_snap,
                         history,
                     });
                     let _ = self.ev_tx.send(RuntimeEvent::SessionsUpdated(sessions));
                 }
+                // `SessionReady`/`SessionCompacted` replaced the transcript with the
+                // compacted history, wiping any optimistic bubbles for prompts queued
+                // during compaction — re-emit their user bubbles before draining.
+                for (text, images) in queued_entries {
+                    let _ = self.ev_tx.send(RuntimeEvent::UserMessage {
+                        session_id: session_id.clone(),
+                        text,
+                        images,
+                    });
+                }
                 self.drain_next_queued_prompt(&session_id);
             }
             WorkerInternal::CompactFailed { session_id } => {
+                let mut pending_reload = false;
                 if let Some(slot) = self.live_sessions.get_mut(&session_id) {
                     slot.flush_pending_mcp_tools_if_idle().await;
+                    pending_reload = slot.pending_config_reload;
+                }
+                if pending_reload
+                    && let Some(reloaded_snap) = self.apply_config_reload_to_slot(&session_id).await
+                {
+                    self.update_remote_status(&reloaded_snap);
+                    let _ = self.ev_tx.send(RuntimeEvent::SnapshotUpdated {
+                        session_id: session_id.clone(),
+                        snapshot: reloaded_snap,
+                    });
                 }
                 self.drain_next_queued_prompt(&session_id);
             }
@@ -2050,6 +2224,33 @@ impl RuntimeWorker {
                         let was_blank = slot.is_blank;
                         slot.is_blank = false;
                         self.spawn_turn_for(&sid, text, images, was_blank);
+                    } else {
+                        let fallback_snap = SessionSnapshot {
+                            session_id: sid.clone(),
+                            title: String::new(),
+                            work_dir: self.active_work_dir(),
+                            model: self.default_model_alias(),
+                            thinking: "medium".to_string(),
+                            permission: PermissionMode::Manual,
+                            plan_mode: false,
+                            goal: None,
+                            max_context_tokens: 128_000,
+                            context_tokens: 0,
+                            total_tokens: 0,
+                            llm_steps: 0,
+                            tool_calls: 0,
+                        };
+                        let _ = self.ev_tx.send(RuntimeEvent::TurnError {
+                            session_id: sid.clone(),
+                            message: "目标会话已关闭或正在切换，消息未发送".to_string(),
+                        });
+                        let _ = self.ev_tx.send(RuntimeEvent::TurnFinished {
+                            session_id: sid,
+                            steps: 0,
+                            interrupted: true,
+                            hit_step_limit: false,
+                            snapshot: fallback_snap,
+                        });
                     }
                 }
                 RuntimeCommand::Regenerate { session_id } => {
@@ -2747,105 +2948,22 @@ impl RuntimeWorker {
                         .ev_tx
                         .send(RuntimeEvent::AvailableModelsUpdated(models));
 
-                    let default_alias = self.default_model_alias();
                     let active_id = self.active_session_id.clone();
                     let mut active_snap: Option<SessionSnapshot> = None;
                     let mut any_running = false;
-
-                    // Precompute refreshed skills + system prompts outside mutable slot borrow.
-                    let slot_keys: Vec<(String, PathBuf)> = self
-                        .live_sessions
-                        .iter()
-                        .map(|(k, s)| (k.clone(), s.work_dir.clone()))
-                        .collect();
-                    let refreshed_prompts: HashMap<String, (Vec<SkillDefinition>, String)> =
-                        slot_keys
-                            .into_iter()
-                            .map(|(sid, wd)| {
-                                let skills = discover_skills(&wd);
-                                let prompt = self.build_system_prompt(&wd, &skills);
-                                (sid, (skills, prompt))
-                            })
-                            .collect();
-
-                    for (sid, slot) in self.live_sessions.iter_mut() {
-                        if slot.is_turn_running() {
+                    let all_sids: Vec<String> = self.live_sessions.keys().cloned().collect();
+                    for sid in all_sids {
+                        if let Some(slot) = self.live_sessions.get_mut(&sid)
+                            && slot.is_turn_running()
+                        {
+                            slot.pending_config_reload = true;
                             any_running = true;
                             continue;
                         }
-                        let current_alias_valid = self
-                            .raw_config
-                            .models
-                            .get(&slot.model_alias)
-                            .and_then(|m| self.raw_config.providers.get(&m.provider))
-                            .is_some_and(|p| p.enabled != Some(false));
-                        let target_alias = if current_alias_valid {
-                            slot.model_alias.clone()
-                        } else {
-                            default_alias.clone()
-                        };
-                        if let Ok(mut agent) = slot.agent.try_lock() {
-                            let preserved_perm = slot
-                                .has_session_permission_override
-                                .then(|| agent.permission_mode());
-                            agent.apply_permission_config(&self.raw_config);
-                            if let Some(perm) = preserved_perm {
-                                agent.set_permission_mode(perm);
-                            } else if crate::services::rsi::RsiService::new().yolo_active() {
-                                agent.set_permission_mode(PermissionMode::Yolo);
-                                agent.set_file_sandbox(FileSandboxMode::FullAccess);
-                            }
-                            agent.apply_loop_control_config(&self.raw_config);
-                            agent.set_computer_use_active(
-                                self.raw_config
-                                    .computer_use
-                                    .as_ref()
-                                    .is_some_and(|c| c.enabled),
-                            );
-                            if let Some((skills, prompt)) = refreshed_prompts.get(sid) {
-                                slot.skills = skills.clone();
-                                agent.set_system_prompt(prompt.clone());
-                                agent.remove_tools_by_prefix("Skill");
-                                agent.extend_tools(vec![Arc::new(SkillTool::new(skills.clone()))]);
-                            }
-                            let provider_res = resolve_model(&self.raw_config, Some(&target_alias))
-                                .and_then(|r| {
-                                    let max_ctx = r.max_context_size.unwrap_or(128_000);
-                                    let max_out = r.max_output_size.unwrap_or(8_192);
-                                    let image_in = r.image_in;
-                                    let video_in = r.video_in;
-                                    create_provider(r.into_provider_config())
-                                        .map(|p| (p, max_ctx, max_out, image_in, video_in))
-                                        .map_err(|e| lmcode_core::CoreError::Config(e.to_string()))
-                                });
-                            match provider_res {
-                                Ok((provider, max_ctx, max_out, image_in, video_in)) => {
-                                    slot.model_alias = target_alias;
-                                    slot.agent_configured = true;
-                                    if let Ok(mut meta) = slot.cached_meta.write() {
-                                        meta.max_context_tokens = max_ctx;
-                                    }
-                                    agent.set_provider(provider);
-                                    agent.set_compaction_limits(max_ctx, max_out);
-                                    agent.set_image_in(image_in);
-                                    agent.remove_tools_by_prefix("ReadMediaFile");
-                                    if let Some(media) = ReadMediaFileTool::new(image_in, video_in)
-                                    {
-                                        agent.extend_tools(vec![Arc::new(media)]);
-                                    }
-                                }
-                                Err(err) => {
-                                    // Purge revoked/disabled provider & secret key from memory immediately.
-                                    slot.model_alias = target_alias;
-                                    slot.agent_configured = false;
-                                    agent.set_provider(Arc::new(UnconfiguredProvider(
-                                        err.to_string(),
-                                    )));
-                                }
-                            }
-                            if slot.session_id == active_id {
-                                active_snap = Some(slot.build_snapshot(&agent).await);
-                            }
+                        if let Some(snap) = self.apply_config_reload_to_slot(&sid).await
+                            && sid == active_id
+                        {
+                            active_snap = Some(snap);
                         }
                     }
 
@@ -2858,7 +2976,7 @@ impl RuntimeWorker {
                     }
                     self.emit_panels_refresh(false).await;
                     let msg = if any_running {
-                        "配置已保存（模型、技能与空闲会话已热重载，运行中会话不受影响）"
+                        "配置已保存（空闲会话已热重载，运行中会话将在本轮结束后自动生效）"
                     } else {
                         "配置、AGENTS.md 与技能已热重载并生效"
                     };
@@ -3445,7 +3563,10 @@ impl RuntimeWorker {
                         hit_step_limit: done.hit_step_limit,
                         snapshot: snapshot.clone(),
                     });
-                    if done.interrupted && done.steps == 0 {
+                    // `lmcode-core` always rolls back the entire active turn on
+                    // any `interrupted: true` return (even when `steps >= 1`), so
+                    // preserve the prompt for `Regenerate` unconditionally.
+                    if done.interrupted {
                         Some((text, images))
                     } else {
                         None

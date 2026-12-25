@@ -141,18 +141,21 @@ pub fn apply_consolidation(
     store.run_in_tx(|tx| {
         let mut result = ApplyResult::default();
 
-        for memo in &plan.resolved {
-            if crate::store::delete_in_tx(tx, &memo.id)? {
-                result.deleted += 1;
-            } else {
-                result.skipped += 1;
-            }
-        }
-        for memo in &plan.stale {
-            if crate::store::delete_in_tx(tx, &memo.id)? {
-                result.deleted += 1;
-            } else {
-                result.skipped += 1;
+        for memo in plan.resolved.iter().chain(plan.stale.iter()) {
+            // Only prune memos that are STILL live `Pending` entries matching the
+            // planned `recorded_at`, protecting permanent `Task`/`Preference`
+            // knowledge against hallucinated or replayed consolidation plans.
+            match crate::store::find_by_id_in_tx(tx, &memo.id)? {
+                Some(live)
+                    if live.kind == MemoKind::Pending
+                        && live.recorded_at == memo.recorded_at
+                        && crate::store::delete_in_tx(tx, &memo.id)? =>
+                {
+                    result.deleted += 1;
+                }
+                _ => {
+                    result.skipped += 1;
+                }
             }
         }
 
@@ -717,5 +720,47 @@ mod tests {
             MemoKind::Task,
             "mixed group falls back to task"
         );
+    }
+
+    #[test]
+    fn apply_consolidation_refuses_to_delete_non_pending_or_stale_timestamp_memos() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoStore::open(&dir.path().join("memos.sqlite")).unwrap();
+
+        let task_memo = memo("架构决策：使用 Rust", "核心记录", "完成", -1000);
+        let mut pref_memo = memo("偏好：使用 pnpm", "全局偏好", "完成", -1000);
+        pref_memo.kind = MemoKind::Preference;
+        let mut pending_live = memo("待办：清理缓存", "待办", "待跟进", -1000);
+        pending_live.kind = MemoKind::Pending;
+        let mut pending_mismatch = memo("待办：版本已变", "待办", "待跟进", -500);
+        pending_mismatch.kind = MemoKind::Pending;
+
+        store.append(&task_memo).unwrap();
+        store.append(&pref_memo).unwrap();
+        store.append(&pending_live).unwrap();
+        store.append(&pending_mismatch).unwrap();
+
+        let mut stale_timestamp_copy = pending_mismatch.clone();
+        stale_timestamp_copy.recorded_at = -9999;
+
+        let plan = ConsolidationPlan {
+            resolved: vec![task_memo.clone(), pending_live.clone()],
+            stale: vec![pref_memo.clone(), stale_timestamp_copy],
+            duplicate_groups: Vec::new(),
+            related_groups: Vec::new(),
+            summary: PlanSummary::default(),
+        };
+
+        let applied = apply_consolidation(&store, &plan).unwrap();
+        assert_eq!(applied.deleted, 1, "only matching live Pending is deleted");
+        assert_eq!(
+            applied.skipped, 3,
+            "Task, Preference, and mismatched-timestamp Pending must be skipped"
+        );
+        let ids: Vec<String> = store.all().unwrap().into_iter().map(|m| m.id).collect();
+        assert!(ids.contains(&task_memo.id));
+        assert!(ids.contains(&pref_memo.id));
+        assert!(ids.contains(&pending_mismatch.id));
+        assert!(!ids.contains(&pending_live.id));
     }
 }
