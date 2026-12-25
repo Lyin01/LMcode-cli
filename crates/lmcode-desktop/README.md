@@ -2,6 +2,22 @@
 
 纯原生 Rust GPU 桌面客户端（`iced 0.14` + `wgpu` DX12/Vulkan + `tiny-skia` 自动回退），零 Electron、零 WebView2、零 Node.js 运行时，进程内直连 `lmcode-core` / `lmcode-llm` / `lmcode-mcp` / `lmcode-memory`，并与旧版 Electron / CLI / TUI 共享 `~/.lmcode/` 配置、历史会话与记忆库。
 
+## 0.10.12
+
+新增 **DeepSeek 专属防过度思考优化**（仅检测到 DeepSeek 模型时自动启用，非 DeepSeek 模型零改动），并同步完成新一轮全工作区深度 RSI 加固（590 项测试全绿，0 Clippy 警告）：
+
+- **DeepSeek 专属防过度思考 5 层联合优化（严格仅对 DeepSeek 模型生效）**：
+  - **跨轮清理冗余思考上下文（`lmcode-llm`）**：OpenAI Chat Completions 与 Anthropic Messages 协议层自动剥离已完成历史轮次的 `reasoning_content` / `thinking` 块，消除多轮长思维链示范 priming 并显著节省上下文；同时基于 `Message::is_real_user_prompt()` 精确划分轮次边界，即使轮次内穿插 Plan / Goal / Todo / Thinking Guard 注入消息，也完整保留当前活跃工具调用轮次的思考字段，杜绝 400 协议报错。
+  - **DeepSeek Flash 思考强度精准校准（`lmcode-llm` / `lmcode-desktop` / `lmcode-cli`）**：针对 `deepseek-v4.1-flash`、`DEEPSEEK-V4.1-FLASH-1214`、`deepseek-flash` 等 Flash 变体自动降一档校准 OpenAI/Responses `reasoning_effort`（未设置默认显式钉住 `low`，`medium → low`、`high → medium`、`max → high`，`off` 保持关闭）并收紧 Anthropic 端点 `budget_tokens`（Flash `1024/2048/4096/8192`，其它 DeepSeek `1024/3072/8192/16384`）；桌面端与 CLI 新会话在配置 `default_thinking = true` 或默认开启思考时，DeepSeek Flash 自动以 `low` 起步（仍完全尊重用户手动切换与显式 `[thinking] effort`）。
+  - **KV-Cache 友好的精简推理纪律 + 多步过度思考熔断纠偏（`lmcode-core`）**：仅在活跃模型为 DeepSeek 时自动追加紧凑 `<deepseek-reasoning-discipline>` 块（位于 `<rsi-harness>` 之前）与 Flash 快执行规则；中间工具步骤单步思考超阈值（Flash ≥ 1800 字 / 其它 DeepSeek ≥ 3000 字）时在下一步动态尾注 `[DeepSeek Thinking Guard]` 纠偏，非 DeepSeek 模型（Claude / Kimi / Qwen / GPT / Gemini 等）完全零触发。
+  - **桌面端状态徽章（`lmcode-desktop`）**：检测到活跃模型为 DeepSeek 时，在输入框底栏自动显示绿色 `DS 精简思考` 提示徽章，切回其它模型立即隐藏。
+- **全工作区新一轮深度 RSI 修复（覆盖 6 大 crate）**：
+  - **`SwappableProvider` 模型穿透（`lmcode-llm` / `lmcode-core`）**：在 `ChatProvider` 新增 `active_model_name()` / `active_provider_name()` 并在 `SwappableProvider` 穿透底层真实模型，修复桌面端 `SubagentRunner` / `WolfPack` 子代理及用量归因看到 `"dynamic"`、无法触发 DeepSeek 优化与真实模型统计的问题。
+  - **核心轮次与工具引擎（`lmcode-core`）**：修复第 1 步模型请求前误刷 `flush_steers()` 导致 `turn/steer` 竞态吞并首轮主提示的问题；压缩摘要与退出记忆提取（`collect_text`）改为低开销 utility 思考强度（非 Flash 为 `off`、DeepSeek Flash 为 `low`）并接入流式首包/空闲超时控制；补齐并行工具批处理与 `execute_tool` 的 `is_available()` 校验，禁止调用未激活的状态门控工具；`discover_skills` 优先扫描 `$LMCODE_HOME/skills`。
+  - **LLM 与 MCP 协议（`lmcode-llm` / `lmcode-mcp`）**：修复 Gemini / Vertex AI `usageMetadata` 漏计 `thoughtsTokenCount` 思考输出 Token；Windows MCP Stdio 命令识别支持按路径末段文件名识别 `npx`/`npm`/`pnpm`/`yarn`/`bunx`。
+  - **桌面端稳定性与资源回收（`lmcode-desktop`）**：修复 Windows 项目终端在 Shell 退出而后台孙进程占管超时时未中止两个管道读取 Tokio 任务、且未即时关闭 `WinJobGuard` 导致无头子进程泄漏与 `Exited` 后吐出过期输出的问题；移除 `RsiService::write_atomic` 在 Windows 下重命名前先删除目标文件的非原子竞态窗口；加固自动更新器 `SHA256SUMS.txt` 含空格文件名解析与 SemVer 2.0.0 预发布数字段比较（`rc.10 > rc.2`）。
+  - **CLI 与 TUI 对齐（`lmcode-cli` / `lmcode-tui`）**：打通 `lm stream-json --effort` 参数透传，CLI/TUI 启动与恢复会话时同步还原 `thinking`、`permission` 与 `plan_mode` 状态，修复 TUI `/sessions` 切换会话时泄漏上一个会话 Plan 模式的问题。
+
 ## 0.10.11
 
 完成对话划选与右键菜单闭环，并在全工作区 8 个 Rust crate 上完成新一轮深度 RSI 加固（581 项测试全绿，0 Clippy 警告）：
