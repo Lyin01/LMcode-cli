@@ -5291,12 +5291,26 @@ fn initial_thinking_from_config(raw_config: &RawConfig, model_alias: &str) -> St
             return norm;
         }
     }
+    let wire_model = raw_config
+        .models
+        .get(model_alias)
+        .map(|m| m.model.as_str())
+        .unwrap_or(model_alias);
+    let is_ds_flash = lmcode_llm::providers::is_deepseek_flash_model(wire_model)
+        || lmcode_llm::providers::is_deepseek_flash_model(model_alias);
     if let Some(default_on) = raw_config.default_thinking {
         return if default_on {
-            "high".to_string()
+            if is_ds_flash {
+                "low".to_string()
+            } else {
+                "high".to_string()
+            }
         } else {
             "off".to_string()
         };
+    }
+    if is_ds_flash {
+        return "low".to_string();
     }
     let supports = raw_config
         .models
@@ -7201,5 +7215,40 @@ mod tests {
         );
         assert!(app.switching_session);
         assert!(app.snapshot.session_id.is_empty());
+    }
+
+    #[test]
+    fn initial_thinking_calibrates_deepseek_flash_even_when_default_thinking_is_true() {
+        let mut cfg = RawConfig {
+            default_thinking: Some(true),
+            ..Default::default()
+        };
+        cfg.models.insert(
+            "opencode-go/deepseek-v4.1-flash".to_string(),
+            lmcode_core::config::RawModelAlias {
+                provider: "opencode-go".to_string(),
+                model: "deepseek-v4.1-flash".to_string(),
+                ..Default::default()
+            },
+        );
+        cfg.models.insert(
+            "claude-sonnet".to_string(),
+            lmcode_core::config::RawModelAlias {
+                provider: "anthropic".to_string(),
+                model: "claude-sonnet-4-6".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            initial_thinking_from_config(&cfg, "opencode-go/deepseek-v4.1-flash"),
+            "low"
+        );
+        assert_eq!(initial_thinking_from_config(&cfg, "claude-sonnet"), "high");
+
+        cfg.default_thinking = Some(false);
+        assert_eq!(
+            initial_thinking_from_config(&cfg, "opencode-go/deepseek-v4.1-flash"),
+            "off"
+        );
     }
 }

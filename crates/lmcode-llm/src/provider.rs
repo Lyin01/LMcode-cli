@@ -96,6 +96,19 @@ pub trait ChatProvider: Send + Sync {
     /// Model name passed to the upstream API.
     fn model_name(&self) -> &str;
 
+    /// Live backend identifier (overrides [`Self::name`] on dynamic wrappers
+    /// such as `SwappableProvider` that cannot return a borrowed `&str`).
+    fn active_provider_name(&self) -> String {
+        self.name().to_string()
+    }
+
+    /// Live wire model name (overrides [`Self::model_name`] on dynamic wrappers
+    /// such as `SwappableProvider` so subagents, usage tracking, and model-
+    /// specific optimizations always see the real model).
+    fn active_model_name(&self) -> String {
+        self.model_name().to_string()
+    }
+
     /// Send a conversation to the LLM and return a streamed response.
     async fn generate(
         &self,

@@ -1942,6 +1942,31 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
         )
     };
 
+    let active_wire_model = app
+        .raw_config
+        .models
+        .get(&app.snapshot.model)
+        .map(|m| m.model.as_str())
+        .unwrap_or(app.snapshot.model.as_str());
+    let is_deepseek_active = lmcode_llm::providers::is_deepseek_model(active_wire_model)
+        || lmcode_llm::providers::is_deepseek_model(&app.snapshot.model);
+    let deepseek_opt_chip: Option<Element<'_, Message>> = is_deepseek_active.then(|| {
+        icon_tooltip(
+            container(text("DS 精简思考").size(10.5).color(t.success))
+                .padding([2, 6])
+                .style(theme::badge_style(
+                    t.success_soft,
+                    t.success,
+                    iced::Color {
+                        a: 0.25,
+                        ..t.success
+                    },
+                )),
+            "已检测到 DeepSeek 模型，自动启用防过度思考优化（跨轮清理冗余思考上下文、Flash 思考强度校准、精简推理纪律与多步防循环纠偏）；非 DeepSeek 模型不启用",
+            mode,
+        )
+    });
+
     let perm_picker = pick_list(
         PermissionChoice::ALL.as_slice(),
         Some(PermissionChoice(app.snapshot.permission)),
@@ -2083,20 +2108,22 @@ fn view_composer(app: &App, show_project_picker: bool) -> Element<'_, Message> {
 
     if compact_composer {
         let top_controls = left_controls.push(model_picker);
-        let bottom_controls = row![
-            thinking_widget,
-            perm_picker,
-            plan_chip,
-            space::horizontal(),
-            right_actions
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center);
+        let mut bottom_controls = row![thinking_widget].spacing(4).align_y(Alignment::Center);
+        if let Some(ds_chip) = deepseek_opt_chip {
+            bottom_controls = bottom_controls.push(ds_chip);
+        }
+        let bottom_controls = bottom_controls
+            .push(perm_picker)
+            .push(plan_chip)
+            .push(space::horizontal())
+            .push(right_actions);
         card_col = card_col.push(top_controls).push(bottom_controls);
     } else {
-        let bottom_bar = left_controls
-            .push(model_picker)
-            .push(thinking_widget)
+        let mut bottom_bar = left_controls.push(model_picker).push(thinking_widget);
+        if let Some(ds_chip) = deepseek_opt_chip {
+            bottom_bar = bottom_bar.push(ds_chip);
+        }
+        let bottom_bar = bottom_bar
             .push(perm_picker)
             .push(plan_chip)
             .push(space::horizontal())

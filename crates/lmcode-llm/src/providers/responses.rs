@@ -513,9 +513,16 @@ fn build_request_body_with_options(
         body["max_output_tokens"] = json!(max_out);
     }
     if !super::is_explicit_non_reasoning_openai_model(model) {
+        let thinking_disabled = thinking_effort.is_some_and(|e| {
+            let lower = e.trim().to_ascii_lowercase();
+            lower == "off" || lower == "none"
+        });
         let mut effort = thinking_effort
             .and_then(|e| super::gateway_aware_reasoning_effort(e, model, Some(base_url)));
         if effort.is_none() && super::is_glm5_model(model) {
+            effort = Some("low");
+        }
+        if effort.is_none() && !thinking_disabled && super::is_deepseek_flash_model(model) {
             effort = Some("low");
         }
         if let Some(effort) = effort {

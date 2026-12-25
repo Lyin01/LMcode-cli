@@ -463,7 +463,8 @@ fn build_request_body_with_options(
     max_output_size: Option<u64>,
     thinking_effort: Option<&str>,
 ) -> Value {
-    let mut messages = build_messages(history);
+    let is_deepseek = super::is_deepseek_model(model);
+    let mut messages = build_messages_with_options(history, is_deepseek);
     // Prompt caching breakpoints on the last two turns (breakpoints 3 & 4),
     // scanning backward inside each message past non-cacheable thinking blocks.
     let len = messages.len();
@@ -509,10 +510,28 @@ fn build_request_body_with_options(
                     });
                     body["output_config"] = json!({ "effort": canonical });
                 } else {
-                    let desired: u64 = match canonical {
-                        "low" => 1_024,
-                        "medium" => 4_096,
-                        _ => 32_000,
+                    let is_ds_flash = super::is_deepseek_flash_model(model);
+                    let desired: u64 = if is_ds_flash {
+                        // Tighter thinking budgets for DeepSeek Flash models to curb overthinking.
+                        match effort {
+                            "low" => 1_024,
+                            "medium" | "med" => 2_048,
+                            "high" => 4_096,
+                            _ => 8_192,
+                        }
+                    } else if is_deepseek {
+                        match effort {
+                            "low" => 1_024,
+                            "medium" | "med" => 3_072,
+                            "high" => 8_192,
+                            _ => 16_384,
+                        }
+                    } else {
+                        match canonical {
+                            "low" => 1_024,
+                            "medium" => 4_096,
+                            _ => 32_000,
+                        }
                     };
                     let budget = if max_tokens <= desired {
                         let cap = default_max_tokens(model).max(max_tokens);
@@ -569,7 +588,19 @@ fn build_request_body_with_options(
     body
 }
 
+#[allow(dead_code)]
 fn build_messages(history: &[Message]) -> Vec<Value> {
+    build_messages_with_options(history, false)
+}
+
+fn build_messages_with_options(history: &[Message], strip_prior_turn_thinking: bool) -> Vec<Value> {
+    let last_user_idx = if strip_prior_turn_thinking {
+        // Ignore mid-turn `MessageOrigin::Injection` user messages so active-turn
+        // assistant thinking blocks before tool calls are never stripped.
+        history.iter().rposition(Message::is_real_user_prompt)
+    } else {
+        None
+    };
     let mut messages: Vec<Value> = Vec::new();
     let push_blocks = |messages: &mut Vec<Value>, role: &str, mut blocks: Vec<Value>| {
         if blocks.is_empty() {
@@ -585,7 +616,11 @@ fn build_messages(history: &[Message]) -> Vec<Value> {
         messages.push(json!({ "role": role, "content": blocks }));
     };
 
-    for message in history {
+    for (index, message) in history.iter().enumerate() {
+        let include_thinking = match last_user_idx {
+            Some(cut) => index >= cut,
+            None => true,
+        };
         match message.role {
             Role::Tool => {
                 let has_images = message
@@ -621,7 +656,11 @@ fn build_messages(history: &[Message]) -> Vec<Value> {
                 push_blocks(&mut messages, "user", user_blocks(message));
             }
             Role::Assistant => {
-                push_blocks(&mut messages, "assistant", assistant_blocks(message));
+                push_blocks(
+                    &mut messages,
+                    "assistant",
+                    assistant_blocks_with_options(message, include_thinking),
+                );
             }
             Role::System => {
                 let text = message.text();
@@ -686,7 +725,12 @@ fn user_blocks(message: &Message) -> Vec<Value> {
         .collect()
 }
 
+#[allow(dead_code)]
 fn assistant_blocks(message: &Message) -> Vec<Value> {
+    assistant_blocks_with_options(message, true)
+}
+
+fn assistant_blocks_with_options(message: &Message, include_thinking: bool) -> Vec<Value> {
     let mut blocks = Vec::new();
     for part in &message.content {
         match part {
@@ -696,6 +740,9 @@ fn assistant_blocks(message: &Message) -> Vec<Value> {
                 redacted,
                 provider,
             } => {
+                if !include_thinking {
+                    continue;
+                }
                 // Drop thinking/signature blocks minted by foreign providers
                 // (e.g. OpenAI Responses encrypted_content or Gemini thoughtSignature).
                 if provider.as_deref().is_some_and(|p| p != "anthropic") {
@@ -993,5 +1040,78 @@ mod tests {
         let content = body["messages"][1]["content"].as_array().unwrap();
         assert_eq!(content[0]["input"], json!({}));
         assert_eq!(content[1]["input"], json!({}));
+    }
+
+    #[test]
+    fn deepseek_anthropic_tightens_budget_and_strips_prior_turn_thinking_only_for_deepseek() {
+        let hist = vec![
+            Message::user("turn 1"),
+            Message::assistant(
+                vec![
+                    ContentPart::Think {
+                        think: "old turn 1 thought".to_string(),
+                        encrypted: None,
+                        redacted: false,
+                        provider: Some("anthropic".to_string()),
+                    },
+                    ContentPart::Text {
+                        text: "ans 1".to_string(),
+                    },
+                ],
+                vec![],
+            ),
+            Message::user("turn 2"),
+            Message::assistant(
+                vec![ContentPart::Think {
+                    think: "active turn tool thought".to_string(),
+                    encrypted: None,
+                    redacted: false,
+                    provider: Some("anthropic".to_string()),
+                }],
+                vec![ToolCall::new("c1", "Read", Some("{}".to_string()))],
+            ),
+            Message::tool_result("c1", "ok"),
+            // Trailing runtime injection must not strip active-turn thinking above.
+            Message::user("[DeepSeek Thinking Guard]").with_origin(
+                crate::message::MessageOrigin::Injection {
+                    variant: Some("runtime_state".to_string()),
+                },
+            ),
+        ];
+
+        let ds = build_request_body_with_options(
+            "deepseek-flash",
+            "",
+            &[],
+            &hist,
+            Some(65_536),
+            Some("high"),
+        );
+        assert_eq!(ds["thinking"]["budget_tokens"], 4_096);
+        let ds_t1_blocks = ds["messages"][1]["content"].as_array().unwrap();
+        assert!(
+            !ds_t1_blocks.iter().any(|b| b["type"] == "thinking"),
+            "prior-turn thinking must be stripped for DeepSeek"
+        );
+        let ds_t2_blocks = ds["messages"][3]["content"].as_array().unwrap();
+        assert!(
+            ds_t2_blocks.iter().any(|b| b["type"] == "thinking"),
+            "current-turn thinking before a mid-turn injection must be preserved for DeepSeek"
+        );
+
+        let qwen = build_request_body_with_options(
+            "qwen4-max",
+            "",
+            &[],
+            &hist,
+            Some(65_536),
+            Some("high"),
+        );
+        assert_eq!(qwen["thinking"]["budget_tokens"], 32_000);
+        let qwen_t1_blocks = qwen["messages"][1]["content"].as_array().unwrap();
+        assert!(
+            qwen_t1_blocks.iter().any(|b| b["type"] == "thinking"),
+            "non-DeepSeek models must keep their existing thinking blocks"
+        );
     }
 }

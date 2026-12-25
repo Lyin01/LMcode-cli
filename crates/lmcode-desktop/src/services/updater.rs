@@ -215,8 +215,9 @@ fn parse_sha256_sums(text: &str, target_name: &str) -> Option<String> {
         if !is_valid_sha256_hex(&hash_lower) {
             continue;
         }
-        if let Some(name) = parts.next() {
-            let clean = name.trim_start_matches('*').to_ascii_lowercase();
+        let rest = trimmed[hash.len()..].trim();
+        if !rest.is_empty() {
+            let clean = rest.trim_start_matches('*').to_ascii_lowercase();
             let base = clean.rsplit(['/', '\\']).next().unwrap_or(&clean);
             if base == target_lower {
                 return Some(hash_lower);
@@ -281,6 +282,28 @@ fn pick_platform_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
 }
 
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    #[derive(PartialEq, Eq)]
+    enum PreIdent {
+        Num(u64),
+        Str(String),
+    }
+    impl Ord for PreIdent {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            match (self, other) {
+                (Self::Num(a), Self::Num(b)) => a.cmp(b),
+                // SemVer 2.0.0 §11.4.3: numeric identifiers have lower precedence than non-numeric.
+                (Self::Num(_), Self::Str(_)) => std::cmp::Ordering::Less,
+                (Self::Str(_), Self::Num(_)) => std::cmp::Ordering::Greater,
+                (Self::Str(a), Self::Str(b)) => a.cmp(b),
+            }
+        }
+    }
+    impl PartialOrd for PreIdent {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
     #[derive(PartialEq, Eq, PartialOrd, Ord)]
     struct Semver {
         major: u64,
@@ -288,7 +311,7 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
         patch: u64,
         /// `true` for stable releases (sorts greater than prerelease `false`).
         is_stable: bool,
-        prerelease: String,
+        prerelease: Vec<PreIdent>,
     }
 
     let parse = |s: &str| -> Semver {
@@ -306,12 +329,22 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
         let major = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
         let minor = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
         let patch = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        let prerelease = pre
+            .map(|p| {
+                p.split('.')
+                    .map(|ident| match ident.parse::<u64>() {
+                        Ok(n) => PreIdent::Num(n),
+                        Err(_) => PreIdent::Str(ident.to_string()),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Semver {
             major,
             minor,
             patch,
             is_stable: pre.is_none(),
-            prerelease: pre.unwrap_or("").to_string(),
+            prerelease,
         }
     };
     parse(candidate) > parse(current)
@@ -326,6 +359,8 @@ mod tests {
         assert!(is_newer_version("0.10.2", "0.10.3"));
         assert!(is_newer_version("0.10.3", "v1.0.0"));
         assert!(is_newer_version("0.10.3-rc.1", "0.10.3"));
+        assert!(is_newer_version("0.10.3-rc.2", "0.10.3-rc.10"));
+        assert!(!is_newer_version("0.10.3-rc.10", "0.10.3-rc.2"));
         assert!(!is_newer_version("0.10.3", "0.10.3-rc.1"));
         assert!(!is_newer_version("0.10.3", "0.10.3"));
         assert!(!is_newer_version("0.10.3", "0.10.2"));
@@ -334,9 +369,9 @@ mod tests {
     #[test]
     fn parses_sha256_sums_and_sanitizes_filenames() {
         let hash = "a".repeat(64);
-        let body = format!("{hash}  *LMCODE-Setup-0.10.4-x64.exe\n");
+        let body = format!("{hash}  *LMCODE Setup 0.10.4 x64.exe\n");
         assert_eq!(
-            parse_sha256_sums(&body, "LMCODE-Setup-0.10.4-x64.exe").as_deref(),
+            parse_sha256_sums(&body, "LMCODE Setup 0.10.4 x64.exe").as_deref(),
             Some(hash.as_str())
         );
         assert_eq!(

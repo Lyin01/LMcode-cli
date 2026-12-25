@@ -101,6 +101,20 @@ pub struct ProviderConfig {
     pub reasoning_key: Option<String>,
 }
 
+/// True when `model` belongs to the DeepSeek model family (including routed ids
+/// such as `opencode-go/deepseek-v4.1-flash` or `DEEPSEEK-V4.1-FLASH-1214`).
+pub fn is_deepseek_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("deepseek")
+}
+
+/// True when `model` is a DeepSeek Flash reasoning model (e.g. `deepseek-v4.1-flash`,
+/// `deepseek-v4.1-flash-1214`, `deepseek-flash`), which benefits from tighter
+/// anti-overthinking effort calibration.
+pub fn is_deepseek_flash_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("deepseek") && lower.contains("flash")
+}
+
 /// True when `model` is a GLM / ChatGLM family id (including routed names).
 pub(crate) fn is_glm_model(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
@@ -184,6 +198,16 @@ pub(crate) fn gateway_aware_reasoning_effort(
     }
     if is_mimo_model(model) {
         return Some(if mapped == "xhigh" { "high" } else { mapped });
+    }
+    if is_deepseek_flash_model(model) {
+        // DeepSeek Flash variants overthink heavily at standard effort levels;
+        // step each tier down one notch while preserving explicit `max` escalation.
+        return Some(match mapped {
+            "low" | "medium" => "low",
+            "high" => "medium",
+            "xhigh" => "high",
+            other => other,
+        });
     }
     if normalized == "max" && !is_official_openai_base_url(base_url) {
         return Some("max");

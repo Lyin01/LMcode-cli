@@ -194,10 +194,9 @@ impl RsiService {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("写入{label}失败: {err}"));
         }
-        #[cfg(windows)]
-        if target.exists() {
-            let _ = std::fs::remove_file(&target);
-        }
+        // `std::fs::rename` atomically replaces the target on Windows via
+        // `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`, so never delete `target`
+        // beforehand (which would expose a missing-file window to concurrent readers).
         if let Err(err) = std::fs::rename(&tmp, &target) {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("写入{label}失败: {err}"));

@@ -278,9 +278,37 @@ pub fn spawn_agent_worker_with_config(
                 }
                 AgentCommand::SwitchSession(id) => match session_store.load(&cwd, &id) {
                     Ok(session) => {
+                        let saved_thinking = session.state.thinking.trim().to_string();
+                        let saved_permission = session.state.permission.clone();
+                        let saved_plan_mode = session.state.plan_mode;
                         agent.attach_session(session);
+                        if !saved_thinking.is_empty() && !saved_thinking.eq_ignore_ascii_case("off")
+                        {
+                            agent.set_thinking_level(Some(saved_thinking.to_ascii_lowercase()));
+                        }
+                        if let Some(mode) = saved_permission.as_deref().map(str::trim) {
+                            match mode {
+                                "manual" => agent.set_permission_mode(
+                                    lmcode_core::config::PermissionMode::Manual,
+                                ),
+                                "auto" => agent
+                                    .set_permission_mode(lmcode_core::config::PermissionMode::Auto),
+                                "yolo" => agent
+                                    .set_permission_mode(lmcode_core::config::PermissionMode::Yolo),
+                                _ => {}
+                            }
+                        }
+                        let plan_active = {
+                            let plan_handle = agent.plan_handle();
+                            let mut plan = plan_handle.lock().await;
+                            if saved_plan_mode && !plan.is_active() {
+                                let _ = plan.enter(&lmcode_core::config::lmcode_home(), false);
+                            } else if !saved_plan_mode && plan.is_active() {
+                                plan.exit();
+                            }
+                            plan.is_active()
+                        };
                         let entries = crate::app::replay_messages(agent.history());
-                        let plan_active = agent.plan_handle().lock().await.is_active();
                         let _ = events.send(AgentEvent::SessionReplaced {
                             model: current_model.clone(),
                             session: id.clone(),

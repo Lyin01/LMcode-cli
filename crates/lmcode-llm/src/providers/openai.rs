@@ -503,7 +503,12 @@ pub(crate) fn build_request_body_with_options(
     if !system_prompt.is_empty() {
         messages.push(json!({ "role": "system", "content": system_prompt }));
     }
-    messages.extend(history_to_wire(history, reasoning_key));
+    let is_deepseek = super::is_deepseek_model(model);
+    messages.extend(history_to_wire_with_options(
+        history,
+        reasoning_key,
+        is_deepseek,
+    ));
 
     let mut body = json!({
         "model": model,
@@ -536,6 +541,7 @@ pub(crate) fn build_request_body_with_options(
 
     // Auto-enable reasoning_effort when history already carries Think parts and thinking
     // wasn't explicitly turned off (skip non-reasoning gpt-4o/4.1/3.5 models).
+    // For DeepSeek models, prefer `"low"` instead of `"medium"` to avoid overthinking.
     if !thinking_disabled
         && resolved_effort.is_none()
         && !super::is_explicit_non_reasoning_openai_model(model)
@@ -546,8 +552,9 @@ pub(crate) fn build_request_body_with_options(
                 .any(|p| matches!(p, ContentPart::Think { .. }))
         });
         if has_think {
+            let auto_level = if is_deepseek { "low" } else { "medium" };
             resolved_effort =
-                super::gateway_aware_reasoning_effort("medium", model, Some(base_url));
+                super::gateway_aware_reasoning_effort(auto_level, model, Some(base_url));
         }
     }
 
@@ -555,6 +562,12 @@ pub(crate) fn build_request_body_with_options(
     // completion budget on thinking before returning text or tool calls. Always send
     // explicit `low` when thinking is off/unset so responses stay fast and reliable.
     if resolved_effort.is_none() && super::is_glm5_model(model) {
+        resolved_effort = Some("low");
+    }
+
+    // DeepSeek Flash defaults to unbounded thinking when `reasoning_effort` is omitted
+    // on OpenAI-compatible gateways: explicitly pin unset (non-off) requests to `"low"`.
+    if resolved_effort.is_none() && !thinking_disabled && super::is_deepseek_flash_model(model) {
         resolved_effort = Some("low");
     }
 
@@ -595,16 +608,53 @@ pub(crate) fn build_request_body_with_options(
 /// the tool message so every `tool_call_id` is answered in place, and the
 /// images (plus audio and video) are re-sent as one user message after the
 /// tool group — the role this API accepts media on.
+#[allow(dead_code)]
 fn history_to_wire(history: &[Message], reasoning_key: Option<&str>) -> Vec<Value> {
+    history_to_wire_with_options(history, reasoning_key, false)
+}
+
+/// Convert history to OpenAI Chat Completions messages.
+///
+/// When `strip_prior_turn_reasoning` is enabled (DeepSeek models only),
+/// `reasoning_content` is stripped from assistant messages in *completed prior
+/// turns* (strictly before the last `Role::User` message) while preserved on
+/// assistant messages inside the current active turn (required by DeepSeek's
+/// Thinking Mode spec for multi-step tool calls). This prevents multi-turn
+/// reasoning length priming and cuts context bloat without affecting other models.
+fn history_to_wire_with_options(
+    history: &[Message],
+    reasoning_key: Option<&str>,
+    strip_prior_turn_reasoning: bool,
+) -> Vec<Value> {
+    let last_user_idx = if strip_prior_turn_reasoning {
+        // Use `is_real_user_prompt()` rather than raw `Role::User` so runtime
+        // injections appended mid-turn (e.g. Plan/Goal/Todo/`[DeepSeek Thinking Guard]`)
+        // never shift the cutoff past the current turn's active tool-call messages.
+        history.iter().rposition(Message::is_real_user_prompt)
+    } else {
+        None
+    };
     let mut messages = Vec::with_capacity(history.len());
     let mut pending_media = Vec::new();
-    for message in history {
+    for (index, message) in history.iter().enumerate() {
+        let include_reasoning = match last_user_idx {
+            Some(cut) => index >= cut,
+            None => true,
+        };
         if message.role != Role::Tool {
             flush_tool_media(&mut messages, &mut pending_media);
-            messages.push(message_to_wire(message, reasoning_key));
+            messages.push(message_to_wire_with_options(
+                message,
+                reasoning_key,
+                include_reasoning,
+            ));
             continue;
         }
-        messages.push(message_to_wire(message, reasoning_key));
+        messages.push(message_to_wire_with_options(
+            message,
+            reasoning_key,
+            include_reasoning,
+        ));
         pending_media.extend(media_wire_parts(message));
     }
     flush_tool_media(&mut messages, &mut pending_media);
@@ -641,7 +691,16 @@ fn media_wire_parts(message: &Message) -> Vec<Value> {
         .collect()
 }
 
+#[allow(dead_code)]
 fn message_to_wire(message: &Message, reasoning_key: Option<&str>) -> Value {
+    message_to_wire_with_options(message, reasoning_key, true)
+}
+
+fn message_to_wire_with_options(
+    message: &Message,
+    reasoning_key: Option<&str>,
+    include_reasoning: bool,
+) -> Value {
     match message.role {
         Role::System => json!({ "role": "system", "content": message.text() }),
         Role::User => {
@@ -685,19 +744,21 @@ fn message_to_wire(message: &Message, reasoning_key: Option<&str>) -> Value {
                 "role": "assistant",
                 "content": if text.is_empty() { Value::Null } else { json!(text) },
             });
-            let mut reasoning = String::new();
-            for part in &message.content {
-                if let ContentPart::Think {
-                    think, redacted, ..
-                } = part
-                    && !*redacted
-                {
-                    reasoning.push_str(think);
+            if include_reasoning {
+                let mut reasoning = String::new();
+                for part in &message.content {
+                    if let ContentPart::Think {
+                        think, redacted, ..
+                    } = part
+                        && !*redacted
+                    {
+                        reasoning.push_str(think);
+                    }
                 }
-            }
-            if !reasoning.is_empty() {
-                let key = reasoning_key.unwrap_or("reasoning_content");
-                value[key] = json!(reasoning);
+                if !reasoning.is_empty() {
+                    let key = reasoning_key.unwrap_or("reasoning_content");
+                    value[key] = json!(reasoning);
+                }
             }
             if !message.tool_calls.is_empty() {
                 value["tool_calls"] = Value::Array(
@@ -1431,5 +1492,117 @@ mod tests {
             None,
         );
         assert_eq!(body_routed["max_completion_tokens"], 2048);
+    }
+
+    #[test]
+    fn deepseek_optimization_calibrates_flash_effort_and_strips_only_prior_turn_reasoning() {
+        let multi_turn_history = vec![
+            Message::user("turn 1"),
+            Message::assistant(
+                vec![
+                    ContentPart::Think {
+                        think: "old massive turn-1 reasoning".to_string(),
+                        encrypted: None,
+                        redacted: false,
+                        provider: Some("openai".to_string()),
+                    },
+                    ContentPart::Text {
+                        text: "turn 1 answer".to_string(),
+                    },
+                ],
+                vec![],
+            ),
+            Message::user("turn 2"),
+            Message::assistant(
+                vec![ContentPart::Think {
+                    think: "current turn tool reasoning".to_string(),
+                    encrypted: None,
+                    redacted: false,
+                    provider: Some("openai".to_string()),
+                }],
+                vec![ToolCall::new("c1", "Read", Some("{}".to_string()))],
+            ),
+            Message::tool_result("c1", "file body"),
+            // Mid-turn runtime injection (`Role::User` with `MessageOrigin::Injection`)
+            // must NOT cause current-turn tool-call `reasoning_content` to be stripped.
+            Message::user("[DeepSeek Thinking Guard] keep thinking brief").with_origin(
+                crate::message::MessageOrigin::Injection {
+                    variant: Some("runtime_state".to_string()),
+                },
+            ),
+        ];
+
+        // DeepSeek-V4.1-Flash-1214:
+        // - prior-turn reasoning_content stripped, current-turn reasoning_content kept;
+        // - effort calibrated down one notch (high -> medium, medium -> low, None -> low, off -> omitted).
+        let ds_high = build_request_body_with_options(
+            "DEEPSEEK-V4.1-FLASH-1214",
+            "https://opencode.ai/zen/go/v1",
+            "",
+            &[],
+            &multi_turn_history,
+            None,
+            None,
+            Some("high"),
+        );
+        assert_eq!(ds_high["reasoning_effort"], "medium");
+        assert!(ds_high["messages"][1].get("reasoning_content").is_none());
+        assert_eq!(
+            ds_high["messages"][3]["reasoning_content"],
+            "current turn tool reasoning"
+        );
+
+        let ds_med = build_request_body_with_options(
+            "deepseek-v4.1-flash",
+            "https://opencode.ai/zen/go/v1",
+            "",
+            &[],
+            &multi_turn_history,
+            None,
+            None,
+            Some("medium"),
+        );
+        assert_eq!(ds_med["reasoning_effort"], "low");
+
+        let ds_unset = build_request_body_with_options(
+            "deepseek-v4.1-flash",
+            "https://opencode.ai/zen/go/v1",
+            "",
+            &[],
+            &[Message::user("hi")],
+            None,
+            None,
+            None,
+        );
+        assert_eq!(ds_unset["reasoning_effort"], "low");
+
+        let ds_off = build_request_body_with_options(
+            "deepseek-v4.1-flash",
+            "https://opencode.ai/zen/go/v1",
+            "",
+            &[],
+            &[Message::user("hi")],
+            None,
+            None,
+            Some("off"),
+        );
+        assert!(ds_off.get("reasoning_effort").is_none());
+
+        // Non-DeepSeek model (`kimi-k3`): prior-turn reasoning_content untouched & effort untouched.
+        let kimi_high = build_request_body_with_options(
+            "kimi-k3",
+            "https://opencode.ai/zen/go/v1",
+            "",
+            &[],
+            &multi_turn_history,
+            None,
+            None,
+            Some("high"),
+        );
+        assert_eq!(kimi_high["reasoning_effort"], "high");
+        assert_eq!(
+            kimi_high["messages"][1]["reasoning_content"],
+            "old massive turn-1 reasoning"
+        );
     }
 }

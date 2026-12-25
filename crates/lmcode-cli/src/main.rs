@@ -539,6 +539,7 @@ async fn main() -> anyhow::Result<()> {
                 append_system_prompt_file,
                 allowed_tools,
                 disallowed_tools,
+                effort,
                 max_context_tokens,
                 skills_dirs,
                 ..
@@ -568,6 +569,7 @@ async fn main() -> anyhow::Result<()> {
                     permission_mode,
                     allowed_tools,
                     disallowed_tools,
+                    effort,
                     max_context_tokens,
                     skills_dirs,
                 })
@@ -586,6 +588,7 @@ async fn main() -> anyhow::Result<()> {
 
     let config = load_config(cli.config.as_deref())?;
     let resolved = resolve_model(&config, cli.model.as_deref())?;
+    let wire_model = resolved.model.clone();
     let display_name = resolved.display_name.clone();
     let max_context_size = resolved.max_context_size;
     let max_output_size = resolved.max_output_size;
@@ -712,11 +715,28 @@ async fn main() -> anyhow::Result<()> {
     agent.apply_permission_config(&config);
     agent.apply_loop_control_config(&config);
     agent.set_image_in(image_in);
+    let resuming_session = cli.continue_session || cli.session_request().is_some();
+    if let Some(thinking) = resolve_initial_thinking(
+        &config,
+        &wire_model,
+        resuming_session.then_some(session.state.thinking.as_str()),
+        None,
+    ) {
+        agent.set_thinking_level(Some(thinking));
+    }
     if cli.yolo_requested() {
         agent.set_permission_mode(PermissionMode::Yolo);
     } else if cli.auto {
         agent.set_permission_mode(PermissionMode::Auto);
+    } else if resuming_session && let Some(saved_perm) = session.state.permission.as_deref() {
+        match saved_perm.trim() {
+            "manual" => agent.set_permission_mode(PermissionMode::Manual),
+            "auto" => agent.set_permission_mode(PermissionMode::Auto),
+            "yolo" => agent.set_permission_mode(PermissionMode::Yolo),
+            _ => {}
+        }
     }
+    let resumed_plan = resuming_session && session.state.plan_mode;
     agent.attach_plan(Arc::clone(&plan_handle));
     agent.attach_goal(assembled.goal_handle);
     agent.attach_cron(assembled.cron_handle);
@@ -730,13 +750,12 @@ async fn main() -> anyhow::Result<()> {
         agent.attach_memo_store(store);
     }
 
-    // `--plan`: start the session in plan mode (plan file created eagerly
-    // under `<lmcode_home>/plans/<id>.md` to match EnterPlanModeTool).
-    if cli.plan {
+    // `--plan` (or a resumed session saved in plan mode): activate plan mode.
+    if cli.plan || resumed_plan {
         match plan_handle
             .lock()
             .await
-            .enter(&lmcode_core::config::lmcode_home(), true)
+            .enter(&lmcode_core::config::lmcode_home(), cli.plan)
         {
             Ok(path) => ui.info(&format!("plan mode active — plan file: {}", path.display())),
             Err(error) => ui.error(&format!("failed to enter plan mode: {error}")),
@@ -1029,4 +1048,89 @@ async fn main() -> anyhow::Result<()> {
     agent.extract_memories_on_exit().await;
     lsp_registry.stop_all().await;
     Ok(())
+}
+
+/// Resolve the initial thinking effort for CLI / TUI / `stream-json` sessions:
+/// explicit CLI `--effort` > resumed session `thinking` > `[thinking]` table >
+/// `default_thinking` (with DeepSeek Flash calibrated to `"low"`).
+pub(crate) fn resolve_initial_thinking(
+    config: &lmcode_core::config::RawConfig,
+    wire_model: &str,
+    resumed_thinking: Option<&str>,
+    cli_effort: Option<&str>,
+) -> Option<String> {
+    if let Some(effort) = cli_effort.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(effort.to_ascii_lowercase());
+    }
+    if let Some(saved) = resumed_thinking
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"))
+    {
+        return Some(saved.to_ascii_lowercase());
+    }
+    if let Some(tbl) = config.extra.get("thinking").and_then(|v| v.as_table()) {
+        let mode = tbl.get("mode").and_then(|v| v.as_str()).unwrap_or("on");
+        if mode.eq_ignore_ascii_case("off") {
+            return Some("off".to_string());
+        }
+        if let Some(effort) = tbl
+            .get("effort")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(effort.to_ascii_lowercase());
+        }
+    }
+    if let Some(default_on) = config.default_thinking {
+        return Some(if default_on {
+            if lmcode_llm::providers::is_deepseek_flash_model(wire_model) {
+                "low".to_string()
+            } else {
+                "high".to_string()
+            }
+        } else {
+            "off".to_string()
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+mod cli_thinking_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_initial_thinking_respects_effort_resume_and_deepseek_flash() {
+        let mut cfg = lmcode_core::config::RawConfig {
+            default_thinking: Some(true),
+            ..Default::default()
+        };
+
+        // Explicit --effort always wins.
+        assert_eq!(
+            resolve_initial_thinking(&cfg, "deepseek-v4.1-flash", Some("medium"), Some("Max")),
+            Some("max".to_string())
+        );
+        // Resumed non-off session thinking overrides config default.
+        assert_eq!(
+            resolve_initial_thinking(&cfg, "claude-sonnet-4-6", Some("medium"), None),
+            Some("medium".to_string())
+        );
+        // Boolean `default_thinking = true` calibrates DeepSeek Flash to `"low"` and others to `"high"`.
+        assert_eq!(
+            resolve_initial_thinking(&cfg, "deepseek-v4.1-flash", None, None),
+            Some("low".to_string())
+        );
+        assert_eq!(
+            resolve_initial_thinking(&cfg, "claude-sonnet-4-6", None, None),
+            Some("high".to_string())
+        );
+        // `default_thinking = false` explicitly emits `"off"`.
+        cfg.default_thinking = Some(false);
+        assert_eq!(
+            resolve_initial_thinking(&cfg, "deepseek-v4.1-flash", None, None),
+            Some("off".to_string())
+        );
+    }
 }

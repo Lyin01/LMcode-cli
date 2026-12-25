@@ -64,9 +64,14 @@ impl StdioMcpClient {
             {
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let lower = executable.to_ascii_lowercase();
+                let file_stem = std::path::Path::new(executable)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_else(|| lower.clone());
                 let needs_cmd = lower.ends_with(".cmd")
                     || lower.ends_with(".bat")
-                    || matches!(lower.as_str(), "npx" | "npm" | "pnpm" | "yarn");
+                    || matches!(file_stem.as_str(), "npx" | "npm" | "pnpm" | "yarn" | "bunx");
                 let mut cmd = if needs_cmd {
                     let mut c = Command::new("cmd");
                     c.arg("/C").arg(executable).args(&config.args);

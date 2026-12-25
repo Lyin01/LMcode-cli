@@ -232,10 +232,12 @@ fn handle_sse_data(state: &mut StreamState, data: &str) {
     }
 
     if let Some(usage) = value.get("usageMetadata") {
+        let candidates = usage["candidatesTokenCount"].as_u64().unwrap_or(0);
+        let thoughts = usage["thoughtsTokenCount"].as_u64().unwrap_or(0);
         let mut summary = state.summary.lock().unwrap();
         summary.usage = Some(TokenUsage {
             input_tokens: usage["promptTokenCount"].as_u64().unwrap_or(0),
-            output_tokens: usage["candidatesTokenCount"].as_u64().unwrap_or(0),
+            output_tokens: candidates.saturating_add(thoughts),
             cache_read_tokens: usage["cachedContentTokenCount"].as_u64(),
             cache_creation_tokens: None,
             input_excludes_cache: false,
@@ -808,5 +810,26 @@ mod tests {
             body["contents"][1]["parts"][0]["functionCall"]["args"],
             json!({})
         );
+    }
+
+    #[test]
+    fn usage_metadata_includes_thoughts_token_count_in_output_tokens() {
+        let summary = Arc::new(Mutex::new(StreamSummary::default()));
+        let mut state = StreamState {
+            byte_stream: Box::pin(futures_util::stream::empty()),
+            utf8: crate::sse::Utf8StreamDecoder::new(),
+            parser: SseParser::new(),
+            pending: VecDeque::new(),
+            finished: false,
+            summary: Arc::clone(&summary),
+        };
+        handle_sse_data(
+            &mut state,
+            r#"{"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":40,"thoughtsTokenCount":260,"cachedContentTokenCount":25}}"#,
+        );
+        let usage = summary.lock().unwrap().usage.expect("usage recorded");
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.output_tokens, 300);
+        assert_eq!(usage.cache_read_tokens, Some(25));
     }
 }

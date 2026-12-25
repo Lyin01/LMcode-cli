@@ -263,6 +263,7 @@ pub struct StreamJsonCommand {
     pub permission_mode: Option<String>,
     pub allowed_tools: Option<String>,
     pub disallowed_tools: Option<String>,
+    pub effort: Option<String>,
     pub max_context_tokens: Option<u64>,
     pub skills_dirs: Vec<PathBuf>,
 }
@@ -306,6 +307,7 @@ pub async fn run_stream_json(command: StreamJsonCommand) -> anyhow::Result<()> {
 
     let config = lmcode_core::config::load_config(command.config_path.as_deref())?;
     let resolved = lmcode_core::config::resolve_model(&config, command.model.as_deref())?;
+    let wire_model = resolved.model.clone();
     let display_name = resolved.display_name.clone();
     let max_context_size = command.max_context_tokens.or(resolved.max_context_size);
     let max_output_size = resolved.max_output_size;
@@ -370,6 +372,18 @@ pub async fn run_stream_json(command: StreamJsonCommand) -> anyhow::Result<()> {
     agent.apply_permission_config(&config);
     agent.apply_loop_control_config(&config);
     agent.set_image_in(image_in);
+    let resumed_thinking = command
+        .resume
+        .as_ref()
+        .map(|_| session.state.thinking.as_str());
+    if let Some(thinking) = crate::resolve_initial_thinking(
+        &config,
+        &wire_model,
+        resumed_thinking,
+        command.effort.as_deref(),
+    ) {
+        agent.set_thinking_level(Some(thinking));
+    }
     let mut allow_headless_approve =
         matches!(config.default_permission_mode, Some(PermissionMode::Yolo));
     let mut plan_requested = false;

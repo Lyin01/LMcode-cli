@@ -113,6 +113,16 @@ pub fn builtin_skills() -> Vec<SkillDefinition> {
 
 /// Discover skills from project and user directories, plus built-in skills.
 pub fn discover_skills(cwd: &Path) -> Vec<SkillDefinition> {
+    let lmcode_home = crate::config::lmcode_home();
+    let user_home = dirs::home_dir();
+    discover_skills_with_homes(cwd, &lmcode_home, user_home.as_deref())
+}
+
+fn discover_skills_with_homes(
+    cwd: &Path,
+    lmcode_home: &Path,
+    user_home: Option<&Path>,
+) -> Vec<SkillDefinition> {
     let mut skills: Vec<SkillDefinition> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -122,13 +132,30 @@ pub fn discover_skills(cwd: &Path) -> Vec<SkillDefinition> {
     ] {
         collect_directory(&directory, SkillSource::Project, &mut skills, &mut seen);
     }
-    if let Some(home) = dirs::home_dir() {
-        for directory in [
-            home.join(".lmcode").join("skills"),
-            home.join(".agents").join("skills"),
-        ] {
-            collect_directory(&directory, SkillSource::User, &mut skills, &mut seen);
+
+    let custom_lmcode_skills = lmcode_home.join("skills");
+    collect_directory(
+        &custom_lmcode_skills,
+        SkillSource::User,
+        &mut skills,
+        &mut seen,
+    );
+    if let Some(home) = user_home {
+        let default_lmcode_skills = home.join(".lmcode").join("skills");
+        if default_lmcode_skills != custom_lmcode_skills {
+            collect_directory(
+                &default_lmcode_skills,
+                SkillSource::User,
+                &mut skills,
+                &mut seen,
+            );
         }
+        collect_directory(
+            &home.join(".agents").join("skills"),
+            SkillSource::User,
+            &mut skills,
+            &mut seen,
+        );
     }
     for builtin in builtin_skills() {
         if seen.insert(builtin.name.clone()) {
@@ -441,5 +468,26 @@ mod tests {
         let body = skill.load_body().unwrap();
         assert!(body.starts_with("# Instructions"), "got: {body:?}");
         assert!(body.contains("Use --- inline safely"), "got: {body:?}");
+    }
+
+    #[test]
+    fn custom_lmcode_home_skills_take_priority_over_default_home() {
+        let project = tempfile::tempdir().unwrap();
+        let custom_home = tempfile::tempdir().unwrap();
+        let user_home = tempfile::tempdir().unwrap();
+
+        write_skill(&custom_home.path().join("skills"), "shared", "from custom");
+        write_skill(&custom_home.path().join("skills"), "only-custom", "c");
+        write_skill(
+            &user_home.path().join(".lmcode").join("skills"),
+            "shared",
+            "from default",
+        );
+
+        let skills =
+            discover_skills_with_homes(project.path(), custom_home.path(), Some(user_home.path()));
+        let shared = skills.iter().find(|s| s.name == "shared").unwrap();
+        assert_eq!(shared.description, "from custom");
+        assert!(skills.iter().any(|s| s.name == "only-custom"));
     }
 }

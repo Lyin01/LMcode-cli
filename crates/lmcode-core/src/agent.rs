@@ -266,6 +266,20 @@ impl ChatProvider for SwappableProvider {
         "dynamic"
     }
 
+    fn active_provider_name(&self) -> String {
+        self.0
+            .read()
+            .map(|guard| guard.active_provider_name())
+            .unwrap_or_else(|_| "dynamic".to_string())
+    }
+
+    fn active_model_name(&self) -> String {
+        self.0
+            .read()
+            .map(|guard| guard.active_model_name())
+            .unwrap_or_else(|_| "dynamic".to_string())
+    }
+
     async fn generate(
         &self,
         system_prompt: &str,
@@ -336,6 +350,10 @@ pub struct Agent {
     image_in: bool,
     /// Optional thinking/reasoning effort forwarded to providers (`"off"`, `"low"`, `"medium"`, `"high"`, `"max"`).
     thinking_effort: Option<String>,
+    /// DeepSeek-only mid-turn circuit breaker: records character count when the
+    /// previous intermediate tool step overthought so the next step receives a
+    /// concise runtime nudge at the tail of `projected` (never set for other models).
+    deepseek_overthink_nudge: Option<usize>,
     /// Shared with anything that needs to steer while `run_turn` holds `&mut self`.
     steer: Arc<SteerSlot>,
     /// When true, the turn restates the desktop operating contract.
@@ -387,6 +405,7 @@ impl Agent {
             loop_control: None,
             image_in: true,
             thinking_effort: None,
+            deepseek_overthink_nudge: None,
             steer: Arc::new(SteerSlot::new()),
             computer_use_active: false,
             computer_use_injector: crate::injection::ComputerUseInjector::new(),
@@ -573,6 +592,7 @@ impl Agent {
         self.last_step_context_tokens = None;
         self.last_pref_store_version = None;
         self.compaction_memo_warning = None;
+        self.deepseek_overthink_nudge = None;
         self.computer_use_injector.reset();
         self.preferences_injector.reset();
         self.pending_injector.reset();
@@ -896,8 +916,76 @@ impl Agent {
         if !self.turn_reminder.is_empty() {
             sections.push(self.turn_reminder.clone());
         }
+        let active_model = self.active_model_name();
+        if lmcode_llm::providers::is_deepseek_model(&active_model)
+            && let Some(prev_chars) = self.deepseek_overthink_nudge
+        {
+            sections.push(format!(
+                "[DeepSeek Thinking Guard] The previous step spent ~{prev_chars} chars on \
+                 internal reasoning. For this next step, keep thinking strictly to 1–3 short \
+                 bullet lines and immediately invoke the next tool or output the final answer \
+                 without re-verifying settled facts."
+            ));
+        }
         if !sections.is_empty() {
             projected.push(variant_injection(sections.join("\n\n"), "runtime_state"));
+        }
+    }
+
+    /// Resolve the live wire model name, unwrapping [`ProviderSlot`] or
+    /// [`SwappableProvider`] (so both main Desktop sessions and delegated
+    /// subagents always see the real wire model name).
+    fn active_model_name(&self) -> String {
+        if let Some(slot) = &self.provider_slot
+            && let Ok(guard) = slot.read()
+        {
+            return guard.active_model_name();
+        }
+        self.provider.active_model_name()
+    }
+
+    /// Return the static system prompt sent to the model.
+    ///
+    /// Automatically appends a compact `<deepseek-reasoning-discipline>` block
+    /// ONLY when the active provider model is detected as DeepSeek (placed
+    /// immediately before `<rsi-harness` if present so RSI keeps top tail
+    /// priority). Non-DeepSeek models receive `self.system_prompt` verbatim.
+    fn effective_system_prompt(&self) -> std::borrow::Cow<'_, str> {
+        let model = self.active_model_name();
+        if !lmcode_llm::providers::is_deepseek_model(&model) {
+            return std::borrow::Cow::Borrowed(&self.system_prompt);
+        }
+        let flash_line = if lmcode_llm::providers::is_deepseek_flash_model(&model) {
+            "\n6. Flash fast-execution budget: You are a Flash-tier model — strongly favor immediate action and 1–2 short reasoning bullets over extended deliberation."
+        } else {
+            ""
+        };
+        let block = format!(
+            "<deepseek-reasoning-discipline>\n\
+             Keep internal reasoning tight, purposeful, and proportional to task difficulty:\n\
+             1. Direct-action threshold: For greetings, straightforward questions, single-file reads, or routine edits/commands, use at most 1–3 brief internal lines (or none) and act/reply immediately.\n\
+             2. Stop circular verification: Once a plan or answer is clear, commit immediately. Never loop with \"Wait, let me double-check...\" or re-verify already-confirmed facts and unrequested edge cases.\n\
+             3. No draft duplication: Never write out the full answer or complete code inside thinking and then repeat it in the final reply. Decide structure only, then write once in the visible output.\n\
+             4. Fast post-tool momentum: After receiving a tool result, pick the next single tool call or final answer in 1–2 short fragments — never re-summarize the whole conversation from scratch.\n\
+             5. Terse fragments only: Even for complex debugging or architecture tasks, think in terse key-point fragments rather than verbose prose paragraphs.{flash_line}\n\
+             </deepseek-reasoning-discipline>"
+        );
+        if let Some(rsi_pos) = self.system_prompt.find("<rsi-harness") {
+            let before = self.system_prompt[..rsi_pos].trim_end();
+            let after = &self.system_prompt[rsi_pos..];
+            let mut out = String::with_capacity(self.system_prompt.len() + block.len() + 8);
+            if !before.is_empty() {
+                out.push_str(before);
+                out.push_str("\n\n");
+            }
+            out.push_str(&block);
+            out.push_str("\n\n");
+            out.push_str(after);
+            std::borrow::Cow::Owned(out)
+        } else if self.system_prompt.trim().is_empty() {
+            std::borrow::Cow::Owned(block)
+        } else {
+            std::borrow::Cow::Owned(format!("{}\n\n{block}", self.system_prompt.trim_end()))
         }
     }
 
@@ -941,6 +1029,7 @@ impl Agent {
             *guard = Arc::clone(&provider);
         }
         self.provider = provider;
+        self.deepseek_overthink_nudge = None;
     }
 
     /// Rename the attached session and persist `state.json`.
@@ -1099,6 +1188,7 @@ impl Agent {
             self.last_pref_store_version = None;
         }
         self.pending_injector.on_history_truncated(len);
+        self.deepseek_overthink_nudge = None;
     }
 
     async fn run_turn_inner(
@@ -1119,6 +1209,7 @@ impl Agent {
         images: &[String],
         ui: &mut dyn TurnUi,
     ) -> Result<TurnOutcome, CoreError> {
+        self.deepseek_overthink_nudge = None;
         self.steer.activate();
         let _active = TurnActiveGuard(Arc::clone(&self.steer));
         // Flush queued injections (cron fires) before the user input.
@@ -1168,8 +1259,11 @@ impl Agent {
                 });
             }
             // A steer that arrived during the previous step joins the history
-            // before the next model call.
-            self.flush_steers();
+            // before the next model call (never coalesce into step 1 before the
+            // initial prompt has been sent).
+            if steps > 0 {
+                self.flush_steers();
+            }
             self.apply_desktop_injections();
             if steps >= self.max_steps {
                 return Ok(TurnOutcome {
@@ -1204,6 +1298,7 @@ impl Agent {
             }
             self.append_dynamic_injections(&mut projected).await;
 
+            let effective_prompt = self.effective_system_prompt().into_owned();
             let mut stream_attempt = 1u32;
             let (summary_handle, parts) = loop {
                 let stream = tokio::select! {
@@ -1227,7 +1322,7 @@ impl Agent {
                         });
                     }
                     stream_res = self.generate_with_retry(
-                        &self.system_prompt,
+                        &effective_prompt,
                         &tool_definitions,
                         &projected,
                     ) => match stream_res {
@@ -1409,12 +1504,30 @@ impl Agent {
 
             self.usage.record_llm_step();
             if let Some(usage) = summary_handle.lock().expect("summary lock").usage {
-                let model_name = self.provider.model_name().to_string();
+                let model_name = self.active_model_name();
                 self.usage.record(&model_name, usage);
                 self.last_step_context_tokens = Some(usage.total());
             }
 
             let (content, tool_calls) = assemble_parts(parts);
+            let active_model = self.active_model_name();
+            if lmcode_llm::providers::is_deepseek_model(&active_model) && !tool_calls.is_empty() {
+                let think_chars: usize = content
+                    .iter()
+                    .filter_map(|p| match p {
+                        ContentPart::Think { think, .. } => Some(think.chars().count()),
+                        _ => None,
+                    })
+                    .sum();
+                let threshold = if lmcode_llm::providers::is_deepseek_flash_model(&active_model) {
+                    1_800
+                } else {
+                    3_000
+                };
+                self.deepseek_overthink_nudge = (think_chars >= threshold).then_some(think_chars);
+            } else {
+                self.deepseek_overthink_nudge = None;
+            }
             self.history
                 .push(Message::assistant(content, tool_calls.clone()));
 
@@ -1452,7 +1565,7 @@ impl Agent {
                     else {
                         break;
                     };
-                    if !tool.concurrent_safe() {
+                    if !tool.is_available() || !tool.concurrent_safe() {
                         break;
                     }
                     let arguments = call.arguments.clone().unwrap_or_else(|| "{}".to_string());
@@ -1846,14 +1959,33 @@ impl Agent {
 
     /// One-shot completion with an explicit system prompt and no tools.
     /// Empty text is returned as an empty string.
+    ///
+    /// Uses low-cost utility thinking effort (`"low"` on DeepSeek Flash so
+    /// gateways do not fall back to unbounded thinking; `"off"` on all other
+    /// models) and respects configured stream timeouts so compaction / exit
+    /// extraction never burn huge thinking budgets or hang silently.
     async fn collect_text(&self, system: &str, prompt: &str) -> Result<String, CoreError> {
+        let model = self.active_model_name();
+        let utility_effort = if lmcode_llm::providers::is_deepseek_flash_model(&model) {
+            Some("low".to_string())
+        } else {
+            Some("off".to_string())
+        };
         let stream = self
-            .generate_with_retry(system, &[], &[Message::user(prompt)])
+            .generate_with_retry_effort(system, &[], &[Message::user(prompt)], utility_effort)
             .await?;
         let mut parts = Vec::new();
         let mut parts_stream = stream.into_parts();
-        while let Some(item) = parts_stream.next().await {
-            parts.push(item?);
+        loop {
+            let (timeout_ms, label) = if parts.is_empty() {
+                (self.stream_first_token_timeout_ms, "stream first-token")
+            } else {
+                (self.stream_idle_timeout_ms, "stream idle")
+            };
+            match next_stream_part(&mut parts_stream, timeout_ms, label).await {
+                None => break,
+                Some(item) => parts.push(item?),
+            }
         }
         let (content, _) = assemble_parts(parts);
         let text = content
@@ -1954,12 +2086,22 @@ impl Agent {
         tools: &[ToolDefinition],
         history: &[Message],
     ) -> Result<StreamedMessage, LlmError> {
+        self.generate_with_retry_effort(system_prompt, tools, history, self.thinking_effort.clone())
+            .await
+    }
+
+    async fn generate_with_retry_effort(
+        &self,
+        system_prompt: &str,
+        tools: &[ToolDefinition],
+        history: &[Message],
+        thinking_effort: Option<String>,
+    ) -> Result<StreamedMessage, LlmError> {
         let max_attempts = self.max_retries;
         let provider = Arc::clone(&self.provider);
         let system_prompt = system_prompt.to_string();
         let tools = tools.to_vec();
         let history = history.to_vec();
-        let thinking_effort = self.thinking_effort.clone();
         chat_with_retry(
             max_attempts,
             true,
@@ -2020,6 +2162,12 @@ impl Agent {
                 call.name
             )));
         };
+        if !tool.is_available() {
+            return ToolExec::Finished(ToolResult::failure(format!(
+                "error: tool `{}` is not currently available",
+                call.name
+            )));
+        }
         let parsed: serde_json::Value = match serde_json::from_str(arguments) {
             Ok(value) => value,
             Err(error) => {
@@ -4175,5 +4323,307 @@ mod tests {
 
         agent.set_system_prompt("updated prompt");
         assert_eq!(agent.system_prompt, "updated prompt");
+    }
+
+    #[tokio::test]
+    async fn deepseek_anti_overthinking_activates_only_for_deepseek_and_unwraps_swappable_provider()
+    {
+        struct NamedProvider {
+            model: String,
+            turns: Mutex<VecDeque<Vec<StreamedMessagePart>>>,
+            seen_prompts: Mutex<Vec<String>>,
+            seen_histories: Mutex<Vec<Vec<Message>>>,
+        }
+        #[async_trait::async_trait]
+        impl ChatProvider for NamedProvider {
+            fn name(&self) -> &str {
+                "named"
+            }
+            fn model_name(&self) -> &str {
+                &self.model
+            }
+            async fn generate(
+                &self,
+                system_prompt: &str,
+                _tools: &[ToolDefinition],
+                history: &[Message],
+                _options: GenerateOptions,
+            ) -> Result<StreamedMessage, LlmError> {
+                self.seen_prompts
+                    .lock()
+                    .unwrap()
+                    .push(system_prompt.to_string());
+                self.seen_histories.lock().unwrap().push(history.to_vec());
+                let parts = self.turns.lock().unwrap().pop_front().unwrap_or_default();
+                let stream = futures_util::stream::iter(parts.into_iter().map(Ok));
+                Ok(StreamedMessage::new(
+                    Box::pin(stream),
+                    Arc::new(Mutex::new(StreamSummary::default())),
+                ))
+            }
+        }
+
+        // 1. DeepSeek-V4.1-Flash wrapped inside SwappableProvider (Desktop pattern):
+        //    - Static `<deepseek-reasoning-discipline>` + Flash bullet injected BEFORE `<rsi-harness>`.
+        //    - Overthinking intermediate tool step (>1800 chars) triggers `[DeepSeek Thinking Guard]` on step 2.
+        let ds_provider = Arc::new(NamedProvider {
+            model: "DEEPSEEK-V4.1-FLASH-1214".to_string(),
+            turns: Mutex::new(VecDeque::from([
+                vec![
+                    StreamedMessagePart::Content(ContentPart::Think {
+                        think: "推".repeat(2_000),
+                        encrypted: None,
+                        redacted: false,
+                        provider: Some("openai".to_string()),
+                    }),
+                    StreamedMessagePart::ToolCall(ToolCall::new(
+                        "call_1",
+                        "echo",
+                        Some("{\"x\":1}".to_string()),
+                    )),
+                ],
+                vec![StreamedMessagePart::Content(ContentPart::Text {
+                    text: "done".to_string(),
+                })],
+            ])),
+            seen_prompts: Mutex::new(Vec::new()),
+            seen_histories: Mutex::new(Vec::new()),
+        });
+        let (swappable, slot) =
+            SwappableProvider::new(Arc::clone(&ds_provider) as Arc<dyn ChatProvider>);
+        let mut agent = Agent::new(
+            Arc::new(swappable),
+            vec![Arc::new(EchoTool {
+                requires_approval: false,
+            })],
+            "Base prompt\n\n<rsi-harness version=\"1\">\nRSI\n</rsi-harness>",
+            PathBuf::from("."),
+        );
+        agent.attach_provider_slot(slot);
+        let mut ui = MockUi::default();
+        agent.run_turn("check", &mut ui).await.unwrap();
+
+        {
+            let prompts = ds_provider.seen_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 2);
+            assert!(prompts[0].contains("<deepseek-reasoning-discipline>"));
+            assert!(prompts[0].contains("Flash fast-execution budget"));
+            let ds_pos = prompts[0].find("<deepseek-reasoning-discipline>").unwrap();
+            let rsi_pos = prompts[0].find("<rsi-harness").unwrap();
+            assert!(
+                ds_pos < rsi_pos,
+                "DeepSeek discipline must stay ahead of <rsi-harness>"
+            );
+
+            let histories = ds_provider.seen_histories.lock().unwrap();
+            assert_eq!(histories.len(), 2);
+            assert!(
+                !histories[0]
+                    .iter()
+                    .any(|m| m.text().contains("[DeepSeek Thinking Guard]"))
+            );
+            assert!(
+                histories[1]
+                    .iter()
+                    .any(|m| m.text().contains("[DeepSeek Thinking Guard]")),
+                "overthinking step 1 must inject runtime thinking guard on step 2"
+            );
+        }
+
+        // 2. Non-DeepSeek model (`claude-sonnet-4-5`): ZERO prompt modification & ZERO guard even on huge think.
+        let claude_provider = Arc::new(NamedProvider {
+            model: "claude-sonnet-4-5".to_string(),
+            turns: Mutex::new(VecDeque::from([
+                vec![
+                    StreamedMessagePart::Content(ContentPart::Think {
+                        think: "T".repeat(4_000),
+                        encrypted: None,
+                        redacted: false,
+                        provider: Some("anthropic".to_string()),
+                    }),
+                    StreamedMessagePart::ToolCall(ToolCall::new(
+                        "call_2",
+                        "echo",
+                        Some("{\"x\":2}".to_string()),
+                    )),
+                ],
+                vec![StreamedMessagePart::Content(ContentPart::Text {
+                    text: "ok".to_string(),
+                })],
+            ])),
+            seen_prompts: Mutex::new(Vec::new()),
+            seen_histories: Mutex::new(Vec::new()),
+        });
+        agent.set_provider(Arc::clone(&claude_provider) as Arc<dyn ChatProvider>);
+        agent.run_turn("check claude", &mut ui).await.unwrap();
+
+        let claude_prompts = claude_provider.seen_prompts.lock().unwrap();
+        assert_eq!(
+            claude_prompts[0], "Base prompt\n\n<rsi-harness version=\"1\">\nRSI\n</rsi-harness>",
+            "non-DeepSeek models must receive the exact untouched system prompt"
+        );
+        let claude_histories = claude_provider.seen_histories.lock().unwrap();
+        assert!(
+            !claude_histories[1]
+                .iter()
+                .any(|m| m.text().contains("[DeepSeek Thinking Guard]")),
+            "non-DeepSeek models must never receive DeepSeek thinking guard"
+        );
+    }
+
+    #[tokio::test]
+    async fn swappable_provider_unwraps_without_slot_and_utility_calls_clamp_thinking() {
+        struct RecordingProvider {
+            model: String,
+            seen_prompts: Mutex<Vec<String>>,
+            seen_efforts: Mutex<Vec<Option<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl ChatProvider for RecordingProvider {
+            fn name(&self) -> &str {
+                "rec"
+            }
+            fn model_name(&self) -> &str {
+                &self.model
+            }
+            async fn generate(
+                &self,
+                system_prompt: &str,
+                _tools: &[ToolDefinition],
+                _history: &[Message],
+                options: GenerateOptions,
+            ) -> Result<StreamedMessage, LlmError> {
+                self.seen_prompts
+                    .lock()
+                    .unwrap()
+                    .push(system_prompt.to_string());
+                self.seen_efforts
+                    .lock()
+                    .unwrap()
+                    .push(options.thinking_effort);
+                let stream = futures_util::stream::iter([Ok(StreamedMessagePart::Content(
+                    ContentPart::Text {
+                        text: "summary text".to_string(),
+                    },
+                ))]);
+                Ok(StreamedMessage::new(
+                    Box::pin(stream),
+                    Arc::new(Mutex::new(StreamSummary::default())),
+                ))
+            }
+        }
+
+        // Subagent pattern: `Agent::new(Arc::new(swappable), ...)` WITHOUT `attach_provider_slot`.
+        let ds_inner = Arc::new(RecordingProvider {
+            model: "deepseek-v4.1-flash".to_string(),
+            seen_prompts: Mutex::new(Vec::new()),
+            seen_efforts: Mutex::new(Vec::new()),
+        });
+        let (swappable, _slot) =
+            SwappableProvider::new(Arc::clone(&ds_inner) as Arc<dyn ChatProvider>);
+        let mut ds_agent = Agent::new(
+            Arc::new(swappable),
+            vec![],
+            "Subagent base prompt",
+            PathBuf::from("."),
+        );
+        ds_agent.set_thinking_level(Some("max".to_string()));
+        let mut ui = MockUi::default();
+        ds_agent.run_turn("hello", &mut ui).await.unwrap();
+        let _ = ds_agent.collect_text("sys", "summarize").await.unwrap();
+
+        assert!(
+            ds_inner.seen_prompts.lock().unwrap()[0].contains("<deepseek-reasoning-discipline>"),
+            "SwappableProvider must unwrap wire model name even without provider_slot (subagents)"
+        );
+        assert_eq!(
+            *ds_inner.seen_efforts.lock().unwrap(),
+            vec![Some("max".to_string()), Some("low".to_string())],
+            "utility collect_text on DeepSeek Flash must use low effort instead of session max"
+        );
+
+        let claude_inner = Arc::new(RecordingProvider {
+            model: "claude-sonnet-4-6".to_string(),
+            seen_prompts: Mutex::new(Vec::new()),
+            seen_efforts: Mutex::new(Vec::new()),
+        });
+        let mut claude_agent = Agent::new(
+            Arc::clone(&claude_inner) as Arc<dyn ChatProvider>,
+            vec![],
+            "Base",
+            PathBuf::from("."),
+        );
+        claude_agent.set_thinking_level(Some("max".to_string()));
+        let _ = claude_agent.collect_text("sys", "summarize").await.unwrap();
+        assert_eq!(
+            *claude_inner.seen_efforts.lock().unwrap(),
+            vec![Some("off".to_string())],
+            "utility collect_text on non-DeepSeek Flash models must disable thinking"
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_state_gated_tool_cannot_be_executed() {
+        struct GatedTool;
+        #[async_trait]
+        impl Tool for GatedTool {
+            fn name(&self) -> &str {
+                "GatedRead"
+            }
+            fn description(&self) -> &str {
+                "gated"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn read_only(&self) -> bool {
+                true
+            }
+            fn concurrent_safe(&self) -> bool {
+                true
+            }
+            fn is_available(&self) -> bool {
+                false
+            }
+            async fn execute(
+                &self,
+                _args: &serde_json::Value,
+                _cwd: &Path,
+            ) -> Result<String, String> {
+                panic!("unavailable tool must never execute");
+            }
+        }
+
+        let provider = Arc::new(MockProvider {
+            turns: Mutex::new(VecDeque::from([
+                vec![
+                    tool_call_part("c1", "GatedRead", "{}"),
+                    tool_call_part("c2", "GatedRead", "{}"),
+                ],
+                vec![text_part("handled")],
+            ])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(
+            provider,
+            vec![Arc::new(GatedTool)],
+            "sys",
+            PathBuf::from("."),
+        );
+        let mut ui = MockUi::default();
+        agent.run_turn("go", &mut ui).await.unwrap();
+        let tool_outputs: Vec<String> = agent
+            .history()
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| m.text())
+            .collect();
+        assert_eq!(tool_outputs.len(), 2);
+        assert!(
+            tool_outputs
+                .iter()
+                .all(|t| t.contains("not currently available")),
+            "expected unavailable error, got {tool_outputs:?}"
+        );
     }
 }

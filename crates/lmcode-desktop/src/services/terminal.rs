@@ -97,7 +97,7 @@ pub struct ProjectTerminal {
     stdin: Arc<Mutex<tokio::process::ChildStdin>>,
     pid: Arc<std::sync::Mutex<Option<u32>>>,
     #[cfg(windows)]
-    job: Option<lmcode_core::win_job::WinJobGuard>,
+    job: Arc<std::sync::Mutex<Option<lmcode_core::win_job::WinJobGuard>>>,
     _waiter: tokio::task::JoinHandle<()>,
 }
 
@@ -119,7 +119,9 @@ impl ProjectTerminal {
             .map_err(|err| format!("启动项目终端失败: {err}"))?;
         let raw_pid = child.id();
         #[cfg(windows)]
-        let job = raw_pid.and_then(lmcode_core::win_job::WinJobGuard::assign);
+        let job = Arc::new(std::sync::Mutex::new(
+            raw_pid.and_then(lmcode_core::win_job::WinJobGuard::assign),
+        ));
         let pid = Arc::new(std::sync::Mutex::new(raw_pid));
         let stdin = child
             .stdin
@@ -128,7 +130,7 @@ impl ProjectTerminal {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
-        let out_handle = stdout.map(|mut out| {
+        let mut out_handle = stdout.map(|mut out| {
             let tx_out = tx.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
@@ -148,7 +150,7 @@ impl ProjectTerminal {
                 }
             })
         });
-        let err_handle = stderr.map(|mut err| {
+        let mut err_handle = stderr.map(|mut err| {
             let tx_err = tx.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
@@ -170,32 +172,57 @@ impl ProjectTerminal {
         });
 
         let pid_for_waiter = Arc::clone(&pid);
+        #[cfg(windows)]
+        let job_for_waiter = Arc::clone(&job);
         let waiter = tokio::spawn(async move {
             let code = child.wait().await.ok().and_then(|s| s.code());
             // Drain both pipes so final lines never drop — but bounded: a
-            // background grandchild that inherited the pipe (e.g. `dev &`) must
-            // not keep the terminal "running" forever with no way to stop it.
-            let drain = async {
-                if let Some(h) = out_handle {
+            // background grandchild that inherited the pipe (e.g. `dev &` or
+            // headless browser) must not keep the terminal "running" forever.
+            let drained = tokio::time::timeout(PIPE_DRAIN_TIMEOUT, async {
+                if let Some(h) = out_handle.as_mut() {
                     let _ = h.await;
                 }
-                if let Some(h) = err_handle {
+                if let Some(h) = err_handle.as_mut() {
                     let _ = h.await;
                 }
-            };
-            let drained = tokio::time::timeout(PIPE_DRAIN_TIMEOUT, drain)
-                .await
-                .is_ok();
-            #[cfg(not(windows))]
+            })
+            .await
+            .is_ok();
             if !drained {
-                // The shell is gone; kill whatever is left in its process
-                // group (POSIX keeps the PGID reserved while members live) so
-                // the pipe closes and nothing leaks past the terminal.
-                if let Ok(guard) = pid_for_waiter.lock() {
-                    kill_tree(*guard);
+                // Explicitly abort reader tasks so they never leak or deliver
+                // stale `Output` chunks after `Exited`.
+                if let Some(h) = out_handle.take() {
+                    h.abort();
+                }
+                if let Some(h) = err_handle.take() {
+                    h.abort();
+                }
+                #[cfg(windows)]
+                {
+                    let had_job = job_for_waiter
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take())
+                        .is_some();
+                    if !had_job && let Ok(guard) = pid_for_waiter.lock() {
+                        kill_tree(*guard);
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    if let Ok(guard) = pid_for_waiter.lock() {
+                        kill_tree(*guard);
+                    }
+                }
+            } else {
+                // Release the Job Object handle cleanly once the shell and all
+                // pipes have closed.
+                #[cfg(windows)]
+                if let Ok(mut guard) = job_for_waiter.lock() {
+                    *guard = None;
                 }
             }
-            let _ = drained;
             // Clear PID only after the group cleanup decision, so stop()/Drop
             // can never target an OS-recycled PID later.
             if let Ok(mut guard) = pid_for_waiter.lock() {
@@ -228,7 +255,7 @@ impl ProjectTerminal {
     pub fn stop(&mut self) {
         let pid = self.pid.lock().ok().and_then(|mut g| g.take());
         #[cfg(windows)]
-        let had_job = self.job.take().is_some();
+        let had_job = self.job.lock().ok().and_then(|mut g| g.take()).is_some();
         #[cfg(not(windows))]
         let had_job = false;
         if !had_job {

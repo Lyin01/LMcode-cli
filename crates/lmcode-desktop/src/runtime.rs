@@ -1247,16 +1247,30 @@ impl RuntimeWorker {
                 return norm;
             }
         }
+        let wire_model = self
+            .raw_config
+            .models
+            .get(model_alias)
+            .map(|m| m.model.as_str())
+            .unwrap_or(model_alias);
+        let is_ds_flash = lmcode_llm::providers::is_deepseek_flash_model(wire_model)
+            || lmcode_llm::providers::is_deepseek_flash_model(model_alias);
         if let Some(default_on) = self.raw_config.default_thinking {
             return if default_on {
-                "high".to_string()
+                if is_ds_flash {
+                    "low".to_string()
+                } else {
+                    "high".to_string()
+                }
             } else {
                 "off".to_string()
             };
         }
-        // 3. Smart Claude-Desktop default: enable balanced `"medium"` thinking out of the box
-        //    when the selected model declares/supports reasoning capability.
-        if self.model_supports_thinking(model_alias) {
+        // 3. Smart Claude-Desktop default: DeepSeek Flash models default to `"low"`
+        //    to prevent overthinking; other thinking models default to balanced `"medium"`.
+        if is_ds_flash {
+            "low".to_string()
+        } else if self.model_supports_thinking(model_alias) {
             "medium".to_string()
         } else {
             "off".to_string()
