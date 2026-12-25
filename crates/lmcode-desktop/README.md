@@ -2,6 +2,24 @@
 
 纯原生 Rust GPU 桌面客户端（`iced 0.14` + `wgpu` DX12/Vulkan + `tiny-skia` 自动回退），零 Electron、零 WebView2、零 Node.js 运行时，进程内直连 `lmcode-core` / `lmcode-llm` / `lmcode-mcp` / `lmcode-memory`，并与旧版 Electron / CLI / TUI 共享 `~/.lmcode/` 配置、历史会话与记忆库。
 
+## 0.10.11
+
+完成对话划选与右键菜单闭环，并在全工作区 8 个 Rust crate 上完成新一轮深度 RSI 加固（581 项测试全绿，0 Clippy 警告）：
+
+- **对话划选文本与右键上下文菜单（`lmcode-desktop`）**：
+  - 全量上线对话记录与代码块鼠标划选（拖拽选区、双击选词、三击选行、`Ctrl+C` 复制）及聊天区/输入框右键上下文菜单（复制选中、复制全部、剪切/复制/粘贴/全选），按窗口实时光标定位并自动防出界钳位。
+  - 修复全局 `Ctrl+C` 覆盖输入框剪贴板、向下拖出段落底边选区回弹至字节 `0`、Windows CRLF 行偏移错位，以及带 `alt` 文本的 Markdown 图片按钮点击被划选控件吞掉等问题。
+- **崩溃、OOM 与运行时可靠性加固（`lmcode-desktop`）**：
+  - 修复点击含中文/多字节字符的 Markdown 链接时 `strip_prefix_ignore_ascii_case` 按字节切片触发 UTF-8 越界 panic 闪退的 P0 缺陷。
+  - 为 OOXML/XLSX 引入 32 MiB 总解压 XML 预算与解析期实时输出字节上限，阻断 `sharedStrings` 放大炸弹导致的 OOM 崩溃。
+  - 修复多步轮次中断（`steps >= 1`）时 UI 与 `Agent::history` 回滚失步导致「编辑重发/重新生成」误删前一轮健康对话的问题；为运行中会话新增延迟配置热重载（轮次/压缩结束后自动生效并清理吊销密钥）；消除删除当前活跃会话竞态与 `/compact` 完成后排队消息气泡丢失。
+  - 加固 `PurgeService` 拒绝在正文/规则中注入边界标记、`open_local_path` 补齐 Windows（`.url`/`.chm`/`.jar`/`.msc`/`.py`/`.sh`/`.iso`/`.vhd` 等）与 Unix/macOS 高危可执行扩展及符号链接解析拦截；`RsiService` 改为原子落盘、截断后再去重与 4 并发全模型探针。
+  - 渲染与资源热路径优化：工具行摘要与本地路径预计算（渲染期零 JSON 解析）、代码块复制键改用序号（免每帧全量哈希）、Raw Config 缓存脏标记、侧边栏单帧单次时钟与无分配搜索；自动回收闲置项目的 `mcp_pools` 子进程；局域网远程服务限流改按对端 IP 分桶并在认证失效时主动停止 `EventSource` 重连风暴。
+- **底层安全边界、LLM 协议、MCP 与 CLI/TUI/AppServer 加固**：
+  - **权限与沙箱（`lmcode-core`）**：封堵 Bash ANSI-C 引号 `$'...'` 逃逸与未闭合引号绕过、Windows `\*` 规则跳过复合命令检查、`Allow` 路径规则 `..`/符号链接越狱与 `Deny` 多工作区 `cwd` 失配、Windows 盘符相对路径（`C:.env`、`E:.git\...`）绕过敏感文件/`.git` 拦截；修复 Plan Mode 在 `WorkspaceWrite` 沙箱下无法写入计划文件的问题。
+  - **核心运行时与记忆库（`lmcode-core` / `lmcode-memory`）**：修复 Cron 超大步长溢出/`start/step` 语义及秋令时回拨静默、回滚/撤销后 `micro_cutoff` 误清空新鲜工具结果、`BashTool` 孙进程占管死锁与 `BackgroundTaskManager` `Arc` 引用环泄漏；`MemoStore` 调整 `busy_timeout` 先于 `WAL`、事务内修复 FTS5 缺失行并校验仅删除匹配的 `Pending` 记忆。
+  - **LLM / MCP / CLI / TUI / AppServer**：修复 OpenAI/LMcode 复用 `delta.index` 并行工具串扰与流内 SSE 错误重试、Responses API 缺失 `output_index`/仅 `.done` 调用、孤儿索引 delta 串扰、Vertex `location = "global"` 域名错误、Anthropic/GenAI 路径重复拼接与非对象工具参数回放、Gemini 2.5 Pro 关闭思考预算 400、全 Provider 与 HTTP MCP 重复请求头；修复 MCP Stdio 超大帧失步、`lm stream-json` 关流审批死锁、TUI `/mcp` 特殊服务名启停卸载、AppServer 思考深度/`loop_control`/`image_in` 下发与会话跨目录导出/自归档问题。
+
 ## 0.10.10
 
 在 0.10.9 的推送式事件循环与 RSI 自迭代面板上再做一轮 RSI 加固，修复终端事件流、重命名丢弃、清洗数据保护与 RSI 热切换等缺陷：
