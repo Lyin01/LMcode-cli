@@ -2,6 +2,25 @@
 
 纯原生 Rust GPU 桌面客户端（`iced 0.14` + `wgpu` DX12/Vulkan + `tiny-skia` 自动回退），零 Electron、零 WebView2、零 Node.js 运行时，进程内直连 `lmcode-core` / `lmcode-llm` / `lmcode-mcp` / `lmcode-memory`，并与旧版 Electron / CLI / TUI 共享 `~/.lmcode/` 配置、历史会话与记忆库。
 
+## 0.10.13
+
+完成新一轮全工作区深度 RSI 加固（覆盖 `lmcode-core`、`lmcode-mcp`、`lmcode-llm`、`lmcode-desktop` 4 大 crate 共 11 项经源码核实的问题修复与回归测试，599 项测试全绿，0 Clippy 警告）：
+
+- **核心工具与执行可靠性（`lmcode-core`）**：
+  - **`Grep` 多行锚点与路径修复**：为 `RegexBuilder` 启用 `.multi_line(true).crlf(true)`，修复默认 `files_with_matches` 与 `count_matches` 模式下 `^`/`$` 行锚点在多行及 Windows CRLF 文件上误报 0 匹配的问题；搜索不存在路径时明确返回错误（不再静默输出无匹配），并对 `glob` 过滤器统一归一化 Windows 反斜杠 `\`。
+  - **`Glob` Windows 路径与符号链接防护**：归一化 `\` → `/` 并同步修复 `has_literal_anchor` 拦截无界通配符 `**\*`，同时将遍历期过滤升级为 `sensitive_file_block`，封堵符号链接指向敏感文件绕过。
+  - **`Read` 越界偏移清晰提示**：区分空文件、`limit == 0` 与 `offset > total_lines`，不再对越界读取误报 `(file is empty)` 误导模型。
+  - **`Bash` 超时与后台清理**：`timeout_ms: 0` 回退至默认超时并钳位至 `[100ms, 600s]`（消除 0ms 秒超时）；`BackgroundTaskManager::{stop, kill, stop_all}` 在 Tokio 运行时内自动通过 `spawn_blocking` 执行进程树终止，避免阻塞异步工作线程。
+- **上下文压缩与 Goal 验证（`lmcode-core`）**：
+  - **免费微压缩计入基础提示词与工具 Token**：新增 `CompactionPipeline::apply_micro_with_base` 并在 `Agent::prepare_history` 传入 `system_prompt + active_tool_tokens` 基准量，修复桌面端多工具/长提示场景下总上下文已达 75% 却因消息体不足 50% 跳过免费微压缩、直接升级为高开销全量 LLM 压缩的问题。
+  - **Goal Grader 思考预算控制**：`run_grader` / `generate_criteria` 统一采用低开销 utility 思考强度（DeepSeek Flash 为 `low`，其它模型为 `off`），防止推理模型在 60 秒 JSON 裁决调用内耗尽思考预算超时。
+- **MCP 配置原子写盘与 SSE 线性流式解析（`lmcode-mcp` / `lmcode-core` / `lmcode-llm`）**：
+  - **`mcp.json` 原子安全落盘**：移除、新增/更新与修改 `toolPolicy` 统一改用同目录临时文件 + `sync_all` + 原子 `rename`（Unix 下强制 `0o600` 权限保护 `env`/`headers` 密钥），并在 `McpManager::install` 写盘前先校验 `McpServerConfig` 合法性。
+  - **`SseParser` 线性 $O(N)$ 增量解析与防 OOM 上限**：改为仅对新到达 chunk 做增量 `\r\n` 归一化（兼容跨 chunk 拆分的 `\r` + `\n` 及多字节 UTF-8 边界）与单次 `drain`，消除长流 $O(N^2)$ 重扫，并增加 32 MiB 未终止帧保护上限。
+- **桌面端附件防崩溃与生命周期闭环（`lmcode-desktop`）**：
+  - **损坏 PDF 防闪退与有界读取**：用 `catch_unwind` 包裹 `pdf_extract` 防止畸形/加密 PDF 触发 panic 导致 GUI 闪退；全附件类型改用打开句柄上的 `read_file_bounded` 消除 TOCTOU 无界读取风险；对附件 XML 属性值与正文内嵌 `</attached_file>`/`</attached_document>` 闭合标签进行转义并在会话恢复时还原，杜绝源码/文档正文泄漏至用户气泡。
+  - **LSP 回收、GoalGrader 接通与 MCP 工具精确卸载**：在 `LiveSession` 保存 `LspRegistry` 并在删除会话、闲置回收及退出关闭时调用 `stop_all()` 彻底回收语言服务器子进程；为桌面端 `UpdateGoalTool` 接通 `GoalGrader` 与实时 `evidence_snapshot`；MCP 启停/安装/卸载按变更前采集的精确工具名与前缀双维度卸载，避免超长截断哈希名工具残留。
+
 ## 0.10.12
 
 新增 **DeepSeek 专属防过度思考优化**（仅检测到 DeepSeek 模型时自动启用，非 DeepSeek 模型零改动），并同步完成新一轮全工作区深度 RSI 加固（590 项测试全绿，0 Clippy 警告）：
