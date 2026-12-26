@@ -131,6 +131,139 @@ fn variant_injection(text: impl Into<String>, variant: &str) -> Message {
     })
 }
 
+/// Count characters of visible text + reasoning inside streamed parts.
+fn partial_content_chars(parts: &[StreamedMessagePart]) -> usize {
+    parts
+        .iter()
+        .map(|part| match part {
+            StreamedMessagePart::Content(ContentPart::Text { text }) => text.chars().count(),
+            StreamedMessagePart::Content(ContentPart::Think { think, .. }) => think.chars().count(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Choose which streamed parts to salvage when a step fails or is cancelled.
+///
+/// If the failing attempt already streamed text/thinking, keep it verbatim
+/// (it is already visible in the UI). Otherwise, if an earlier retry attempt in
+/// this same step streamed richer partial text/thinking before `step_retrying`
+/// cleared it, replay that attempt's text/thinking back to `ui` so the screen
+/// and saved session history both keep the salvaged work.
+async fn choose_and_replay_salvage_parts(
+    current: Vec<StreamedMessagePart>,
+    best_prior: Vec<StreamedMessagePart>,
+    ui: &mut dyn TurnUi,
+) -> Vec<StreamedMessagePart> {
+    if partial_content_chars(&current) > 0 {
+        return current;
+    }
+    if partial_content_chars(&best_prior) > 0 {
+        for part in &best_prior {
+            match part {
+                StreamedMessagePart::Content(ContentPart::Think { think, .. })
+                    if !think.is_empty() =>
+                {
+                    ui.think_delta(think).await;
+                }
+                StreamedMessagePart::Content(ContentPart::Text { text }) if !text.is_empty() => {
+                    ui.text_delta(text).await;
+                }
+                _ => {}
+            }
+        }
+        return best_prior;
+    }
+    Vec::new()
+}
+
+/// Build the internal continuation injection pushed by [`Agent::resume_interrupted_turn`].
+///
+/// Tagged with [`RESUME_INTERRUPTED_VARIANT`] so UIs hide it as a synthetic user
+/// bubble, `undo(1)` treats the resumed work as part of the same logical turn,
+/// and all providers (including Anthropic/DeepSeek/OpenAI/Gemini that drop or
+/// strip prior unsigned thinking blocks) still inherit the interrupted step's
+/// latest reasoning conclusions.
+fn build_resume_injection(history: &[Message]) -> Message {
+    let turn_start = history
+        .iter()
+        .rposition(|m| m.is_real_user_prompt())
+        .unwrap_or(0);
+    let turn_slice = &history[turn_start..];
+    let completed_tools = turn_slice.iter().filter(|m| m.role == Role::Tool).count();
+
+    let last_is_assistant = history.last().is_some_and(|m| m.role == Role::Assistant);
+    let mut saved_thinking = String::new();
+    let mut had_partial_answer = false;
+    if last_is_assistant && let Some(last) = history.last() {
+        for part in &last.content {
+            match part {
+                ContentPart::Think {
+                    think, redacted, ..
+                } if !*redacted && !think.trim().is_empty() => {
+                    if !saved_thinking.is_empty() {
+                        saved_thinking.push('\n');
+                    }
+                    saved_thinking.push_str(think);
+                }
+                ContentPart::Text { text } => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() && trimmed != INTERRUPTED_THINKING_FALLBACK {
+                        had_partial_answer = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut body = String::new();
+    if last_is_assistant {
+        body.push_str(
+            "[断点续跑] 上一轮任务因网络或服务端异常在输出中途中断，以上对话历史已完整保留此前的工具调用、修改结果与已输出内容。\n",
+        );
+        if had_partial_answer {
+            body.push_str(
+                "请直接从断点继续完成剩余任务：不要重复已经执行完成的工具操作、文件读取或修改，也不要重复已经输出给用户的内容。\n",
+            );
+        } else {
+            body.push_str(
+                "请直接基于已保留的上下文和思考成果继续执行剩余任务，不要重复已经完成的工具操作、文件读取、修改或重新从头推理。\n",
+            );
+        }
+        if !saved_thinking.trim().is_empty() {
+            let total_chars = saved_thinking.chars().count();
+            let excerpt = if total_chars > MAX_RESUME_THINKING_CHARS {
+                let tail: String = saved_thinking
+                    .chars()
+                    .rev()
+                    .take(MAX_RESUME_THINKING_CHARS)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                format!("…[前段思考已省略，保留最近 {MAX_RESUME_THINKING_CHARS} 字]\n{tail}")
+            } else {
+                saved_thinking
+            };
+            body.push_str("以下是中断前已完成的思考草稿（供直接衔接）：\n<previous_thinking>\n");
+            body.push_str(excerpt.trim());
+            body.push_str("\n</previous_thinking>");
+        }
+    } else if completed_tools > 0 {
+        body.push_str(&format!(
+            "[断点续跑] 上一轮长任务在完成前述 {completed_tools} 次工具调用后因网络或服务端异常中断，以上工具执行结果与文件变更均已完整保留。\n\
+             请基于以上已有结果直接继续下一步执行，不要重复已经完成的操作。"
+        ));
+    } else {
+        body.push_str(
+            "[断点续跑] 上一轮任务因连接中断而暂停，请基于以上保留的对话进展直接继续完成剩余任务，不要重复已完成的工作。",
+        );
+    }
+
+    variant_injection(body, RESUME_INTERRUPTED_VARIANT)
+}
+
 /// UI sink the turn loop reports progress to.
 #[async_trait]
 pub trait TurnUi: Send {
@@ -187,15 +320,43 @@ fn truncate_for_ui(output: &str) -> String {
     format!("{truncated}\n… ({} more characters)", total - MAX_CHARS)
 }
 
+/// Placeholder text stored on a salvaged partial assistant message when the
+/// stream disconnected mid-thinking before emitting visible answer text.
+/// Guarantees every LLM provider (OpenAI / Anthropic / Responses / Gemini) sees
+/// a non-empty assistant turn while preserving the full thinking block.
+pub const INTERRUPTED_THINKING_FALLBACK: &str = "[本步思考尚未输出正文即因连接中断暂停]";
+
+/// Injection variant tag used by [`Agent::resume_interrupted_turn`].
+pub const RESUME_INTERRUPTED_VARIANT: &str = "resume_interrupted";
+
+/// Maximum characters of salvaged thinking carried into a checkpoint-resume
+/// injection so providers that drop unsigned/prior thinking blocks still inherit
+/// the interrupted step's latest reasoning conclusions.
+const MAX_RESUME_THINKING_CHARS: usize = 6_000;
+
+/// Returns `true` when `history` ends at an interrupted mid-task checkpoint
+/// (either immediately after completed tool outputs with no final assistant
+/// reply, or on a salvaged partial assistant message).
+pub fn has_resumable_interrupted_progress(history: &[Message]) -> bool {
+    match history.last() {
+        Some(msg) if msg.role == Role::Tool => true,
+        Some(msg) if msg.role == Role::Assistant && msg.partial == Some(true) => true,
+        _ => false,
+    }
+}
+
 /// Outcome of one user turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TurnOutcome {
     /// Number of model steps executed.
     pub steps: usize,
-    /// The turn was interrupted (Ctrl+C); its history was rolled back.
+    /// The turn was interrupted (Ctrl+C or cancel).
     pub interrupted: bool,
     /// The step limit was reached while the model still wanted tools.
     pub hit_step_limit: bool,
+    /// True when an interrupted turn preserved completed steps and/or partial
+    /// streamed thinking/text in `Agent::history` instead of rolling back.
+    pub preserved_progress: bool,
 }
 
 /// Result of a manual compaction. The history is already persisted.
@@ -336,6 +497,12 @@ pub struct Agent {
     /// History length checkpoint for the currently executing turn, adjusted
     /// whenever mid-turn compaction shrinks `self.history`.
     active_turn_checkpoint: Option<usize>,
+    /// True when the most recent failed or interrupted turn preserved completed
+    /// steps and/or partial thinking/text instead of rolling back completely.
+    last_turn_preserved_progress: bool,
+    /// Completed step count recorded for the most recent turn (including turns
+    /// that returned `Err` after finishing one or more steps).
+    last_turn_steps: usize,
     /// Set when a finished compaction could not store every parsed memo.
     compaction_memo_warning: Option<String>,
     /// Attempts per model call, including the first. Overflow is not retried.
@@ -398,6 +565,8 @@ impl Agent {
             last_exit_fingerprint: None,
             last_step_context_tokens: None,
             active_turn_checkpoint: None,
+            last_turn_preserved_progress: false,
+            last_turn_steps: 0,
             compaction_memo_warning: None,
             max_retries: DEFAULT_MAX_RETRY_ATTEMPTS,
             stream_first_token_timeout_ms: None,
@@ -541,7 +710,11 @@ impl Agent {
         while index > 0 {
             index -= 1;
             match &self.history[index].origin {
-                Some(MessageOrigin::Injection { .. }) => continue,
+                Some(MessageOrigin::Injection { variant })
+                    if variant.as_deref() != Some(RESUME_INTERRUPTED_VARIANT) =>
+                {
+                    continue;
+                }
                 Some(MessageOrigin::CompactionSummary) => break,
                 _ => {}
             }
@@ -1111,10 +1284,23 @@ impl Agent {
         self.provider.model_name()
     }
 
+    /// Whether the most recent failed or interrupted turn preserved partial
+    /// progress (completed steps and/or streamed thinking/text) in `history`.
+    pub fn last_turn_preserved_progress(&self) -> bool {
+        self.last_turn_preserved_progress
+    }
+
+    /// Completed step count recorded by the most recent turn (useful when a
+    /// multi-step turn fails with `Err` on a later step).
+    pub fn last_turn_steps(&self) -> usize {
+        self.last_turn_steps
+    }
+
     /// Run one user turn to completion, persisting the session afterwards.
     ///
-    /// On interruption or stream failure the history is rolled back to its
-    /// state before the turn, so a retry starts clean.
+    /// On interruption or stream failure, completed tool steps and streamed
+    /// thinking/text are preserved in `history` so a subsequent retry can resume
+    /// from the checkpoint; only zero-progress failures roll back cleanly.
     pub async fn run_turn(
         &mut self,
         input: &str,
@@ -1137,6 +1323,37 @@ impl Agent {
         // routine turns keep prompt prefixes 100% cache-stable.
         self.turn_reminder = self.session_memory.consume_post_compaction_summary();
         let outcome = self.run_turn_inner(input, images, ui).await;
+        self.finish_turn_bookkeeping(started, tokens_before, ui)
+            .await;
+        outcome
+    }
+
+    /// Resume an interrupted or failed long task directly from the preserved
+    /// checkpoint in `self.history` without discarding completed tool results,
+    /// file changes, or salvaged thinking/text.
+    pub async fn resume_interrupted_turn(
+        &mut self,
+        ui: &mut dyn TurnUi,
+    ) -> Result<TurnOutcome, CoreError> {
+        let started = std::time::Instant::now();
+        let tokens_before = self.usage_totals();
+        self.turn_reminder = self.session_memory.consume_post_compaction_summary();
+        self.last_turn_preserved_progress = false;
+        self.last_turn_steps = 0;
+        self.active_turn_checkpoint = Some(self.history.len());
+        let outcome = self.run_resume_loop(ui).await;
+        self.active_turn_checkpoint = None;
+        self.finish_turn_bookkeeping(started, tokens_before, ui)
+            .await;
+        outcome
+    }
+
+    async fn finish_turn_bookkeeping(
+        &mut self,
+        started: std::time::Instant,
+        tokens_before: u64,
+        ui: &mut dyn TurnUi,
+    ) {
         // Goal-mode accounting: tokens and wall clock for this turn.
         {
             let tokens = self.usage_totals().saturating_sub(tokens_before);
@@ -1149,13 +1366,12 @@ impl Agent {
             *self.evidence_snapshot.lock().await = evidence;
         }
         self.turn_reminder.clear();
-        // Persist whatever the turn left behind (rollbacks included).
+        // Persist whatever the turn left behind (preserved progress or rollbacks).
         if self.session.is_some()
             && let Err(error) = self.save_session()
         {
             ui.notice(&format!("failed to save session: {error}")).await;
         }
-        outcome
     }
 
     /// Total input+output tokens recorded so far (goal accounting).
@@ -1189,6 +1405,110 @@ impl Agent {
         }
         self.pending_injector.on_history_truncated(len);
         self.deepseek_overthink_nudge = None;
+        self.last_turn_preserved_progress = false;
+        self.last_turn_steps = 0;
+    }
+
+    /// Preserve completed steps and/or streamed partial thinking/text from an
+    /// interrupted or failed turn in `self.history` so retries resume from the
+    /// checkpoint instead of starting from scratch.
+    ///
+    /// Returns `true` when progress was preserved, or `false` when no progress
+    /// existed in this turn (in which case [`Self::rollback_active_turn`] runs).
+    fn salvage_or_rollback_active_turn(
+        &mut self,
+        partial_parts: Vec<StreamedMessagePart>,
+        interrupt_reason: &str,
+    ) -> bool {
+        let checkpoint = self
+            .active_turn_checkpoint
+            .unwrap_or(self.history.len())
+            .min(self.history.len());
+
+        // 1. Reconcile any trailing `Assistant(tool_calls)` within this turn
+        // whose tool batch was interrupted mid-execution so every `tool_use`
+        // either has a matching `Role::Tool` reply or is cleanly removed.
+        if let Some(last_asst_idx) = self.history[checkpoint..]
+            .iter()
+            .rposition(|m| m.role == Role::Assistant)
+            .map(|rel| checkpoint + rel)
+        {
+            let tool_calls = self.history[last_asst_idx].tool_calls.clone();
+            if !tool_calls.is_empty() {
+                let completed_ids: std::collections::HashSet<String> = self.history
+                    [last_asst_idx + 1..]
+                    .iter()
+                    .filter(|m| m.role == Role::Tool)
+                    .filter_map(|m| m.tool_call_id.clone())
+                    .collect();
+                let missing: Vec<&ToolCall> = tool_calls
+                    .iter()
+                    .filter(|c| !completed_ids.contains(&c.id))
+                    .collect();
+                if !missing.is_empty() {
+                    let has_visible_content =
+                        self.history[last_asst_idx].content.iter().any(|p| match p {
+                            ContentPart::Text { text } => !text.trim().is_empty(),
+                            ContentPart::Think { think, .. } => !think.trim().is_empty(),
+                            _ => false,
+                        });
+                    if !completed_ids.is_empty() || has_visible_content {
+                        for call in missing {
+                            self.history.push(Message::tool_result(
+                                call.id.clone(),
+                                format!("[Tool execution interrupted: {interrupt_reason}]"),
+                            ));
+                        }
+                    } else {
+                        // Tool call had no text/thinking and zero finished
+                        // sibling calls: pop it cleanly.
+                        self.history.truncate(last_asst_idx);
+                    }
+                }
+            }
+        }
+
+        // 2. Salvage partial streamed thinking/text from a broken LLM stream
+        // (never commit truncated tool_calls from an incomplete stream).
+        let (assembled_content, _) = assemble_parts(partial_parts);
+        let mut salvaged_content: Vec<ContentPart> = assembled_content
+            .into_iter()
+            .filter(|part| match part {
+                ContentPart::Text { text } => !text.is_empty(),
+                ContentPart::Think { think, .. } => !think.is_empty(),
+                _ => false,
+            })
+            .collect();
+        let has_salvaged_content = !salvaged_content.is_empty();
+        if has_salvaged_content {
+            let has_non_empty_text = salvaged_content
+                .iter()
+                .any(|p| matches!(p, ContentPart::Text { text } if !text.trim().is_empty()));
+            if !has_non_empty_text {
+                salvaged_content.push(ContentPart::Text {
+                    text: INTERRUPTED_THINKING_FALLBACK.to_string(),
+                });
+            }
+            let mut partial_msg = Message::assistant(salvaged_content, Vec::new());
+            partial_msg.partial = Some(true);
+            self.history.push(partial_msg);
+        }
+
+        // 3. Keep the turn if at least one assistant step or partial output
+        // was committed after `checkpoint`; otherwise roll back cleanly.
+        let preserved_steps = self.history[checkpoint..]
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .count();
+        if preserved_steps > 0 {
+            self.deepseek_overthink_nudge = None;
+            self.last_turn_preserved_progress = true;
+            self.last_turn_steps = preserved_steps;
+            true
+        } else {
+            self.rollback_active_turn();
+            false
+        }
     }
 
     async fn run_turn_inner(
@@ -1197,6 +1517,8 @@ impl Agent {
         images: &[String],
         ui: &mut dyn TurnUi,
     ) -> Result<TurnOutcome, CoreError> {
+        self.last_turn_preserved_progress = false;
+        self.last_turn_steps = 0;
         self.active_turn_checkpoint = Some(self.history.len());
         let result = self.run_turn_loop(input, images, ui).await;
         self.active_turn_checkpoint = None;
@@ -1224,6 +1546,29 @@ impl Agent {
             self.history.push(user_prompt_with_images(input, images));
         }
 
+        self.execute_step_loop(ui).await
+    }
+
+    async fn run_resume_loop(&mut self, ui: &mut dyn TurnUi) -> Result<TurnOutcome, CoreError> {
+        self.deepseek_overthink_nudge = None;
+        self.steer.activate();
+        let _active = TurnActiveGuard(Arc::clone(&self.steer));
+        let injections = std::mem::take(&mut self.injections);
+        for injection in injections {
+            self.history.push(injection_message(injection));
+        }
+        let already_ends_with_resume = matches!(
+            self.history.last().and_then(|m| m.origin.as_ref()),
+            Some(MessageOrigin::Injection { variant: Some(v) })
+                if v == RESUME_INTERRUPTED_VARIANT
+        );
+        if !already_ends_with_resume {
+            self.history.push(build_resume_injection(&self.history));
+        }
+        self.execute_step_loop(ui).await
+    }
+
+    async fn execute_step_loop(&mut self, ui: &mut dyn TurnUi) -> Result<TurnOutcome, CoreError> {
         self.cancelled
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let cancel_flag = Arc::clone(&self.cancelled);
@@ -1251,11 +1596,12 @@ impl Agent {
         'step: loop {
             if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
                 self.steer.clear();
-                self.rollback_active_turn();
+                let preserved = self.salvage_or_rollback_active_turn(Vec::new(), "cancelled");
                 return Ok(TurnOutcome {
-                    steps: steps.saturating_sub(1),
+                    steps: self.last_turn_steps,
                     interrupted: true,
                     hit_step_limit: false,
+                    preserved_progress: preserved,
                 });
             }
             // A steer that arrived during the previous step joins the history
@@ -1266,10 +1612,13 @@ impl Agent {
             }
             self.apply_desktop_injections();
             if steps >= self.max_steps {
+                self.last_turn_steps = steps;
+                self.last_turn_preserved_progress = false;
                 return Ok(TurnOutcome {
                     steps,
                     interrupted: false,
                     hit_step_limit: true,
+                    preserved_progress: false,
                 });
             }
             steps += 1;
@@ -1283,42 +1632,60 @@ impl Agent {
                 Ok(projected) => projected,
                 Err(error) => {
                     self.steer.clear();
-                    self.rollback_active_turn();
+                    self.salvage_or_rollback_active_turn(Vec::new(), &error.to_string());
                     return Err(error);
                 }
             };
             if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
                 self.steer.clear();
-                self.rollback_active_turn();
+                let preserved = self.salvage_or_rollback_active_turn(Vec::new(), "cancelled");
                 return Ok(TurnOutcome {
-                    steps: steps - 1,
+                    steps: self.last_turn_steps,
                     interrupted: true,
                     hit_step_limit: false,
+                    preserved_progress: preserved,
                 });
             }
             self.append_dynamic_injections(&mut projected).await;
 
             let effective_prompt = self.effective_system_prompt().into_owned();
             let mut stream_attempt = 1u32;
+            let mut best_partial_parts: Vec<StreamedMessagePart> = Vec::new();
             let (summary_handle, parts) = loop {
                 let stream = tokio::select! {
                     biased;
                     () = self.wait_cancel() => {
                         self.steer.clear();
-                        self.rollback_active_turn();
+                        let salvage = choose_and_replay_salvage_parts(
+                            Vec::new(),
+                            best_partial_parts,
+                            ui,
+                        )
+                        .await;
+                        let preserved =
+                            self.salvage_or_rollback_active_turn(salvage, "cancelled");
                         return Ok(TurnOutcome {
-                            steps: steps - 1,
+                            steps: self.last_turn_steps,
                             interrupted: true,
                             hit_step_limit: false,
+                            preserved_progress: preserved,
                         });
                     }
                     () = wait_for_ctrl_c() => {
                         self.steer.clear();
-                        self.rollback_active_turn();
+                        let salvage = choose_and_replay_salvage_parts(
+                            Vec::new(),
+                            best_partial_parts,
+                            ui,
+                        )
+                        .await;
+                        let preserved =
+                            self.salvage_or_rollback_active_turn(salvage, "cancelled");
                         return Ok(TurnOutcome {
-                            steps: steps - 1,
+                            steps: self.last_turn_steps,
                             interrupted: true,
                             hit_step_limit: false,
+                            preserved_progress: preserved,
                         });
                     }
                     stream_res = self.generate_with_retry(
@@ -1339,21 +1706,47 @@ impl Agent {
                                 }
                                 Ok(false) if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) => {
                                     self.steer.clear();
-                                    self.rollback_active_turn();
+                                    let salvage = choose_and_replay_salvage_parts(
+                                        Vec::new(),
+                                        best_partial_parts,
+                                        ui,
+                                    )
+                                    .await;
+                                    let preserved =
+                                        self.salvage_or_rollback_active_turn(salvage, "cancelled");
                                     return Ok(TurnOutcome {
-                                        steps: steps - 1,
+                                        steps: self.last_turn_steps,
                                         interrupted: true,
                                         hit_step_limit: false,
+                                        preserved_progress: preserved,
                                     });
                                 }
                                 Ok(false) => {
                                     self.steer.clear();
-                                    self.rollback_active_turn();
+                                    let salvage = choose_and_replay_salvage_parts(
+                                        Vec::new(),
+                                        best_partial_parts,
+                                        ui,
+                                    )
+                                    .await;
+                                    self.salvage_or_rollback_active_turn(
+                                        salvage,
+                                        &error.to_string(),
+                                    );
                                     return Err(error.into());
                                 }
                                 Err(compact_error) => {
                                     self.steer.clear();
-                                    self.rollback_active_turn();
+                                    let salvage = choose_and_replay_salvage_parts(
+                                        Vec::new(),
+                                        best_partial_parts,
+                                        ui,
+                                    )
+                                    .await;
+                                    self.salvage_or_rollback_active_turn(
+                                        salvage,
+                                        &compact_error.to_string(),
+                                    );
                                     return Err(compact_error);
                                 }
                             }
@@ -1361,7 +1754,13 @@ impl Agent {
                         Err(error) => {
                             self.session_memory.record_error(&error.to_string());
                             self.steer.clear();
-                            self.rollback_active_turn();
+                            let salvage = choose_and_replay_salvage_parts(
+                                Vec::new(),
+                                best_partial_parts,
+                                ui,
+                            )
+                            .await;
+                            self.salvage_or_rollback_active_turn(salvage, &error.to_string());
                             return Err(error.into());
                         }
                     }
@@ -1410,7 +1809,13 @@ impl Agent {
                                 }
                                 self.session_memory.record_error(&error.to_string());
                                 self.steer.clear();
-                                self.rollback_active_turn();
+                                let salvage = choose_and_replay_salvage_parts(
+                                    parts,
+                                    best_partial_parts,
+                                    ui,
+                                )
+                                .await;
+                                self.salvage_or_rollback_active_turn(salvage, &error.to_string());
                                 return Err(error.into());
                             }
                         },
@@ -1427,15 +1832,21 @@ impl Agent {
 
                 if interrupted {
                     self.steer.clear();
-                    self.rollback_active_turn();
+                    let salvage =
+                        choose_and_replay_salvage_parts(parts, best_partial_parts, ui).await;
+                    let preserved = self.salvage_or_rollback_active_turn(salvage, "cancelled");
                     return Ok(TurnOutcome {
-                        steps: steps - 1,
+                        steps: self.last_turn_steps,
                         interrupted: true,
                         hit_step_limit: false,
+                        preserved_progress: preserved,
                     });
                 }
 
                 if let Some(overflow_error) = stream_overflow {
+                    if partial_content_chars(&parts) > partial_content_chars(&best_partial_parts) {
+                        best_partial_parts = parts;
+                    }
                     match self.run_full_compaction().await {
                         Ok(true) => {
                             self.usage.record_compaction();
@@ -1445,29 +1856,49 @@ impl Agent {
                         }
                         Ok(false) if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) => {
                             self.steer.clear();
-                            self.rollback_active_turn();
+                            let salvage =
+                                choose_and_replay_salvage_parts(Vec::new(), best_partial_parts, ui)
+                                    .await;
+                            let preserved =
+                                self.salvage_or_rollback_active_turn(salvage, "cancelled");
                             return Ok(TurnOutcome {
-                                steps: steps - 1,
+                                steps: self.last_turn_steps,
                                 interrupted: true,
                                 hit_step_limit: false,
+                                preserved_progress: preserved,
                             });
                         }
                         Ok(false) => {
                             self.session_memory
                                 .record_error(&overflow_error.to_string());
                             self.steer.clear();
-                            self.rollback_active_turn();
+                            let salvage =
+                                choose_and_replay_salvage_parts(Vec::new(), best_partial_parts, ui)
+                                    .await;
+                            self.salvage_or_rollback_active_turn(
+                                salvage,
+                                &overflow_error.to_string(),
+                            );
                             return Err(overflow_error.into());
                         }
                         Err(compact_error) => {
                             self.steer.clear();
-                            self.rollback_active_turn();
+                            let salvage =
+                                choose_and_replay_salvage_parts(Vec::new(), best_partial_parts, ui)
+                                    .await;
+                            self.salvage_or_rollback_active_turn(
+                                salvage,
+                                &compact_error.to_string(),
+                            );
                             return Err(compact_error);
                         }
                     }
                 }
 
                 if let Some((delay_ms, reason)) = retry_info {
+                    if partial_content_chars(&parts) > partial_content_chars(&best_partial_parts) {
+                        best_partial_parts = parts;
+                    }
                     stream_attempt += 1;
                     ui.step_retrying(stream_attempt, self.max_retries, delay_ms, &reason)
                         .await;
@@ -1476,20 +1907,36 @@ impl Agent {
                             biased;
                             () = self.wait_cancel() => {
                                 self.steer.clear();
-                                self.rollback_active_turn();
+                                let salvage = choose_and_replay_salvage_parts(
+                                    Vec::new(),
+                                    best_partial_parts,
+                                    ui,
+                                )
+                                .await;
+                                let preserved =
+                                    self.salvage_or_rollback_active_turn(salvage, "cancelled");
                                 return Ok(TurnOutcome {
-                                    steps: steps - 1,
+                                    steps: self.last_turn_steps,
                                     interrupted: true,
                                     hit_step_limit: false,
+                                    preserved_progress: preserved,
                                 });
                             }
                             () = wait_for_ctrl_c() => {
                                 self.steer.clear();
-                                self.rollback_active_turn();
+                                let salvage = choose_and_replay_salvage_parts(
+                                    Vec::new(),
+                                    best_partial_parts,
+                                    ui,
+                                )
+                                .await;
+                                let preserved =
+                                    self.salvage_or_rollback_active_turn(salvage, "cancelled");
                                 return Ok(TurnOutcome {
-                                    steps: steps - 1,
+                                    steps: self.last_turn_steps,
                                     interrupted: true,
                                     hit_step_limit: false,
+                                    preserved_progress: preserved,
                                 });
                             }
                             () = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
@@ -1537,10 +1984,13 @@ impl Agent {
                 if self.flush_steers() {
                     continue;
                 }
+                self.last_turn_steps = steps;
+                self.last_turn_preserved_progress = false;
                 return Ok(TurnOutcome {
                     steps,
                     interrupted: false,
                     hit_step_limit: false,
+                    preserved_progress: false,
                 });
             }
 
@@ -1624,11 +2074,13 @@ impl Agent {
                                     .await;
                             }
                             self.steer.clear();
-                            self.rollback_active_turn();
+                            let preserved =
+                                self.salvage_or_rollback_active_turn(Vec::new(), "cancelled");
                             return Ok(TurnOutcome {
-                                steps,
+                                steps: self.last_turn_steps,
                                 interrupted: true,
                                 hit_step_limit: false,
+                                preserved_progress: preserved,
                             });
                         }
                         () = wait_for_ctrl_c() => {
@@ -1638,11 +2090,13 @@ impl Agent {
                                     .await;
                             }
                             self.steer.clear();
-                            self.rollback_active_turn();
+                            let preserved =
+                                self.salvage_or_rollback_active_turn(Vec::new(), "cancelled");
                             return Ok(TurnOutcome {
-                                steps,
+                                steps: self.last_turn_steps,
                                 interrupted: true,
                                 hit_step_limit: false,
+                                preserved_progress: preserved,
                             });
                         }
                         results = batch_fut => results,
@@ -1684,11 +2138,13 @@ impl Agent {
                             ui.tool_end(&call.id, &call.name, false, "interrupted")
                                 .await;
                             self.steer.clear();
-                            self.rollback_active_turn();
+                            let preserved =
+                                self.salvage_or_rollback_active_turn(Vec::new(), "cancelled");
                             return Ok(TurnOutcome {
-                                steps,
+                                steps: self.last_turn_steps,
                                 interrupted: true,
                                 hit_step_limit: false,
+                                preserved_progress: preserved,
                             });
                         }
                         ToolExec::Finished(result) => {
@@ -4624,6 +5080,270 @@ mod tests {
                 .iter()
                 .all(|t| t.contains("not currently available")),
             "expected unavailable error, got {tool_outputs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_step_disconnect_preserves_completed_tools_and_resumes_from_checkpoint() {
+        struct EchoReadTool;
+        #[async_trait]
+        impl Tool for EchoReadTool {
+            fn name(&self) -> &str {
+                "InspectFile"
+            }
+            fn description(&self) -> &str {
+                "inspect"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn requires_approval(&self) -> bool {
+                false
+            }
+            fn read_only(&self) -> bool {
+                true
+            }
+            async fn execute(
+                &self,
+                _args: &serde_json::Value,
+                _cwd: &Path,
+            ) -> Result<String, String> {
+                Ok("FILE_CONTENT_OK".to_string())
+            }
+        }
+
+        enum ScriptedStep {
+            Parts(Vec<StreamedMessagePart>),
+            FailTransport(&'static str),
+        }
+
+        struct DisconnectProvider {
+            steps: Mutex<VecDeque<ScriptedStep>>,
+            seen_histories: Mutex<Vec<Vec<Message>>>,
+        }
+
+        #[async_trait]
+        impl ChatProvider for DisconnectProvider {
+            fn name(&self) -> &str {
+                "disconnect-mock"
+            }
+            fn model_name(&self) -> &str {
+                "deepseek-v4.1-flash"
+            }
+            async fn generate(
+                &self,
+                _system_prompt: &str,
+                _tools: &[ToolDefinition],
+                history: &[Message],
+                _options: GenerateOptions,
+            ) -> Result<StreamedMessage, LlmError> {
+                self.seen_histories.lock().unwrap().push(history.to_vec());
+                let next = self
+                    .steps
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted step");
+                match next {
+                    ScriptedStep::Parts(parts) => Ok(StreamedMessage::new(
+                        Box::pin(futures_util::stream::iter(parts.into_iter().map(Ok))),
+                        Arc::new(Mutex::new(StreamSummary::default())),
+                    )),
+                    ScriptedStep::FailTransport(msg) => Err(LlmError::Stream(msg.to_string())),
+                }
+            }
+        }
+
+        let provider = Arc::new(DisconnectProvider {
+            steps: Mutex::new(VecDeque::from([
+                // Step 1: tool call succeeds.
+                ScriptedStep::Parts(vec![
+                    StreamedMessagePart::Content(ContentPart::Think {
+                        think: "First inspect the file.".to_string(),
+                        encrypted: None,
+                        redacted: false,
+                        provider: None,
+                    }),
+                    tool_call_part("c1", "InspectFile", "{}"),
+                ]),
+                // Step 2: network disconnects permanently (max_retries = 1).
+                ScriptedStep::FailTransport("connection reset by peer"),
+                // Resume attempt 1: still offline -> must roll back ONLY resume injection.
+                ScriptedStep::FailTransport("still offline"),
+                // Resume attempt 2: network back -> finishes cleanly using preserved Step 1!
+                ScriptedStep::Parts(vec![text_part("Resumed and completed!")]),
+            ])),
+            seen_histories: Mutex::new(Vec::new()),
+        });
+
+        let mut agent = Agent::new(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            vec![Arc::new(EchoReadTool)],
+            "sys",
+            PathBuf::from("."),
+        );
+        agent.set_max_retries(1);
+
+        let mut ui = MockUi::default();
+        let err = agent.run_turn("long refactor task", &mut ui).await;
+        assert!(err.is_err(), "step 2 network disconnect must surface error");
+        assert!(
+            agent.last_turn_preserved_progress(),
+            "completed step 1 must be preserved instead of rolled back"
+        );
+        assert_eq!(agent.last_turn_steps(), 1);
+        assert!(has_resumable_interrupted_progress(agent.history()));
+        // History must still contain User + Assistant(tool_call) + Tool(FILE_CONTENT_OK).
+        assert_eq!(agent.history().len(), 3);
+        assert_eq!(agent.history()[2].text(), "FILE_CONTENT_OK");
+
+        // Offline resume attempt fails with zero new progress: must roll back ONLY
+        // the resume injection so Step 1 remains untouched and no duplicates accumulate.
+        let offline_err = agent.resume_interrupted_turn(&mut ui).await;
+        assert!(offline_err.is_err());
+        assert!(!agent.last_turn_preserved_progress());
+        assert!(has_resumable_interrupted_progress(agent.history()));
+        assert_eq!(
+            agent.history().len(),
+            3,
+            "failed zero-progress resume must not wipe earlier steps or leave duplicate injections"
+        );
+
+        // Online resume succeeds directly from Step 1's tool output!
+        let done = agent.resume_interrupted_turn(&mut ui).await.unwrap();
+        assert!(!done.interrupted);
+        assert_eq!(done.steps, 1);
+        assert!(!has_resumable_interrupted_progress(agent.history()));
+        assert!(ui.text.contains("Resumed and completed!"));
+
+        let histories = provider.seen_histories.lock().unwrap();
+        let resume_history = histories.last().unwrap();
+        assert!(
+            resume_history.iter().any(|m| m.text() == "FILE_CONTENT_OK"),
+            "resumed call must carry preserved tool result from Step 1"
+        );
+        assert!(
+            resume_history
+                .iter()
+                .any(|m| m.text().contains("[断点续跑]")),
+            "resumed call must include checkpoint resume injection"
+        );
+
+        // Explicit `undo(1)` must cleanly remove the entire resumed turn including
+        // its `resume_interrupted` injection so no orphan injection remains.
+        agent.undo(1);
+        assert!(
+            agent.history().is_empty(),
+            "undo(1) must remove both original prompt and resume_interrupted injection: {:?}",
+            agent.history()
+        );
+    }
+
+    #[tokio::test]
+    async fn mid_thinking_disconnect_salvages_best_attempt_and_passes_previous_thinking_on_resume()
+    {
+        struct StreamDropProvider {
+            call_count: std::sync::atomic::AtomicUsize,
+            seen_histories: Mutex<Vec<Vec<Message>>>,
+        }
+
+        #[async_trait]
+        impl ChatProvider for StreamDropProvider {
+            fn name(&self) -> &str {
+                "stream-drop"
+            }
+            fn model_name(&self) -> &str {
+                "claude-sonnet-4-6"
+            }
+            async fn generate(
+                &self,
+                _system_prompt: &str,
+                _tools: &[ToolDefinition],
+                history: &[Message],
+                _options: GenerateOptions,
+            ) -> Result<StreamedMessage, LlmError> {
+                self.seen_histories.lock().unwrap().push(history.to_vec());
+                let idx = self
+                    .call_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let items: Vec<Result<StreamedMessagePart, LlmError>> = match idx {
+                    // Attempt 1: streams deep thinking then hits retryable 529 stream drop.
+                    0 => vec![
+                        Ok(StreamedMessagePart::Content(ContentPart::Think {
+                            think: "KEY_INSIGHT: fix lock ordering in runtime.rs".to_string(),
+                            encrypted: None,
+                            redacted: false,
+                            provider: Some("anthropic".to_string()),
+                        })),
+                        Err(LlmError::Api {
+                            status: 529,
+                            message: "overloaded".to_string(),
+                            retry_after_ms: Some(1),
+                        }),
+                    ],
+                    // Attempt 2 (auto-retry): fails immediately with 0 chars -> exhausted!
+                    1 => vec![Err(LlmError::Api {
+                        status: 529,
+                        message: "still overloaded".to_string(),
+                        retry_after_ms: Some(1),
+                    })],
+                    // Resume turn: completes cleanly!
+                    _ => vec![Ok(text_part("Final answer using saved thinking"))],
+                };
+                Ok(StreamedMessage::new(
+                    Box::pin(futures_util::stream::iter(items)),
+                    Arc::new(Mutex::new(StreamSummary::default())),
+                ))
+            }
+        }
+
+        let provider = Arc::new(StreamDropProvider {
+            call_count: std::sync::atomic::AtomicUsize::new(0),
+            seen_histories: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            vec![],
+            "sys",
+            PathBuf::from("."),
+        );
+        agent.set_max_retries(2);
+
+        let mut ui = MockUi::default();
+        let err = agent.run_turn("deep architecture analysis", &mut ui).await;
+        assert!(err.is_err());
+        assert!(agent.last_turn_preserved_progress());
+        assert!(has_resumable_interrupted_progress(agent.history()));
+        // Salvaged assistant message must preserve thinking, carry non-empty fallback
+        // text for strict providers, and be marked `partial: Some(true)`.
+        let saved = agent.history().last().unwrap();
+        assert_eq!(saved.role, Role::Assistant);
+        assert_eq!(saved.partial, Some(true));
+        assert_eq!(saved.text(), INTERRUPTED_THINKING_FALLBACK);
+        assert!(
+            saved.content.iter().any(|p| matches!(
+                p,
+                ContentPart::Think { think, .. } if think.contains("KEY_INSIGHT")
+            )),
+            "salvaged assistant message must keep Attempt 1's thinking: {:?}",
+            saved.content
+        );
+        // Attempt 1's thinking was also replayed to UI after Attempt 2 failed empty.
+        assert!(ui.think.contains("KEY_INSIGHT"));
+
+        // Resume injects `<previous_thinking>` so even Anthropic/DeepSeek/OpenAI
+        // see the unsigned interrupted thinking!
+        let done = agent.resume_interrupted_turn(&mut ui).await.unwrap();
+        assert!(!done.interrupted);
+        let histories = provider.seen_histories.lock().unwrap();
+        let resume_hist = histories.last().unwrap();
+        assert!(
+            resume_hist.iter().any(|m| {
+                m.text().contains("<previous_thinking>")
+                    && m.text()
+                        .contains("KEY_INSIGHT: fix lock ordering in runtime.rs")
+            }),
+            "resume injection must embed salvaged thinking for cross-provider continuity"
         );
     }
 }

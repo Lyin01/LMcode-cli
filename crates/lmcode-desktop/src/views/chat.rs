@@ -1323,6 +1323,7 @@ fn view_entry<'a>(
         ChatEntry::Notice {
             text: msg,
             is_error,
+            resumable,
         } => {
             let (bg, fg, border_c) = if *is_error {
                 (t.error_soft, t.error, iced::Color { a: 0.35, ..t.error })
@@ -1343,18 +1344,52 @@ fn view_entry<'a>(
                     || lower.contains("未配置")
                     || lower.contains("balance");
 
-                let mut err_actions = row![
-                    button(
-                        row![
-                            icons::icon(icons::REFRESH_CW, 11.5, t.text_primary),
-                            text("重试").size(11.5).color(t.text_primary),
-                        ]
-                        .spacing(4)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([4, 10])
-                    .style(theme::secondary_button(mode))
-                    .on_press(Message::RegenerateLastTurn),
+                let mut err_actions = row![].spacing(6).align_y(Alignment::Center);
+                if *resumable {
+                    err_actions = err_actions
+                        .push(
+                            button(
+                                row![
+                                    icons::icon(icons::REFRESH_CW, 11.5, t.claude_accent),
+                                    text("继续重试").size(11.5).color(t.claude_accent),
+                                ]
+                                .spacing(4)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([4, 10])
+                            .style(theme::claude_pill_button(mode, true))
+                            .on_press(Message::ResumeInterruptedTurn),
+                        )
+                        .push(
+                            button(
+                                row![
+                                    icons::icon(icons::ROTATE_CCW, 11.5, t.text_muted),
+                                    text("从头重试").size(11.5).color(t.text_muted),
+                                ]
+                                .spacing(4)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([4, 9])
+                            .style(theme::ghost_button(mode, false))
+                            .on_press(Message::RegenerateLastTurn),
+                        );
+                } else {
+                    err_actions = err_actions.push(
+                        button(
+                            row![
+                                icons::icon(icons::REFRESH_CW, 11.5, t.text_primary),
+                                text("重试").size(11.5).color(t.text_primary),
+                            ]
+                            .spacing(4)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([4, 10])
+                        .style(theme::secondary_button(mode))
+                        .on_press(Message::RegenerateLastTurn),
+                    );
+                }
+
+                err_actions = err_actions.push(
                     button(
                         row![
                             icons::icon(
@@ -1372,9 +1407,7 @@ fn view_entry<'a>(
                     .padding([4, 9])
                     .style(theme::ghost_button(mode, false))
                     .on_press(Message::CopyWithKey(copy_key, msg.clone())),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center);
+                );
 
                 if is_config_err {
                     err_actions = err_actions.push(
@@ -1393,6 +1426,35 @@ fn view_entry<'a>(
                 }
 
                 notice_col = notice_col.push(err_actions);
+            } else if *resumable && !app.turn_running {
+                let resume_actions = row![
+                    button(
+                        row![
+                            icons::icon(icons::REFRESH_CW, 11.5, t.claude_accent),
+                            text("继续执行").size(11.5).color(t.claude_accent),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([4, 10])
+                    .style(theme::claude_pill_button(mode, true))
+                    .on_press(Message::ResumeInterruptedTurn),
+                    button(
+                        row![
+                            icons::icon(icons::ROTATE_CCW, 11.5, t.text_muted),
+                            text("从头重试").size(11.5).color(t.text_muted),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([4, 9])
+                    .style(theme::ghost_button(mode, false))
+                    .on_press(Message::RegenerateLastTurn),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+
+                notice_col = notice_col.push(resume_actions);
             }
 
             container(notice_col)

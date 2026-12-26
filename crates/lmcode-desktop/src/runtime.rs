@@ -199,6 +199,11 @@ pub enum RuntimeCommand {
     Regenerate {
         session_id: Option<String>,
     },
+    /// Continue an interrupted or failed long task directly from the preserved
+    /// checkpoint in `Agent::history` (keeping completed steps and thinking).
+    ResumeTurn {
+        session_id: Option<String>,
+    },
     /// Undo `undo_count` user turns and resend edited prompt text (Claude Desktop "Edit & Resend").
     EditResend {
         session_id: Option<String>,
@@ -377,12 +382,18 @@ pub enum RuntimeEvent {
         /// True when the turn stopped because `[loop_control] max_steps_per_turn`
         /// was reached. The desktop must surface this instead of ending silently.
         hit_step_limit: bool,
+        /// True when an interrupted/failed turn preserved completed steps and/or
+        /// partial thinking/text in `Agent::history` instead of rolling back.
+        preserved_progress: bool,
         snapshot: SessionSnapshot,
     },
     /// Error that occurred during an active LLM/agent turn (renders in that session's transcript).
     TurnError {
         session_id: String,
         message: String,
+        /// True when partial progress/thinking is preserved in `Agent::history`
+        /// so the primary retry button resumes from the checkpoint.
+        resumable: bool,
     },
     ApprovalRequest {
         session_id: String,
@@ -442,6 +453,15 @@ enum McpOpKind {
     Disable,
     Install,
     Uninstall,
+}
+
+enum TurnLaunchMode {
+    NewPrompt {
+        text: String,
+        images: Vec<String>,
+        was_blank: bool,
+    },
+    ResumeInterrupted,
 }
 
 /// Internal notifications sent back from detached turn/compact/MCP tasks to `RuntimeWorker::run_loop`
@@ -1507,7 +1527,10 @@ impl RuntimeWorker {
 
         let (snapshot, history) = if let Ok(agent) = slot.agent.try_lock() {
             let snap = slot.build_snapshot(&agent).await;
-            let hist = messages_to_bubbles(agent.history());
+            let mut hist = messages_to_bubbles(agent.history());
+            if !turn_running {
+                append_resumable_notice_if_needed(&mut hist, agent.history());
+            }
             (snap, hist)
         } else {
             // Session is mid-turn (holding agent lock): construct accurate cached snapshot
@@ -1732,8 +1755,9 @@ impl RuntimeWorker {
             agent.set_file_sandbox(FileSandboxMode::FullAccess);
         }
         let initial_perm = agent.permission_mode();
-        let history_bubbles =
+        let mut history_bubbles =
             override_bubbles.unwrap_or_else(|| messages_to_bubbles(&session.messages));
+        append_resumable_notice_if_needed(&mut history_bubbles, &session.messages);
         let cancel_notify = Arc::new(Notify::new());
         agent.attach_session(session);
         agent.set_cancel_signal(Arc::clone(&cancel_notify));
@@ -2303,14 +2327,64 @@ impl RuntimeWorker {
                         let _ = self.ev_tx.send(RuntimeEvent::TurnError {
                             session_id: sid.clone(),
                             message: "目标会话已关闭或正在切换，消息未发送".to_string(),
+                            resumable: false,
                         });
                         let _ = self.ev_tx.send(RuntimeEvent::TurnFinished {
                             session_id: sid,
                             steps: 0,
                             interrupted: true,
                             hit_step_limit: false,
+                            preserved_progress: false,
                             snapshot: fallback_snap,
                         });
+                    }
+                }
+                RuntimeCommand::ResumeTurn { session_id } => {
+                    let sid = session_id.unwrap_or_else(|| self.active_session_id.clone());
+                    if self
+                        .live_sessions
+                        .get(&sid)
+                        .is_some_and(LiveSession::is_turn_running)
+                    {
+                        let _ = self
+                            .ev_tx
+                            .send(RuntimeEvent::Notice("当前会话正在执行中".to_string()));
+                        continue;
+                    }
+                    enum ResumePlan {
+                        ContinueFromHistory,
+                        ReplayFailed(String, Vec<String>, bool),
+                        NothingToResume,
+                    }
+                    let plan = if let Some(slot) = self.live_sessions.get_mut(&sid) {
+                        let has_history = !slot.agent.lock().await.history().is_empty();
+                        if has_history {
+                            slot.last_failed_prompt = None;
+                            slot.is_blank = false;
+                            ResumePlan::ContinueFromHistory
+                        } else if let Some((prompt_text, prompt_imgs)) =
+                            slot.last_failed_prompt.take()
+                        {
+                            slot.is_blank = false;
+                            ResumePlan::ReplayFailed(prompt_text, prompt_imgs, true)
+                        } else {
+                            ResumePlan::NothingToResume
+                        }
+                    } else {
+                        ResumePlan::NothingToResume
+                    };
+                    match plan {
+                        ResumePlan::ContinueFromHistory => {
+                            self.spawn_resume_turn_for(&sid);
+                        }
+                        ResumePlan::ReplayFailed(prompt_text, prompt_imgs, was_blank) => {
+                            self.spawn_turn_for(&sid, prompt_text, prompt_imgs, was_blank);
+                        }
+                        ResumePlan::NothingToResume => {
+                            let _ = self.ev_tx.send(RuntimeEvent::Notice(
+                                "没有可从断点继续的任务进度".to_string(),
+                            ));
+                        }
                     }
                 }
                 RuntimeCommand::Regenerate { session_id } => {
@@ -3460,6 +3534,7 @@ impl RuntimeWorker {
                             steps: 0,
                             interrupted: false,
                             hit_step_limit: false,
+                            preserved_progress: false,
                             snapshot: snap,
                         });
                         let _ = ev_tx.send(RuntimeEvent::Error(format!("压缩失败: {err}")));
@@ -3477,6 +3552,21 @@ impl RuntimeWorker {
         images: Vec<String>,
         was_blank: bool,
     ) {
+        self.spawn_turn_mode(
+            session_id,
+            TurnLaunchMode::NewPrompt {
+                text,
+                images,
+                was_blank,
+            },
+        );
+    }
+
+    fn spawn_resume_turn_for(&mut self, session_id: &str) {
+        self.spawn_turn_mode(session_id, TurnLaunchMode::ResumeInterrupted);
+    }
+
+    fn spawn_turn_mode(&mut self, session_id: &str, mode: TurnLaunchMode) {
         let Some(slot) = self.live_sessions.get_mut(session_id) else {
             let _ = self
                 .ev_tx
@@ -3526,7 +3616,20 @@ impl RuntimeWorker {
             if let Some(next_th) = pending_thinking {
                 agent.set_thinking_level(Some(next_th));
             }
-            let outcome = agent.run_turn_with_images(&text, &images, &mut ui).await;
+            let (outcome, was_blank, orig_prompt) = match mode {
+                TurnLaunchMode::NewPrompt {
+                    text,
+                    images,
+                    was_blank,
+                } => {
+                    let res = agent.run_turn_with_images(&text, &images, &mut ui).await;
+                    (res, was_blank, Some((text, images)))
+                }
+                TurnLaunchMode::ResumeInterrupted => {
+                    let res = agent.resume_interrupted_turn(&mut ui).await;
+                    (res, false, None)
+                }
+            };
 
             // Zombie guard: if the user deleted this session mid-turn, wipe any directory
             // that `run_turn_with_images` re-created and exit silently without emitting events.
@@ -3622,6 +3725,10 @@ impl RuntimeWorker {
                 llm_steps,
                 tool_calls,
             };
+            let preserved_progress = agent.last_turn_preserved_progress();
+            let completed_steps = agent.last_turn_steps();
+            let resume_still_possible = preserved_progress
+                || lmcode_core::agent::has_resumable_interrupted_progress(agent.history());
             drop(agent);
 
             // Release `turn_running` BEFORE emitting `TurnFinished` so any immediate UI
@@ -3635,24 +3742,33 @@ impl RuntimeWorker {
 
             let failed_prompt = match outcome {
                 Ok(done) => {
+                    let kept_progress =
+                        done.preserved_progress || (done.interrupted && resume_still_possible);
                     let _ = ev_tx.send(RuntimeEvent::TurnFinished {
                         session_id: sid.clone(),
                         steps: done.steps,
                         interrupted: done.interrupted,
                         hit_step_limit: done.hit_step_limit,
+                        preserved_progress: kept_progress,
                         snapshot: snapshot.clone(),
                     });
-                    // `lmcode-core` always rolls back the entire active turn on
-                    // any `interrupted: true` return (even when `steps >= 1`), so
-                    // preserve the prompt for `Regenerate` unconditionally.
-                    if done.interrupted {
-                        Some((text, images))
+                    // Only store `last_failed_prompt` when `lmcode-core` rolled
+                    // back a zero-progress turn; preserved turns remain committed
+                    // in `Agent::history` for checkpoint resume or explicit undo.
+                    if done.interrupted && !kept_progress {
+                        orig_prompt
                     } else {
                         None
                     }
                 }
                 Err(err) => {
-                    let err_text = format!("执行失败: {err}");
+                    let err_text = if resume_still_possible {
+                        format!(
+                            "执行失败: {err}\n（已保留本轮已完成的进度与思考记录，可点击「继续重试」从断点接着执行）"
+                        )
+                    } else {
+                        format!("执行失败: {err}")
+                    };
                     if is_focused {
                         let _ = remote_tx.send(
                             serde_json::json!({"type": "error", "message": err_text}).to_string(),
@@ -3661,15 +3777,21 @@ impl RuntimeWorker {
                     let _ = ev_tx.send(RuntimeEvent::TurnError {
                         session_id: sid.clone(),
                         message: err_text,
+                        resumable: resume_still_possible,
                     });
                     let _ = ev_tx.send(RuntimeEvent::TurnFinished {
                         session_id: sid.clone(),
-                        steps: 0,
+                        steps: completed_steps,
                         interrupted: true,
                         hit_step_limit: false,
+                        preserved_progress: resume_still_possible,
                         snapshot: snapshot.clone(),
                     });
-                    Some((text, images))
+                    if resume_still_possible {
+                        None
+                    } else {
+                        orig_prompt
+                    }
                 }
             };
 
@@ -3807,6 +3929,23 @@ pub fn list_plan_artifacts() -> Vec<ArtifactEntry> {
     }
     rows.sort_by_key(|r| std::cmp::Reverse(r.modified_at));
     rows
+}
+
+pub(crate) fn append_resumable_notice_if_needed(
+    bubbles: &mut Vec<HistoryBubble>,
+    messages: &[Message],
+) {
+    if lmcode_core::agent::has_resumable_interrupted_progress(messages) {
+        bubbles.push(HistoryBubble {
+            role: "resumable_notice".to_string(),
+            text: "上次执行在中途断开或暂停，已保留上述工具进度与思考记录，可点击下方按钮从断点继续执行。"
+                .to_string(),
+            thinking: String::new(),
+            tool_name: None,
+            tool_arguments: None,
+            tool_ok: None,
+        });
+    }
 }
 
 pub(crate) fn messages_to_bubbles(messages: &[Message]) -> Vec<HistoryBubble> {

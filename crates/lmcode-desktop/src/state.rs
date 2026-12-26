@@ -410,6 +410,9 @@ pub enum ChatEntry {
     Notice {
         text: String,
         is_error: bool,
+        /// True when partial progress (completed tool steps and/or thinking) is
+        /// preserved in `Agent::history` so the user can resume from the breakpoint.
+        resumable: bool,
     },
 }
 
@@ -463,6 +466,12 @@ impl ChatEntry {
             "notice" => Self::Notice {
                 text: bubble.text,
                 is_error: false,
+                resumable: false,
+            },
+            "resumable_notice" => Self::Notice {
+                text: bubble.text,
+                is_error: false,
+                resumable: true,
             },
             _ => {
                 let linked =
@@ -696,6 +705,7 @@ pub enum Message {
     SendOrSteer,
     CancelTurn,
     RegenerateLastTurn,
+    ResumeInterruptedTurn,
     StartEditUserMsg(usize),
     EditUserDraftChanged(String),
     ConfirmEditResend,

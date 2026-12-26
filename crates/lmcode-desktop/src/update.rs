@@ -947,6 +947,7 @@ fn apply_transcript_event(
             steps,
             interrupted,
             hit_step_limit,
+            preserved_progress,
             snapshot: new_snap,
             ..
         } => {
@@ -968,11 +969,11 @@ fn apply_transcript_event(
                 messages.last(),
                 Some(ChatEntry::Notice { is_error: true, .. })
             );
-            // `lmcode-core` rolls back the ENTIRE active turn (initial prompt +
-            // mid-turn steers + tool steps) on every `interrupted: true` return,
-            // even when `steps >= 1`. Mark every `User` bubble from this turn as
-            // rolled back so Edit & Resend / Regenerate never over-undo prior turns.
-            if *interrupted {
+            // Only mark this turn's `User` bubbles as rolled back when `lmcode-core`
+            // actually rolled back a zero-progress turn. When `preserved_progress` is
+            // true, the turn stays committed in `Agent::history` so checkpoint resume
+            // and `EditResend` stay in exact sync.
+            if *interrupted && !*preserved_progress {
                 let mut marked = false;
                 if let Some(origin) = turn_origin.map(|o| o.min(messages.len())) {
                     for entry in &mut messages[origin..] {
@@ -991,23 +992,34 @@ fn apply_transcript_event(
                     *rolled_back = true;
                 }
             }
-            if *interrupted && !(*steps == 0 && ended_with_error) {
+            if *interrupted && !ended_with_error {
+                let text = if *preserved_progress {
+                    format!(
+                        "本轮回复已中断（已执行 {steps} 步，已保留此前进度与思考记录，可点击「继续执行」从断点接着完成）"
+                    )
+                } else {
+                    format!("本轮回复已中断（已执行 {steps} 步）")
+                };
                 messages.push(ChatEntry::Notice {
-                    text: format!("本轮回复已中断（已执行 {steps} 步）"),
+                    text,
                     is_error: false,
+                    resumable: *preserved_progress,
                 });
             }
             if *hit_step_limit && !*interrupted {
                 messages.push(ChatEntry::Notice {
                     text: format!(
-                        "已达到单轮最大步数上限（{steps} 步），本轮已自动暂停。回复「继续」可接着执行；可在 设置 → 循环与上下文 → 单轮最大步数 调高上限。"
+                        "已达到单轮最大步数上限（{steps} 步），本轮已自动暂停。点击「继续执行」或回复「继续」可接着执行；可在 设置 → 循环与上下文 → 单轮最大步数 调高上限。"
                     ),
                     is_error: false,
+                    resumable: true,
                 });
             }
             true
         }
-        RuntimeEvent::TurnError { message, .. } => {
+        RuntimeEvent::TurnError {
+            message, resumable, ..
+        } => {
             let start_idx = (*step_start_len)
                 .unwrap_or_else(|| messages.len().saturating_sub(2))
                 .min(messages.len());
@@ -1015,16 +1027,18 @@ fn apply_transcript_event(
                 entry.finalize_thinking();
                 entry.refresh_markdown_links(&snapshot.work_dir);
             }
-            if let Some(ChatEntry::User { rolled_back, .. }) = messages
-                .iter_mut()
-                .rev()
-                .find(|e| matches!(e, ChatEntry::User { .. }))
+            if !*resumable
+                && let Some(ChatEntry::User { rolled_back, .. }) = messages
+                    .iter_mut()
+                    .rev()
+                    .find(|e| matches!(e, ChatEntry::User { .. }))
             {
                 *rolled_back = true;
             }
             messages.push(ChatEntry::Notice {
                 text: message.clone(),
                 is_error: true,
+                resumable: *resumable,
             });
             true
         }
@@ -1042,6 +1056,14 @@ fn apply_transcript_event(
             true
         }
         _ => false,
+    }
+}
+
+fn clear_resumable_notices(messages: &mut [ChatEntry]) {
+    for entry in messages {
+        if let ChatEntry::Notice { resumable, .. } = entry {
+            *resumable = false;
+        }
     }
 }
 
@@ -2544,6 +2566,7 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
             app.slash_selected_idx = 0;
             app.chat_stick_to_bottom = true;
             if !app.turn_running {
+                clear_resumable_notices(&mut app.messages);
                 app.turn_start_len = Some(app.messages.len());
             }
             app.messages.push(ChatEntry::User {
@@ -2596,6 +2619,7 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
             if app.turn_running || app.switching_session {
                 return Task::none();
             }
+            clear_resumable_notices(&mut app.messages);
             let sid = if app.snapshot.session_id.is_empty() {
                 None
             } else {
@@ -2606,6 +2630,26 @@ fn update_message(app: &mut App, msg: Message) -> Task<Message> {
                 .cmd_tx
                 .send(RuntimeCommand::Regenerate { session_id: sid });
             Task::none()
+        }
+        Message::ResumeInterruptedTurn => {
+            if app.turn_running || app.switching_session {
+                return Task::none();
+            }
+            clear_resumable_notices(&mut app.messages);
+            app.chat_stick_to_bottom = true;
+            app.turn_running = true;
+            app.turn_start_len = Some(app.messages.len());
+            app.step_start_len = Some(app.messages.len());
+            let sid = if app.snapshot.session_id.is_empty() {
+                None
+            } else {
+                Some(app.snapshot.session_id.clone())
+            };
+            let _ = app
+                .runtime
+                .cmd_tx
+                .send(RuntimeCommand::ResumeTurn { session_id: sid });
+            App::scroll_chat_to_bottom()
         }
         Message::StartEditUserMsg(idx) => {
             if app.turn_running {
@@ -5642,6 +5686,7 @@ mod tests {
                 steps: 2,
                 interrupted: true,
                 hit_step_limit: false,
+                preserved_progress: true,
                 snapshot: snap,
             }]),
         );
@@ -5672,14 +5717,20 @@ mod tests {
                     steps: 50,
                     interrupted: false,
                     hit_step_limit: true,
+                    preserved_progress: false,
                     snapshot: snap,
                 },
             ]),
         );
         assert!(!app.turn_running);
         match app.messages.last() {
-            Some(ChatEntry::Notice { text, is_error }) => {
+            Some(ChatEntry::Notice {
+                text,
+                is_error,
+                resumable,
+            }) => {
                 assert!(!*is_error);
+                assert!(*resumable);
                 assert!(
                     text.contains("50"),
                     "notice should show the executed step count: {text}"
@@ -6012,6 +6063,7 @@ mod tests {
                     steps: 1,
                     interrupted: false,
                     hit_step_limit: false,
+                    preserved_progress: false,
                     snapshot: snap_a_done.clone(),
                 },
             ]),
@@ -6732,6 +6784,7 @@ mod tests {
             Message::RuntimeBatch(vec![RuntimeEvent::TurnError {
                 session_id: "sess-1".to_string(),
                 message: "API 400".to_string(),
+                resumable: false,
             }]),
         );
         let _ = update(&mut app, Message::StartEditUserMsg(1));
@@ -7158,6 +7211,7 @@ mod tests {
                     steps: 2,
                     interrupted: true,
                     hit_step_limit: false,
+                    preserved_progress: false,
                     snapshot: snap,
                 },
             ]),
@@ -7250,5 +7304,90 @@ mod tests {
             initial_thinking_from_config(&cfg, "opencode-go/deepseek-v4.1-flash"),
             "off"
         );
+    }
+
+    #[test]
+    fn preserved_progress_error_keeps_transcript_and_resume_sends_resume_turn() {
+        let (mut app, mut rx) = test_app();
+        app.snapshot.session_id = "s-long".to_string();
+        app.composer = text_editor::Content::with_text("重构整个核心模块");
+        let _ = update(&mut app, Message::SendOrSteer);
+        let _ = rx.try_recv(); // SendPrompt
+
+        let snap = app.snapshot.clone();
+        let _ = update(
+            &mut app,
+            Message::RuntimeBatch(vec![
+                RuntimeEvent::ThinkDelta {
+                    session_id: "s-long".to_string(),
+                    delta: "深入分析架构...".to_string(),
+                },
+                RuntimeEvent::ToolStart {
+                    session_id: "s-long".to_string(),
+                    id: "call-1".to_string(),
+                    name: "Read".to_string(),
+                    arguments: r#"{"path":"src/lib.rs"}"#.to_string(),
+                },
+                RuntimeEvent::ToolEnd {
+                    session_id: "s-long".to_string(),
+                    id: "call-1".to_string(),
+                    name: "Read".to_string(),
+                    ok: true,
+                    result: "file body".to_string(),
+                },
+                RuntimeEvent::TurnError {
+                    session_id: "s-long".to_string(),
+                    message: "执行失败: network reset".to_string(),
+                    resumable: true,
+                },
+                RuntimeEvent::TurnFinished {
+                    session_id: "s-long".to_string(),
+                    steps: 1,
+                    interrupted: true,
+                    hit_step_limit: false,
+                    preserved_progress: true,
+                    snapshot: snap,
+                },
+            ]),
+        );
+
+        assert!(!app.turn_running);
+        // User bubble must NOT be marked rolled_back because progress was preserved.
+        assert!(matches!(
+            app.messages[0],
+            ChatEntry::User {
+                rolled_back: false,
+                ..
+            }
+        ));
+        // Error notice must be resumable and keep all prior thinking + tool bubbles intact.
+        assert!(matches!(
+            app.messages.last(),
+            Some(ChatEntry::Notice {
+                is_error: true,
+                resumable: true,
+                ..
+            })
+        ));
+        let count_before_resume = app.messages.len();
+        assert!(count_before_resume >= 4);
+
+        // Clicking「继续重试」dispatches ResumeTurn without wiping existing transcript bubbles.
+        let _ = update(&mut app, Message::ResumeInterruptedTurn);
+        assert!(app.turn_running);
+        assert_eq!(app.messages.len(), count_before_resume);
+        assert!(matches!(
+            app.messages.last(),
+            Some(ChatEntry::Notice {
+                resumable: false,
+                ..
+            })
+        ));
+        match rx.try_recv().expect("ResumeTurn sent") {
+            RuntimeCommand::ResumeTurn { session_id } => {
+                assert_eq!(session_id.as_deref(), Some("s-long"));
+            }
+            other => panic!("expected ResumeTurn, got {other:?}"),
+        }
     }
 }
