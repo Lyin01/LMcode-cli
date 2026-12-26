@@ -215,17 +215,26 @@ struct SearchOptions {
 }
 
 fn run_search(options: SearchOptions) -> Result<String, String> {
+    if !options.root.exists() {
+        return Err(format!("{} does not exist", options.root.display()));
+    }
+
     let regex = RegexBuilder::new(&options.pattern)
         .case_insensitive(options.case_insensitive)
+        .multi_line(true)
+        .crlf(true)
         .build()
         .map_err(|error| format!("invalid regex pattern: {error}"))?;
 
     let glob_matcher = match &options.glob {
-        Some(pattern) => Some(
-            globset::Glob::new(pattern)
-                .map_err(|error| format!("invalid glob filter {pattern:?}: {error}"))?
-                .compile_matcher(),
-        ),
+        Some(pattern) => {
+            let normalized = pattern.replace('\\', "/");
+            Some(
+                globset::Glob::new(&normalized)
+                    .map_err(|error| format!("invalid glob filter {pattern:?}: {error}"))?
+                    .compile_matcher(),
+            )
+        }
         None => None,
     };
 
@@ -451,5 +460,57 @@ mod tests {
             out.starts_with("sample.rs:1:fn needle()"),
             "unexpected single-file grep output: {out:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn multiline_anchors_crlf_backslash_glob_and_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(
+            sub.join("target.rs"),
+            "header\r\nfn anchored() {}\r\ntrailer\r\n",
+        )
+        .unwrap();
+        std::fs::write(sub.join("other.txt"), "fn anchored() {}\r\n").unwrap();
+
+        let tool = GrepTool;
+        let files = tool
+            .execute(
+                &json!({
+                    "pattern": "^fn anchored\\(\\) \\{\\}$",
+                    "glob": "sub\\*.rs",
+                    "output_mode": "files_with_matches"
+                }),
+                dir.path(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(files.trim(), "sub/target.rs");
+
+        let counts = tool
+            .execute(
+                &json!({
+                    "pattern": "^fn anchored\\(\\) \\{\\}$",
+                    "glob": "sub\\*.rs",
+                    "output_mode": "count_matches"
+                }),
+                dir.path(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(counts.trim(), "sub/target.rs:1");
+
+        let err = tool
+            .execute(
+                &json!({
+                    "pattern": "anything",
+                    "path": "does-not-exist"
+                }),
+                dir.path(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
     }
 }

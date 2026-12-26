@@ -9,6 +9,7 @@ use serde_json::json;
 
 use super::Tool;
 
+const MIN_TIMEOUT_MS: u64 = 100;
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 const MAX_OUTPUT_LINES: usize = 400;
@@ -112,10 +113,7 @@ impl Tool for BashTool {
                 info.id, info.output_path
             ));
         }
-        let timeout_ms = arguments["timeout_ms"]
-            .as_u64()
-            .unwrap_or(DEFAULT_TIMEOUT_MS)
-            .min(MAX_TIMEOUT_MS);
+        let timeout_ms = resolve_timeout_ms(arguments["timeout_ms"].as_u64());
 
         let mut shell = shell_command();
         shell
@@ -428,6 +426,12 @@ fn truncate_output(text: &str, max_lines: usize, max_bytes: usize) -> String {
     )
 }
 
+fn resolve_timeout_ms(raw: Option<u64>) -> u64 {
+    raw.filter(|&ms| ms > 0)
+        .unwrap_or(DEFAULT_TIMEOUT_MS)
+        .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+}
+
 fn truncate_lines(text: &str, max_lines: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() <= max_lines {
@@ -469,5 +473,14 @@ mod tests {
     #[test]
     fn keeps_short_output_intact() {
         assert_eq!(truncate_lines("a\nb", 10), "a\nb");
+    }
+
+    #[test]
+    fn timeout_zero_falls_back_to_default_and_clamps_bounds() {
+        assert_eq!(resolve_timeout_ms(None), DEFAULT_TIMEOUT_MS);
+        assert_eq!(resolve_timeout_ms(Some(0)), DEFAULT_TIMEOUT_MS);
+        assert_eq!(resolve_timeout_ms(Some(1)), MIN_TIMEOUT_MS);
+        assert_eq!(resolve_timeout_ms(Some(5_000)), 5_000);
+        assert_eq!(resolve_timeout_ms(Some(MAX_TIMEOUT_MS + 1)), MAX_TIMEOUT_MS);
     }
 }

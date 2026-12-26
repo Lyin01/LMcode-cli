@@ -262,11 +262,23 @@ impl CompactionPipeline {
     ///
     /// Never mutates the stored history — the returned list is what gets sent.
     pub fn apply_micro(&mut self, messages: &[Message]) -> Vec<Message> {
+        self.apply_micro_with_base(messages, 0)
+    }
+
+    /// Same as [`Self::apply_micro`], adding `base_tokens` (system prompt +
+    /// active tool definitions) when checking the micro-compaction threshold
+    /// so heavy tool/prompt setups still benefit from free micro-compaction
+    /// before escalating to full LLM summarization.
+    pub fn apply_micro_with_base(
+        &mut self,
+        messages: &[Message],
+        base_tokens: u64,
+    ) -> Vec<Message> {
         const CUTOFF_STEP_BATCH: usize = 16;
         const CUTOFF_MIN_SAVINGS_TOKENS: u64 = 20_000;
 
         self.on_history_truncated(messages.len());
-        let used = estimate_tokens_for_messages(messages);
+        let used = base_tokens.saturating_add(estimate_tokens_for_messages(messages));
         if self.should_micro(used) {
             let candidate = messages.len().saturating_sub(MICRO_KEEP_RECENT);
             if candidate > self.micro_cutoff {
@@ -666,5 +678,27 @@ mod tests {
             fresh_body,
             "fresh tool output after rollback must never be cleared by stale micro_cutoff"
         );
+    }
+
+    #[test]
+    fn micro_compaction_accounts_for_base_prompt_and_tool_tokens() {
+        let mut pipeline = CompactionPipeline::new(100_000, 1_000);
+        // ~35k tokens across 35 tool results (< 50k standalone, >= 50k with 25k base tokens).
+        let tool_body = "a".repeat(4_000);
+        let history: Vec<Message> = (0..35)
+            .map(|i| Message::tool_result(format!("call-{i}"), tool_body.clone()))
+            .collect();
+
+        // Without base_tokens, message tokens alone stay below 50% so micro stays dormant.
+        let without_base = pipeline.apply_micro(&history);
+        assert_eq!(pipeline.micro_cutoff(), 0);
+        assert_eq!(without_base[0].text(), tool_body);
+
+        // With 25k base tokens (system prompt + MCP tools), total crosses 50% and old
+        // tool results are reclaimed cleanly without waiting for full LLM compaction.
+        let with_base = pipeline.apply_micro_with_base(&history, 25_000);
+        assert!(pipeline.micro_cutoff() > 0);
+        assert_eq!(with_base[0].text(), MICRO_MARKER);
+        assert_eq!(with_base.last().unwrap().text(), tool_body);
     }
 }

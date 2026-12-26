@@ -110,11 +110,11 @@ pub fn extract_attachment_blocks(raw: &str) -> (Vec<String>, String) {
             break;
         };
         let header = &trimmed[..open_end];
-        let name = extract_xml_attr(header, "name").unwrap_or("附件");
+        let name = extract_xml_attr(header, "name").unwrap_or_else(|| "附件".to_string());
         let fmt = extract_xml_attr(header, "format");
         let label = match (is_doc, fmt) {
             (true, Some(f)) if !f.is_empty() => format!("{name} ({f})"),
-            _ => name.to_string(),
+            _ => name,
         };
         labels.push(label);
         rest = &trimmed[open_end + 1 + close_pos + close_tag.len()..];
@@ -126,20 +126,78 @@ pub fn extract_attachment_blocks(raw: &str) -> (Vec<String>, String) {
     }
 }
 
-fn extract_xml_attr<'a>(header: &'a str, key: &str) -> Option<&'a str> {
+fn extract_xml_attr(header: &str, key: &str) -> Option<String> {
     let needle = format!("{key}=\"");
     let start = header.find(&needle)? + needle.len();
     let end = header[start..].find('"')?;
-    Some(&header[start..start + end])
+    Some(
+        header[start..start + end]
+            .replace("&quot;", "\"")
+            .replace("&gt;", ">"),
+    )
 }
 
-pub fn load_attachment_from_path(path: &Path) -> Result<PendingAttachment, String> {
-    let meta =
-        std::fs::metadata(path).map_err(|err| format!("无法读取文件 {}: {err}", path.display()))?;
+fn escape_xml_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("&quot;"),
+            '>' => out.push_str("&gt;"),
+            '\r' | '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_closing_tag(body: &str, close_tag: &str) -> String {
+    if !body.contains(close_tag) {
+        return body.to_string();
+    }
+    let escaped = format!("&lt;{}&gt;", &close_tag[1..close_tag.len() - 1]);
+    body.replace(close_tag, &escaped)
+}
+
+fn read_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|err| format!("无法读取 {label}: {err}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("无法读取文件信息 {label}: {err}"))?;
     if !meta.is_file() {
         return Err(format!("不是普通文件: {}", path.display()));
     }
-    let size_bytes = meta.len();
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{label} 超过 {} MiB 限制",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("无法读取 {label}: {err}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "{label} 超过 {} MiB 限制",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    Ok(buf)
+}
+
+fn extract_pdf_text_safe(bytes: &[u8], name: &str) -> Result<String, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf_extract::extract_text_from_mem(bytes)
+    })) {
+        Ok(Ok(text)) => Ok(text),
+        Ok(Err(err)) => Err(format!("PDF 解析失败 ({name}): {err}")),
+        Err(_) => Err(format!(
+            "PDF 文件 ({name}) 结构损坏或不受支持，无法提取文本"
+        )),
+    }
+}
+
+pub fn load_attachment_from_path(path: &Path) -> Result<PendingAttachment, String> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -154,10 +212,8 @@ pub fn load_attachment_from_path(path: &Path) -> Result<PendingAttachment, Strin
     let id = uuid::Uuid::new_v4().to_string();
 
     if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
-        if size_bytes > MAX_IMAGE_BYTES {
-            return Err(format!("图片 {name} 超过 20 MiB 限制"));
-        }
-        let bytes = std::fs::read(path).map_err(|err| format!("无法读取图片 {name}: {err}"))?;
+        let bytes = read_file_bounded(path, MAX_IMAGE_BYTES, &format!("图片 {name}"))?;
+        let size_bytes = bytes.len() as u64;
         let mime = sniff_image_mime(&bytes)
             .ok_or_else(|| format!("文件 {name} 不是有效的 PNG/JPEG/GIF/WebP 图片"))?;
         let data_url = format!("data:{mime};base64,{}", encode_base64(&bytes));
@@ -175,15 +231,11 @@ pub fn load_attachment_from_path(path: &Path) -> Result<PendingAttachment, Strin
         });
     }
 
-    if size_bytes > MAX_DOCUMENT_BYTES {
-        return Err(format!("文档 {name} 超过 25 MiB 限制"));
-    }
-
     match ext.as_str() {
         "pdf" => {
-            let bytes = std::fs::read(path).map_err(|err| format!("无法读取 PDF {name}: {err}"))?;
-            let text = pdf_extract::extract_text_from_mem(&bytes)
-                .map_err(|err| format!("PDF 解析失败 ({name}): {err}"))?;
+            let bytes = read_file_bounded(path, MAX_DOCUMENT_BYTES, &format!("PDF {name}"))?;
+            let size_bytes = bytes.len() as u64;
+            let text = extract_pdf_text_safe(&bytes, &name)?;
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 return Err(format!(
@@ -205,7 +257,8 @@ pub fn load_attachment_from_path(path: &Path) -> Result<PendingAttachment, Strin
         }
         "docx" | "xlsx" | "pptx" => {
             let bytes =
-                std::fs::read(path).map_err(|err| format!("无法读取 Office 文档 {name}: {err}"))?;
+                read_file_bounded(path, MAX_DOCUMENT_BYTES, &format!("Office 文档 {name}"))?;
+            let size_bytes = bytes.len() as u64;
             let raw = extract_ooxml_text(&bytes, &ext)?;
             let (clipped, truncated) = clip_utf8(raw.trim(), MAX_EXTRACTED_TEXT_BYTES);
             Ok(PendingAttachment {
@@ -221,7 +274,8 @@ pub fn load_attachment_from_path(path: &Path) -> Result<PendingAttachment, Strin
             })
         }
         _ => {
-            let bytes = std::fs::read(path).map_err(|err| format!("无法读取文件 {name}: {err}"))?;
+            let bytes = read_file_bounded(path, MAX_DOCUMENT_BYTES, &format!("文件 {name}"))?;
+            let size_bytes = bytes.len() as u64;
             if bytes.iter().take(4096).any(|&b| b == 0) {
                 return Err(format!("不支持的二进制文件格式: {name}"));
             }
@@ -299,26 +353,28 @@ pub fn compose_prompt_with_attachments(
                 truncated,
             } => {
                 let note = if *truncated { " (已截断)" } else { "" };
+                let safe_name = escape_xml_attr(&att.name);
                 let path_attr = att
                     .path
                     .as_ref()
-                    .map(|p| format!(" path=\"{}\"", p.display()))
+                    .map(|p| format!(" path=\"{}\"", escape_xml_attr(&p.display().to_string())))
                     .unwrap_or_default();
+                let safe_body = escape_closing_tag(extracted_text, "</attached_document>");
                 sections.push(format!(
-                    "<attached_document name=\"{}\"{path_attr} format=\"{format}\"{note}>\n{extracted_text}\n</attached_document>",
-                    att.name
+                    "<attached_document name=\"{safe_name}\"{path_attr} format=\"{format}\"{note}>\n{safe_body}\n</attached_document>"
                 ));
             }
             AttachmentKind::Text { content, truncated } => {
                 let note = if *truncated { " (已截断)" } else { "" };
+                let safe_name = escape_xml_attr(&att.name);
                 let path_attr = att
                     .path
                     .as_ref()
-                    .map(|p| format!(" path=\"{}\"", p.display()))
+                    .map(|p| format!(" path=\"{}\"", escape_xml_attr(&p.display().to_string())))
                     .unwrap_or_default();
+                let safe_body = escape_closing_tag(content, "</attached_file>");
                 sections.push(format!(
-                    "<attached_file name=\"{}\"{path_attr}{note}>\n{content}\n</attached_file>",
-                    att.name
+                    "<attached_file name=\"{safe_name}\"{path_attr}{note}>\n{safe_body}\n</attached_file>"
                 ));
             }
         }
@@ -813,5 +869,31 @@ mod tests {
             out.len()
         );
         assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn corrupt_pdf_returns_error_instead_of_panicking() {
+        let err =
+            extract_pdf_text_safe(b"%PDF-1.7\n\x00\xffcorrupt-body", "broken.pdf").unwrap_err();
+        assert!(err.contains("broken.pdf"), "{err}");
+    }
+
+    #[test]
+    fn attachment_blocks_round_trip_with_embedded_closing_tags_and_special_names() {
+        let att = PendingAttachment {
+            id: "1".to_string(),
+            name: "a\"b>c.rs".to_string(),
+            path: Some(PathBuf::from("/tmp/a\"b>c.rs")),
+            size_bytes: 42,
+            kind: AttachmentKind::Text {
+                content: "let tag = \"</attached_file>\";\nfn main() {}".to_string(),
+                truncated: false,
+            },
+        };
+        let (composed, images) = compose_prompt_with_attachments("请审查这个文件", &[att]);
+        assert!(images.is_empty());
+        let (labels, body) = extract_attachment_blocks(&composed);
+        assert_eq!(labels, vec!["a\"b>c.rs"]);
+        assert_eq!(body, "请审查这个文件");
     }
 }

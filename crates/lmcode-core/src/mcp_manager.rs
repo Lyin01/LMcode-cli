@@ -233,13 +233,13 @@ impl McpManager {
         name: &str,
         config: &serde_json::Value,
     ) -> Result<(), McpError> {
-        let home = lmcode_mcp::config::lmcode_home();
-        lmcode_mcp::config::upsert_user_server(&home, name, config)?;
         let parsed: McpServerConfig =
             serde_json::from_value(config.clone()).map_err(|error| McpError::Config {
                 path: "<recommended>".to_string(),
                 message: error.to_string(),
             })?;
+        let home = lmcode_mcp::config::lmcode_home();
+        lmcode_mcp::config::upsert_user_server(&home, name, config)?;
         let policy = Arc::new(RwLock::new(parsed.tool_policy.clone()));
         let mut entry = ServerEntry {
             name: name.to_string(),

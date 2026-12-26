@@ -162,6 +162,15 @@ impl Tool for ReadTool {
 /// Also enforces a 100 KB UTF-8 byte ceiling so wide lines cannot blow up context.
 pub(crate) fn render_numbered(text: &str, offset: usize, limit: usize) -> String {
     let total_lines = text.lines().count();
+    if total_lines == 0 {
+        return "(file is empty)\n".to_string();
+    }
+    if limit == 0 {
+        return format!("(limit is 0; file has {total_lines} lines)\n");
+    }
+    if offset > total_lines {
+        return format!("(offset {offset} is beyond end of file; file has {total_lines} lines)\n");
+    }
     let mut output = String::new();
     let mut emitted = 0usize;
     for (index, line) in text.lines().enumerate() {
@@ -236,5 +245,19 @@ mod tests {
         let rendered = render_numbered(&text, 1, 500);
         assert!(rendered.contains("100 KB byte limit"), "{rendered}");
         assert!(rendered.len() <= MAX_OUTPUT_BYTES + 256);
+    }
+
+    #[test]
+    fn render_numbered_distinguishes_empty_file_from_out_of_range_offset_and_zero_limit() {
+        assert_eq!(render_numbered("", 1, 10), "(file is empty)\n");
+        let past_end = render_numbered("a\nb\nc\n", 10, 5);
+        assert!(
+            past_end.contains("offset 10 is beyond end of file"),
+            "{past_end}"
+        );
+        assert!(past_end.contains("3 lines"), "{past_end}");
+        let zero_limit = render_numbered("a\nb\n", 1, 0);
+        assert!(zero_limit.contains("limit is 0"), "{zero_limit}");
+        assert!(zero_limit.contains("2 lines"), "{zero_limit}");
     }
 }

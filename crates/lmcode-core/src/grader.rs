@@ -276,9 +276,26 @@ async fn complete_once(
     prompt: &str,
 ) -> Result<String, String> {
     let history = vec![Message::user(prompt)];
+    let model = provider.active_model_name();
+    let thinking_effort = Some(
+        if lmcode_llm::providers::is_deepseek_flash_model(&model) {
+            "low"
+        } else {
+            "off"
+        }
+        .to_string(),
+    );
     let fut = async {
         let stream = provider
-            .generate(system_prompt, &[], &history, GenerateOptions::default())
+            .generate(
+                system_prompt,
+                &[],
+                &history,
+                GenerateOptions {
+                    thinking_effort,
+                    ..Default::default()
+                },
+            )
             .await
             .map_err(|error| error.to_string())?;
         let mut parts_stream = stream.into_parts();
@@ -490,5 +507,75 @@ mod tests {
         );
         let result = parse_grader_response(reply);
         assert!(result.pass, "expected pass, got: {}", result.reason);
+    }
+
+    #[tokio::test]
+    async fn grader_sets_utility_thinking_effort_for_deepseek_flash_and_other_models() {
+        struct RecordingProvider {
+            model: String,
+            efforts: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ChatProvider for RecordingProvider {
+            fn name(&self) -> &str {
+                "recording"
+            }
+
+            fn model_name(&self) -> &str {
+                &self.model
+            }
+
+            async fn generate(
+                &self,
+                _system_prompt: &str,
+                _tools: &[lmcode_llm::tool::Tool],
+                _history: &[Message],
+                options: GenerateOptions,
+            ) -> Result<lmcode_llm::provider::StreamedMessage, lmcode_llm::error::LlmError>
+            {
+                self.efforts.lock().unwrap().push(options.thinking_effort);
+                let reply = json!({
+                    "completeness": {"pass": true, "detail": "ok"},
+                    "conformance": {"pass": true, "detail": "ok"},
+                    "substance": {"pass": true, "detail": "ok"},
+                    "issues": [],
+                    "pass": true,
+                    "reason": "ok"
+                })
+                .to_string();
+                let stream = futures_util::stream::iter([Ok(StreamedMessagePart::Content(
+                    ContentPart::Text { text: reply },
+                ))]);
+                Ok(lmcode_llm::provider::StreamedMessage::new(
+                    Box::pin(stream),
+                    Arc::new(std::sync::Mutex::new(Default::default())),
+                ))
+            }
+        }
+
+        let flash_efforts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flash = Arc::new(RecordingProvider {
+            model: "deepseek-v4.1-flash-1214".to_string(),
+            efforts: Arc::clone(&flash_efforts),
+        });
+        let verdict = run_grader(flash, "ship it", "tests pass", "all tests ok").await;
+        assert!(verdict.pass);
+        assert_eq!(
+            flash_efforts.lock().unwrap().as_slice(),
+            &[Some("low".to_string())]
+        );
+
+        let other_efforts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let other = Arc::new(RecordingProvider {
+            model: "claude-sonnet-4-5".to_string(),
+            efforts: Arc::clone(&other_efforts),
+        });
+        let verdict = run_grader(other, "ship it", "tests pass", "all tests ok").await;
+        assert!(verdict.pass);
+        assert_eq!(
+            other_efforts.lock().unwrap().as_slice(),
+            &[Some("off".to_string())]
+        );
     }
 }

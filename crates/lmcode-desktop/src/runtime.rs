@@ -467,6 +467,7 @@ enum WorkerInternal {
         work_dir_key: String,
         name: String,
         prefix: String,
+        removed_names: Vec<String>,
         op: McpOpKind,
         result: Result<Vec<Arc<dyn Tool>>, String>,
         statuses: Vec<McpServerStatus>,
@@ -541,11 +542,13 @@ struct LiveSession {
     question_slot: Arc<Mutex<Option<oneshot::Sender<AskUserAnswer>>>>,
     plan_handle: PlanHandle,
     goal_handle: GoalHandle,
+    lsp_registry: Arc<LspRegistry>,
     background: Arc<BackgroundTaskManager>,
     subagent_log: SubagentLog,
     skills: Vec<SkillDefinition>,
     pending_mcp_tools: Vec<Arc<dyn Tool>>,
     pending_mcp_removals: Vec<String>,
+    pending_mcp_removal_names: Vec<String>,
     last_used_seq: u64,
 }
 
@@ -582,7 +585,9 @@ impl LiveSession {
     }
 
     async fn flush_pending_mcp_tools_if_idle(&mut self) {
-        if (self.pending_mcp_tools.is_empty() && self.pending_mcp_removals.is_empty())
+        if (self.pending_mcp_tools.is_empty()
+            && self.pending_mcp_removals.is_empty()
+            && self.pending_mcp_removal_names.is_empty())
             || self.is_turn_running()
         {
             return;
@@ -591,6 +596,10 @@ impl LiveSession {
             let removals = std::mem::take(&mut self.pending_mcp_removals);
             for prefix in removals {
                 agent.remove_tools_by_prefix(&prefix);
+            }
+            let removal_names = std::mem::take(&mut self.pending_mcp_removal_names);
+            if !removal_names.is_empty() {
+                agent.remove_tools_by_names(&removal_names);
             }
             if !self.pending_mcp_tools.is_empty() {
                 let tools = std::mem::take(&mut self.pending_mcp_tools);
@@ -988,6 +997,7 @@ impl RuntimeWorker {
         for id in to_remove {
             if let Some(slot) = self.live_sessions.remove(&id) {
                 slot.background.stop_all("Pruned blank session");
+                slot.lsp_registry.stop_all().await;
                 let _ = self.ev_tx.send(RuntimeEvent::SessionEvicted(id));
             }
         }
@@ -1006,6 +1016,7 @@ impl RuntimeWorker {
             for (id, _) in idle.into_iter().take(excess) {
                 if let Some(slot) = self.live_sessions.remove(&id) {
                     slot.background.stop_all("Evicted idle session");
+                    slot.lsp_registry.stop_all().await;
                     let _ = self.ev_tx.send(RuntimeEvent::SessionEvicted(id));
                 }
             }
@@ -1608,6 +1619,7 @@ impl RuntimeWorker {
         let swappable_arc: Arc<dyn lmcode_llm::provider::ChatProvider> = Arc::new(swappable);
 
         let lsp_registry = Arc::new(LspRegistry::default());
+        let evidence_snapshot = Arc::new(Mutex::new(String::new()));
         let mut base_tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(ReadTool),
             Arc::new(WriteTool),
@@ -1622,7 +1634,7 @@ impl RuntimeWorker {
             Arc::new(TaskOutputTool::new(Arc::clone(&background))),
             Arc::new(TaskStopTool::new(Arc::clone(&background))),
             Arc::new(FetchUrlTool::new()),
-            Arc::new(LspTool::new(lsp_registry)),
+            Arc::new(LspTool::new(Arc::clone(&lsp_registry))),
             Arc::new(SkillTool::new(skills.clone())),
             Arc::new(AskUserQuestionTool::new()),
             Arc::new(EnterPlanModeTool::new(Arc::clone(&plan_handle))),
@@ -1630,7 +1642,13 @@ impl RuntimeWorker {
             Arc::new(CreateGoalTool::new(Arc::clone(&goal_handle))),
             Arc::new(GetGoalTool::new(Arc::clone(&goal_handle))),
             Arc::new(SetGoalBudgetTool::new(Arc::clone(&goal_handle))),
-            Arc::new(UpdateGoalTool::new(Arc::clone(&goal_handle))),
+            Arc::new(UpdateGoalTool::with_grader(
+                Arc::clone(&goal_handle),
+                lmcode_core::tools::goal::GoalGrader {
+                    provider: Arc::clone(&swappable_arc),
+                    evidence: Arc::clone(&evidence_snapshot),
+                },
+            )),
             Arc::new(WriteGoalNoteTool::new(Arc::clone(&goal_handle))),
             Arc::new(CronCreateTool::new(Arc::clone(&self.cron_handle))),
             Arc::new(CronListTool::new(Arc::clone(&self.cron_handle))),
@@ -1685,6 +1703,7 @@ impl RuntimeWorker {
         agent.set_thinking_level(Some(thinking.clone()));
         agent.attach_plan(Arc::clone(&plan_handle));
         agent.attach_goal(Arc::clone(&goal_handle));
+        agent.attach_evidence_snapshot(evidence_snapshot);
         agent.attach_cron(Arc::clone(&self.cron_handle));
         if let Some(memo_store) = &self.memo_store {
             agent.attach_memo_store(Arc::clone(memo_store));
@@ -1757,11 +1776,13 @@ impl RuntimeWorker {
             question_slot: Arc::new(Mutex::new(None)),
             plan_handle,
             goal_handle,
+            lsp_registry,
             background,
             subagent_log,
             skills: skills.clone(),
             pending_mcp_tools: Vec::new(),
             pending_mcp_removals: Vec::new(),
+            pending_mcp_removal_names: Vec::new(),
             last_used_seq: seq,
         };
 
@@ -2041,6 +2062,7 @@ impl RuntimeWorker {
                 work_dir_key,
                 name,
                 prefix,
+                removed_names,
                 op,
                 result,
                 statuses,
@@ -2051,19 +2073,32 @@ impl RuntimeWorker {
                 self.mcp_tools_cache.insert(work_dir_key.clone(), all_tools);
                 match (op, result) {
                     (McpOpKind::Enable, Ok(tools)) | (McpOpKind::Install, Ok(tools)) => {
+                        let new_names: HashSet<&str> = tools.iter().map(|t| t.name()).collect();
                         for slot in self.live_sessions.values_mut() {
                             if slot.work_dir_key != work_dir_key {
                                 continue;
                             }
                             slot.pending_mcp_removals.retain(|p| p != &prefix);
+                            slot.pending_mcp_removal_names
+                                .retain(|n| !new_names.contains(n.as_str()));
                             if !slot.is_turn_running()
                                 && let Ok(mut agent) = slot.agent.try_lock()
                             {
+                                agent.remove_tools_by_names(&removed_names);
                                 agent.remove_tools_by_prefix(&prefix);
                                 agent.extend_tools(tools.clone());
                             } else {
-                                slot.pending_mcp_tools
-                                    .retain(|t| !t.name().starts_with(&prefix));
+                                for rname in &removed_names {
+                                    if !new_names.contains(rname.as_str())
+                                        && !slot.pending_mcp_removal_names.contains(rname)
+                                    {
+                                        slot.pending_mcp_removal_names.push(rname.clone());
+                                    }
+                                }
+                                slot.pending_mcp_tools.retain(|t| {
+                                    !t.name().starts_with(&prefix)
+                                        && !removed_names.iter().any(|r| r == t.name())
+                                });
                                 slot.pending_mcp_tools.extend(tools.clone());
                             }
                         }
@@ -2079,14 +2114,24 @@ impl RuntimeWorker {
                             if slot.work_dir_key != work_dir_key {
                                 continue;
                             }
-                            slot.pending_mcp_tools
-                                .retain(|t| !t.name().starts_with(&prefix));
+                            slot.pending_mcp_tools.retain(|t| {
+                                !t.name().starts_with(&prefix)
+                                    && !removed_names.iter().any(|r| r == t.name())
+                            });
                             if !slot.is_turn_running()
                                 && let Ok(mut agent) = slot.agent.try_lock()
                             {
+                                agent.remove_tools_by_names(&removed_names);
                                 agent.remove_tools_by_prefix(&prefix);
-                            } else if !slot.pending_mcp_removals.contains(&prefix) {
-                                slot.pending_mcp_removals.push(prefix.clone());
+                            } else {
+                                if !slot.pending_mcp_removals.contains(&prefix) {
+                                    slot.pending_mcp_removals.push(prefix.clone());
+                                }
+                                for rname in &removed_names {
+                                    if !slot.pending_mcp_removal_names.contains(rname) {
+                                        slot.pending_mcp_removal_names.push(rname.clone());
+                                    }
+                                }
                             }
                         }
                         let msg = if matches!(op, McpOpKind::Uninstall) {
@@ -2152,6 +2197,7 @@ impl RuntimeWorker {
                         )
                         .await;
                         slot.background.stop_all("Desktop shutting down");
+                        slot.lsp_registry.stop_all().await;
                     }
                     self.live_sessions.clear();
                     self.mcp_pools.clear();
@@ -2515,6 +2561,7 @@ impl RuntimeWorker {
                         slot.drain_interactive_slots(&self.ev_tx, &self.remote_tx, was_active)
                             .await;
                         slot.background.stop_all("Session deleted");
+                        slot.lsp_registry.stop_all().await;
                     }
                     let mut deleted = self.store.delete(&work_dir, &session_id).is_ok();
                     if let Some(meta) = self.legacy_sessions.remove(&session_id) {
@@ -3065,6 +3112,11 @@ impl RuntimeWorker {
                         let internal_tx = self.internal_tx.clone();
                         tokio::spawn(async move {
                             let mut mgr = mgr_arc.lock().await;
+                            let removed_names: Vec<String> = mgr
+                                .tools_for(&name)
+                                .into_iter()
+                                .map(|t| t.name().to_string())
+                                .collect();
                             let (op, result) = if enable {
                                 (
                                     McpOpKind::Enable,
@@ -3087,6 +3139,7 @@ impl RuntimeWorker {
                                 work_dir_key: active_key,
                                 name,
                                 prefix,
+                                removed_names,
                                 op,
                                 result,
                                 statuses,
@@ -3111,6 +3164,11 @@ impl RuntimeWorker {
                         let internal_tx = self.internal_tx.clone();
                         tokio::spawn(async move {
                             let mut mgr = mgr_arc.lock().await;
+                            let removed_names: Vec<String> = mgr
+                                .tools_for(&name)
+                                .into_iter()
+                                .map(|t| t.name().to_string())
+                                .collect();
                             let result = match mgr.install(&name, &config_json).await {
                                 Ok(()) => Ok(mgr.tools_for(&name)),
                                 Err(err) => Err(err.to_string()),
@@ -3124,6 +3182,7 @@ impl RuntimeWorker {
                                 work_dir_key: active_key,
                                 name,
                                 prefix,
+                                removed_names,
                                 op: McpOpKind::Install,
                                 result,
                                 statuses,
@@ -3148,6 +3207,11 @@ impl RuntimeWorker {
                         let internal_tx = self.internal_tx.clone();
                         tokio::spawn(async move {
                             let mut mgr = mgr_arc.lock().await;
+                            let removed_names: Vec<String> = mgr
+                                .tools_for(&name)
+                                .into_iter()
+                                .map(|t| t.name().to_string())
+                                .collect();
                             let result = mgr
                                 .uninstall(&name)
                                 .await
@@ -3162,6 +3226,7 @@ impl RuntimeWorker {
                                 work_dir_key: active_key,
                                 name,
                                 prefix,
+                                removed_names,
                                 op: McpOpKind::Uninstall,
                                 result,
                                 statuses,

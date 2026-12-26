@@ -1759,11 +1759,11 @@ impl Agent {
         let used = base + estimate_tokens_for_messages(&self.history);
 
         if !self.pipeline.should_compact(used) {
-            return Ok(self.pipeline.apply_micro(&self.history));
+            return Ok(self.pipeline.apply_micro_with_base(&self.history, base));
         }
 
         // Micro first (free), then full summarization when still over.
-        let projected = self.pipeline.apply_micro(&self.history);
+        let projected = self.pipeline.apply_micro_with_base(&self.history, base);
         let used_after_micro = base + estimate_tokens_for_messages(&projected);
         if !self.pipeline.should_compact(used_after_micro) {
             self.usage.record_compaction();
@@ -1792,7 +1792,7 @@ impl Agent {
                     "compacted conversation: {used} → {after} estimated tokens"
                 ))
                 .await;
-                Ok(self.pipeline.apply_micro(&self.history))
+                Ok(self.pipeline.apply_micro_with_base(&self.history, base))
             }
             Ok(false) => Ok(projected),
             Err(error) => {

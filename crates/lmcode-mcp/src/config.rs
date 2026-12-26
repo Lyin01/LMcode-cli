@@ -2,11 +2,59 @@
 //! `<cwd>/.lmcode/mcp.json`; project entries override same-named user entries.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::McpError;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically write an MCP config file (temp sibling + fsync + rename) with
+/// owner-only `0o600` permissions on Unix so tokens in `env`/`headers` are
+/// never world-readable and interrupted writes never corrupt `mcp.json`.
+fn write_mcp_file_atomic(path: &Path, content: &str) -> Result<(), McpError> {
+    let config_error = |message: String| McpError::Config {
+        path: path.display().to_string(),
+        message,
+    };
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|error| config_error(error.to_string()))?;
+
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mcp.json");
+    let pid = std::process::id();
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{stem}.tmp.{pid}.{seq}"));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(config_error(error.to_string()));
+    }
+    if let Err(error) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(config_error(error.to_string()));
+    }
+    Ok(())
+}
 
 /// Approval override tier for an MCP server or individual MCP tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,10 +246,7 @@ pub fn remove_server_with_home(
         path: path.display().to_string(),
         message: error.to_string(),
     })?;
-    std::fs::write(&path, format!("{serialized}\n")).map_err(|error| McpError::Config {
-        path: path.display().to_string(),
-        message: error.to_string(),
-    })?;
+    write_mcp_file_atomic(&path, &format!("{serialized}\n"))?;
     Ok(Some(path))
 }
 
@@ -253,13 +298,9 @@ pub fn upsert_user_server(
         .as_object_mut()
         .ok_or_else(|| config_error("`mcpServers` must be a JSON object".to_string()))?;
     servers.insert(name.to_string(), config.clone());
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| config_error(error.to_string()))?;
-    }
     let serialized =
         serde_json::to_string_pretty(&document).map_err(|error| config_error(error.to_string()))?;
-    std::fs::write(&path, format!("{serialized}\n"))
-        .map_err(|error| config_error(error.to_string()))?;
+    write_mcp_file_atomic(&path, &format!("{serialized}\n"))?;
     Ok(path)
 }
 
@@ -312,8 +353,7 @@ pub fn set_server_tool_policy_with_home(
     }
     let serialized =
         serde_json::to_string_pretty(&document).map_err(|error| config_error(error.to_string()))?;
-    std::fs::write(&path, format!("{serialized}\n"))
-        .map_err(|error| config_error(error.to_string()))?;
+    write_mcp_file_atomic(&path, &format!("{serialized}\n"))?;
     Ok(Some(path))
 }
 
@@ -414,6 +454,16 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("npx2"), "{text}");
         assert!(text.contains("\"beta\""), "{text}");
+        // Atomic writes must leave no stray `.tmp.*` siblings behind.
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&target)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "stray temp files: {leftover_tmps:?}"
+        );
     }
 
     #[test]

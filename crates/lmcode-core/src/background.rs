@@ -328,7 +328,7 @@ impl BackgroundTaskManager {
         #[cfg(windows)]
         drop(job);
         if !had_job && let Some(pid) = pid {
-            kill_process_tree(pid);
+            spawn_kill_process_tree(pid);
         }
         Ok(info)
     }
@@ -371,7 +371,7 @@ impl BackgroundTaskManager {
         #[cfg(windows)]
         drop(job);
         if !had_job && let Some(pid) = pid {
-            kill_process_tree(pid);
+            spawn_kill_process_tree(pid);
         }
         Ok(())
     }
@@ -408,7 +408,7 @@ impl BackgroundTaskManager {
         #[cfg(windows)]
         drop(jobs);
         for pid in pids {
-            kill_process_tree(pid);
+            spawn_kill_process_tree(pid);
         }
     }
 }
@@ -526,6 +526,16 @@ fn drain_valid_utf8(pending: &mut Vec<u8>) -> String {
 unsafe extern "C" {
     #[link_name = "setpgid"]
     fn libc_setpgid(pid: i32, pgid: i32) -> i32;
+}
+
+/// Dispatch `kill_process_tree` off Tokio async worker threads whenever a
+/// Tokio runtime is active, falling back to synchronous cleanup outside a runtime.
+fn spawn_kill_process_tree(pid: u32) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || kill_process_tree(pid));
+    } else {
+        kill_process_tree(pid);
+    }
 }
 
 /// Kill a process tree (best effort, platform specific).

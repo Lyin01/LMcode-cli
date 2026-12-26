@@ -106,14 +106,15 @@ impl Tool for GlobTool {
         };
         let include_dirs = arguments["include_dirs"].as_bool().unwrap_or(true);
 
-        if !has_literal_anchor(&pattern) {
+        let normalized = pattern.replace('\\', "/");
+        if !has_literal_anchor(&normalized) {
             return Err(format!(
                 "pattern {pattern:?} has no literal anchor (only wildcards). Add a literal \
                  part — an extension, a directory, or a filename — so the search is bounded."
             ));
         }
 
-        let matcher = globset::Glob::new(&pattern)
+        let matcher = globset::Glob::new(&normalized)
             .map_err(|error| format!("invalid glob pattern {pattern:?}: {error}"))?
             .compile_matcher();
 
@@ -124,11 +125,11 @@ impl Tool for GlobTool {
 }
 
 /// A pattern is bounded when it contains at least one character that is not a
-/// wildcard or separator (`**`, `**/*`, `*/*` are rejected; `*.ts` is fine).
+/// wildcard or separator (`**`, `**/*`, `**\*`, `*/*` are rejected; `*.ts` is fine).
 fn has_literal_anchor(pattern: &str) -> bool {
     pattern
         .chars()
-        .any(|character| !matches!(character, '*' | '?' | '/'))
+        .any(|character| !matches!(character, '*' | '?' | '/' | '\\'))
 }
 
 fn run_glob(
@@ -231,8 +232,34 @@ fn build_walker(root: &Path) -> ignore::Walk {
                         | ".cache"
                 )
             } else {
-                !crate::permission::is_sensitive_file(&entry.path().to_string_lossy())
+                crate::permission::sensitive_file_block(&entry.path().to_string_lossy()).is_none()
             }
         });
     builder.build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn normalizes_windows_backslashes_and_rejects_unbounded_backslash_wildcards() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("src").join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("demo.rs"), "fn main() {}\n").unwrap();
+
+        let tool = GlobTool;
+        let err = tool
+            .execute(&json!({ "pattern": "**\\*" }), dir.path())
+            .await
+            .unwrap_err();
+        assert!(err.contains("no literal anchor"), "{err}");
+
+        let out = tool
+            .execute(&json!({ "pattern": "src\\**\\*.rs" }), dir.path())
+            .await
+            .unwrap();
+        assert!(out.contains("src/nested/demo.rs"), "{out}");
+    }
 }

@@ -71,6 +71,10 @@ impl Utf8StreamDecoder {
     }
 }
 
+/// Hard cap on an unterminated SSE frame buffer so a broken non-SSE proxy
+/// response cannot trigger unbounded memory growth / OOM.
+const MAX_SSE_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+
 /// Incremental parser: feed raw text chunks, receive complete events.
 #[derive(Debug, Default)]
 pub struct SseParser {
@@ -85,22 +89,52 @@ impl SseParser {
     /// Feed a chunk of text and return every complete event it produced.
     ///
     /// Incomplete trailing data stays buffered until the next chunk.
+    /// Runs in $O(|chunk|)$ per call without rescanning already-buffered bytes.
     pub fn push(&mut self, chunk: &str) -> Vec<SseEvent> {
-        self.buffer.push_str(chunk);
-        if self.buffer.contains("\r\n") {
-            // CRLF only ever separates SSE lines; JSON payloads escape real
-            // carriage returns as the two-character sequence `\r`, so a plain
-            // replacement is safe and keeps frame scanning simple.
-            self.buffer = self.buffer.replace("\r\n", "\n");
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+        // Handle a CRLF split right across chunk boundaries (`...\r` + `\n...`).
+        if self.buffer.ends_with('\r') && chunk.starts_with('\n') {
+            self.buffer.pop();
+        }
+        // Only the final `\n` of already-buffered text can participate in a new
+        // `\n\n` boundary; `\n` is 1-byte ASCII so `len - 1` is always a valid
+        // UTF-8 char boundary when `ends_with('\n')`.
+        let mut search_from = if self.buffer.ends_with('\n') {
+            self.buffer.len() - 1
+        } else {
+            self.buffer.len()
+        };
+        if chunk.contains("\r\n") {
+            let mut parts = chunk.split("\r\n");
+            if let Some(first) = parts.next() {
+                self.buffer.push_str(first);
+            }
+            for part in parts {
+                self.buffer.push('\n');
+                self.buffer.push_str(part);
+            }
+        } else {
+            self.buffer.push_str(chunk);
         }
 
         let mut events = Vec::new();
-        while let Some(frame_end) = self.buffer.find("\n\n") {
-            let frame: String = self.buffer[..frame_end].to_string();
-            self.buffer.drain(..frame_end + 2);
-            if let Some(event) = parse_frame(&frame) {
+        let mut consumed = 0usize;
+        while let Some(rel_end) = self.buffer[search_from..].find("\n\n") {
+            let frame_end = search_from + rel_end;
+            let frame = &self.buffer[consumed..frame_end];
+            if let Some(event) = parse_frame(frame) {
                 events.push(event);
             }
+            consumed = frame_end + 2;
+            search_from = consumed;
+        }
+        if consumed > 0 {
+            self.buffer.drain(..consumed);
+        }
+        if self.buffer.len() > MAX_SSE_BUFFER_BYTES {
+            self.buffer.clear();
         }
         events
     }
@@ -111,10 +145,10 @@ impl SseParser {
         if self.buffer.is_empty() {
             return None;
         }
-        if self.buffer.contains("\r\n") {
-            self.buffer = self.buffer.replace("\r\n", "\n");
+        let mut frame = std::mem::take(&mut self.buffer);
+        if frame.ends_with('\r') {
+            frame.pop();
         }
-        let frame = std::mem::take(&mut self.buffer);
         parse_frame(&frame)
     }
 }
@@ -219,5 +253,18 @@ mod tests {
         assert_eq!(flushed.event.as_deref(), Some("message_delta"));
         assert_eq!(flushed.data, "{\"ok\":true}");
         assert!(parser.finish().is_none());
+    }
+
+    #[test]
+    fn handles_crlf_and_multibyte_boundaries_split_across_chunks() {
+        let mut parser = SseParser::new();
+        assert!(parser.push("event: delta\r").is_empty());
+        assert!(parser.push("\ndata: 你好\r").is_empty());
+        assert!(parser.push("\n\r").is_empty());
+        let events = parser.push("\ndata: second\n\n");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event.as_deref(), Some("delta"));
+        assert_eq!(events[0].data, "你好");
+        assert_eq!(events[1].data, "second");
     }
 }
