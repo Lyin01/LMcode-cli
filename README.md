@@ -76,6 +76,15 @@ cargo test -p lmcode-core --release --test bench_harness -- --nocapture
 MCP 服务器：`~/.lmcode/mcp.json`；记忆库与 TS 版共用 `~/.lmcode/memory/memos.sqlite`。
 桌面端（纯原生 Rust GPU，`iced 0.14`，零 Electron/WebView2）：`cargo run -p lmcode-desktop`（Release 打包：`crates/lmcode-desktop/installer/build-release.ps1`）。
 
+### 桌面端 LMD（LMcode Desktop，当前 v0.10.14）
+
+LMD 已从旧版 Electron 客户端重写为纯原生 Rust GPU 桌面应用（`iced 0.14` + `wgpu` DX12/Vulkan，自动回退 `tiny-skia`），进程内直驱 `lmcode-core`，无需 Node.js 或 WebView2。当前版本 **v0.10.14**，主打 Claude Desktop 暖调界面、多会话真并行与原生多窗口、长任务断点保活与跨供应商思考续跑、纯 Rust 多模态附件解析、LMD Purge 清洗面板、RSI 自迭代面板、电脑操作（Cua Driver）与局域网手机扫码伴侣页。
+
+- **下载安装 / 自动更新**：安装包与便携版发布在独立仓库 [Lyin01/LMcode-desktop](https://github.com/Lyin01/LMcode-desktop/releases/latest)（安装版 `LMCODE-Setup-<版本>-x64.exe`、便携版 `LMCODE-Native-<版本>-win-x64-portable.zip`，安装免 UAC、更新强制 SHA-256 校验）。
+- **完整功能、快捷键、数据目录与构建打包说明**：见 [`crates/lmcode-desktop/README.md`](crates/lmcode-desktop/README.md)。
+- **本地运行**：`cargo run -p lmcode-desktop`（支持 `--work-dir <路径>`、`--session <ID>` 参数；多窗口快捷键 `Ctrl+Shift+N`）。
+- **数据兼容**：默认读取 `~/.lmcode`；若未设 `LMCODE_HOME` 且检测到旧 Electron 数据目录 `%APPDATA%\@liumir\lmcode-desktop\config.toml`，会自动继承该目录的配置、`mcp.json`、记忆库与历史会话。旧版 Electron 源码仍保留在 `apps/lmcode-desktop/`，仅作历史参考。
+
 ### 从 TS 版迁移
 
 Rust 版与 TS 版**共用数据目录**，可平滑切换：
@@ -200,7 +209,7 @@ LMcode 不是离线工具。使用前需要知道数据会去哪里：
 
 - **走向 v1.0**：稳定配置格式和公开的 CLI/SDK 接口。
 - **v1.0 清理**：移除已弃用的 `migration-legacy` 包（该包 README 中有日落计划）。
-- **桌面端**：`apps/lmcode-desktop` 已在 monorepo 中，正在开发。
+- **桌面端**：原生 Rust GPU 版 LMD 已发布至 **v0.10.14**（`crates/lmcode-desktop`，发布仓库 [Lyin01/LMcode-desktop](https://github.com/Lyin01/LMcode-desktop)）；旧 Electron 版 `apps/lmcode-desktop` 保留作历史参考。
 - **生态**：覆盖更多模型服务，扩充插件和内置 Skills。
 
 ## 本地开发
@@ -232,7 +241,8 @@ pnpm run build
 
 ```text
 apps/lmcode              CLI 和终端 UI，发布为 @liumir/lmcode
-apps/lmcode-desktop      桌面端应用
+apps/lmcode-desktop      旧版 Electron 桌面客户端（当前 LMD 已迁至 crates/lmcode-desktop）
+crates/                  Rust 工作区（lmcode-core、lmcode-desktop 桌面端 v0.10.14、lmcode-cli、lmcode-tui 等 8 个 crate）
 packages/agent-core      Agent 运行时、工具、权限、会话、MCP 和目标循环
 packages/liumir            多模型服务的流式客户端
 packages/node-sdk        应用层使用的 TypeScript SDK
